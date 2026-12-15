@@ -57,7 +57,5 @@ Never design or drift toward an open-ended, self-steering agent loop where explo
 The following design questions are explicitly unresolved. Do NOT silently assume answers when designing specs or writing code; surface and align on them before working on affected components:
 
 1. **Step granularity:** Balancing overly tiny Nodes (where specification and verification outweigh the change) against overly broad Nodes (where the black box has enough room to reintroduce chaos).
-2. **Honest flaws in the plan:** Handling mid-run evidence that the planner's initial premise was wrong—a hard stop returning to manual editing of the full graph vs. a controlled request to replan the remaining tail subject to human approval.
-3. **Project overview for the planner:** Determining how much structural and relational project information belongs in the planning phase so generated graphs are realistic without bloating context before work begins.
-4. **Non-hermetic checks:** Handling steps and checks whose outcomes inevitably depend on time, external environment, or live state without eroding trust in caching and reproducibility.
-5. **Human-intervention UX:** Choosing the best workflow when a Node exhausts its retries—revising step wording, widening allowed boundaries, finishing the current Snapshot by hand before resuming, or rolling back to an earlier fork.
+2. **Project overview for the planner:** Determining how much structural and relational project information belongs in the planning phase so generated graphs are realistic without bloating context before work begins.
+3. **Non-hermetic checks:** Handling steps and checks whose outcomes inevitably depend on time, external environment, or live state without eroding trust in caching and reproducibility.

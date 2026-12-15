@@ -96,6 +96,9 @@ A Plan defines a pure entrypoint `plan(root)` that accepts the initial immutable
   - Takes `base` (reference Snapshot, typically the common ancestor) and `candidates=[snap_a, snap_b, ...]` (exposed to the Executor as read-only diffs/views alongside `inputs`), plus its own `id`, `goal`, `allow_write`, `executor`, `oracle`, and `retries`.
   - Produces a single verified `Snapshot` gated by formal boundaries and its own external Oracle.
 
+- **`gate(id, base, prompt, inspect=[...]) -> Snapshot`** — Planned human checkpoint (zero LLM):
+  - Suspends downstream execution (`awaiting_human`) until a human reviews the Snapshot diff and either approves, applies manual edits via a scoped PTY shell and approves, or rejects into a Plan revision with prefix replay (see [Human Intervention & Gates design](./2026-12-15-human-intervention-and-gates-design.md)).
+
 - **Oracle builders (minimal core):**
   - Declarative pure constructors such as `cmd(command, ...)` and combinators such as `all_of(...)`.
   - Handling of non-hermetic checks (Open Question #4 in [AGENTS.md](../../../AGENTS.md)) remains explicitly open for a dedicated spec; Oracle constructors must stay extensible to carry cacheability/hermeticity metadata once decided.
@@ -160,10 +163,10 @@ def plan(root):
 ### 4. Static Validation & Safety Bounds at `eval` Time *(Proposed Defaults)*
 Evaluating a Plan MUST enforce all of the following before producing a valid Execution Graph:
 1. **Termination & resource ceiling:** Starlark `while` and recursion disabled; additionally enforce a deterministic execution step/fuel cap and maximum expanded Node count to prevent combinatorial blowup in nested `for` loops.
-2. **Unique deterministic IDs:** Every reachable `node` and `merge` must have a unique, non-empty `id`.
-3. **Complete contracts:** Every `node` and `merge` must specify non-empty `goal`, explicit `allow_write` (list of patterns, possibly empty for read-only), `executor`, `oracle`, and bounded `retries`.
+2. **Unique deterministic IDs:** Every reachable `node`, `merge`, and `gate` must have a unique, non-empty `id`.
+3. **Complete contracts:** Every `node` and `merge` must specify non-empty `goal`, explicit `allow_write` (list of patterns, possibly empty for read-only), `executor`, `oracle`, and bounded `retries`; every `gate` must specify a non-empty `prompt`.
 4. **Sound `join` disjointness:** All branches passed to `join` must share a common ancestor and have statically provably disjoint cumulative `allow_write` patterns.
-5. **No silent dead nodes:** Any `node`/`merge` constructed during `plan(root)` that is not reachable from the returned target Snapshot fails validation (preventing accidental dropped steps in LLM-generated plans).
+5. **No silent dead nodes:** Any `node`/`merge`/`gate` constructed during `plan(root)` that is not reachable from the returned target Snapshot fails validation (preventing accidental dropped steps in LLM-generated plans).
 
 ---
 
