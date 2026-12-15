@@ -11,7 +11,7 @@ Never design or drift toward an open-ended, self-steering agent loop where explo
 ## Repository & Working Conventions
 
 - **English-only repository:** All project artifacts—documentation, specs, code, comments, commit messages, PRs, and issues—MUST be written in English, regardless of the language used in human conversation.
-- **Tech stack undecided:** Programming language, runtime, plan DSL syntax, snapshot backend, and sandboxing technology are not yet chosen. Do NOT scaffold code, initialize tooling, or introduce dependencies without explicit agreement.
+- **Tech stack partially undecided:** Plan DSL (**Starlark**) and container sandboxing (**Docker**) are decided; programming language, runtime, and snapshot backend are not yet chosen. Do NOT scaffold code, initialize tooling, or introduce dependencies without explicit agreement.
 - **Document discipline:** Keep `AGENTS.md` concise and invariant-driven. Update it only when project invariants, core vocabulary, or standing conventions change.
 
 ## Core Vocabulary
