@@ -1,0 +1,63 @@
+# cart
+
+**C**ART **A**utomates **R**eckless **T**ransformers.
+
+## Project Identity & Core Thesis
+
+`cart` is a deterministic execution harness that takes the manager role away from language models. Deterministic code owns control flow, allowed boundaries, context assembly, state transitions, and acceptance criteria; a model or external coding agent is reduced to a managed, untrusted step inside an already-approved graph.
+
+Never design or drift toward an open-ended, self-steering agent loop where exploration, planning, editing, and stopping share a single probabilistic stream.
+
+## Repository & Working Conventions
+
+- **English-only repository:** All project artifacts—documentation, specs, code, comments, commit messages, PRs, and issues—MUST be written in English, regardless of the language used in human conversation.
+- **Tech stack undecided:** Programming language, runtime, plan DSL syntax, snapshot backend, and sandboxing technology are not yet chosen. Do NOT scaffold code, initialize tooling, or introduce dependencies without explicit agreement.
+- **Document discipline:** Keep `AGENTS.md` concise and invariant-driven. Update it only when project invariants, core vocabulary, or standing conventions change.
+
+## Core Vocabulary
+
+- **Harness:** Deterministic code that owns task structure, scheduling, input assembly, boundary enforcement, effect caching, snapshotting, and oracle verification.
+- **Plan:** A small program written in a tightly restricted pure functional subset that expands into an Execution Graph.
+- **Execution Graph / Node:** The finite, inspectable, immutable graph produced by evaluating a Plan; each Node defines a narrow goal, explicit input slice, allowed boundaries, an Executor, and an Oracle.
+- **Snapshot:** An immutable point-in-time state of the project (and environment context) passed into a Node and emitted as a candidate on exit.
+- **Effect:** An interaction with the outside world—either a memoizable read/check keyed by call arguments plus exact snapshot, or a non-repeatable external action keyed by step and attempt identity.
+- **Executor:** An untrusted black-box transformer behind a Node (a single model call or a full vendor-supplied coding agent) bound strictly at the Snapshot contract.
+- **Oracle:** An objective, external verification check declared in the Plan that gates advancing the graph.
+
+## Non-Negotiable Architectural Invariants
+
+### 1. Deterministic Harness Owns Control Flow
+- Maintain an explicit functional-style boundary between pure deterministic control logic and external effects.
+- Deterministic code owns task shape, step ordering, input assembly, constraint checks, and state transitions.
+- An Executor never steers the route: it fills an open slot in a known structure and returns a proposed change.
+
+### 2. Editable Pure Plan → Frozen Execution Graph
+- Planning translates a task into a tightly restricted pure functional subset with no side effects, external world access, randomness, or unbounded loops—supporting shared step templates, repeating branches, and parallel tracks without copy-pasting.
+- Evaluating the Plan folds it into a finite, inspectable, immutable graph that a human reviews and edits (pruning branches, narrowing edit scope, reordering dependencies, swapping checks) before execution starts.
+- Once approved, the graph is frozen; the Harness has zero authority to deviate from it autonomously.
+
+### 3. Cacheable Effects & Isolated Entropy
+- Structural reads, semantic queries, static analysis, and repeatable checks MUST memoize like pure functions using idempotency keys that bind call arguments together with the exact project and environment snapshot.
+- Non-repeatable external actions that alter state outside the project MUST be tagged with specific step and attempt identity so replays never fire them twice.
+- Model calls are the sole source of genuinely new entropy. Nondeterminism lives only on the forward pass: once received, verified, and recorded in the run log, later inspection, debugging, or rerunning a failed downstream Node replays earlier decisions from the log rather than rolling the dice again.
+
+### 4. Immutable Snapshots, Clean Context & Swappable Executors
+- Represent project state between Nodes as a chain of immutable Snapshots rather than a shared workspace edited in place. Each Node maps an input Snapshot and narrow goal to a candidate Snapshot; failed or out-of-bounds attempts roll back cleanly by discarding the candidate.
+- Start every Node from a clean slate with managed context—only shared invariants, the current step description, and an explicitly chosen input slice—never an endless accumulated chat history.
+- Keep the Executor contract strictly at the Snapshot boundary so the Harness stays indifferent to an agent's internals. Different Nodes in the same Plan may use different Executors (single model call or external vendor agent) without tying the architecture to one provider.
+
+### 5. Default Distrust & Objective External Oracles
+- Treat every Executor as an untrusted transformer running inside a segregated space without access to project history, unrelated personal credentials, or arbitrary network destinations.
+- Enforce network egress strictly to the active provider's endpoints. For API-key Executors, route traffic through a controlled boundary that attaches credentials outside the sandbox. For unmodified subscription-backed vendor CLIs, `cart` never implements OAuth or extracts tokens; instead, it passes an ephemeral copy of that vendor's auth state (`tmpfs` or runtime env—never baked into container images or `:rw` host mounts) into an isolated container whose network allowlist prevents credential exfiltration.
+- Never let an Executor grade its own work. After a step finishes, the Harness first enforces formal contract boundaries (confirming nothing outside allowed scope was touched and no escape paths appeared) and then runs the Plan-declared external Oracle.
+- Only a passing Oracle locks in the new Snapshot and advances the graph. On failure, execute a bounded number of retries passing back only a compressed failure summary; once retries are exhausted, pause execution and return control to a human instead of guessing indefinitely.
+
+## Open Architectural Questions
+
+The following design questions are explicitly unresolved. Do NOT silently assume answers when designing specs or writing code; surface and align on them before working on affected components:
+
+1. **Step granularity:** Balancing overly tiny Nodes (where specification and verification outweigh the change) against overly broad Nodes (where the black box has enough room to reintroduce chaos).
+2. **Honest flaws in the plan:** Handling mid-run evidence that the planner's initial premise was wrong—a hard stop returning to manual editing of the full graph vs. a controlled request to replan the remaining tail subject to human approval.
+3. **Project overview for the planner:** Determining how much structural and relational project information belongs in the planning phase so generated graphs are realistic without bloating context before work begins.
+4. **Non-hermetic checks:** Handling steps and checks whose outcomes inevitably depend on time, external environment, or live state without eroding trust in caching and reproducibility.
+5. **Human-intervention UX:** Choosing the best workflow when a Node exhausts its retries—revising step wording, widening allowed boundaries, finishing the current Snapshot by hand before resuming, or rolling back to an earlier fork.
