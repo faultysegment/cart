@@ -11,7 +11,7 @@ Never design or drift toward an open-ended, self-steering agent loop where explo
 ## Repository & Working Conventions
 
 - **English-only repository:** All project artifacts—documentation, specs, code, comments, commit messages, PRs, and issues—MUST be written in English, regardless of the language used in human conversation.
-- **Tech stack partially undecided:** Plan DSL (**Starlark**) and container sandboxing (**Docker**) are decided; programming language, runtime, and snapshot backend are not yet chosen. Do NOT scaffold code, initialize tooling, or introduce dependencies without explicit agreement.
+- **Decided tech stack:** Daemon (`cartd`) and headless CLI in pure **Go (`CGO_ENABLED=0`)** (`go.starlark.net`, Docker Go SDK); minimalist native GPU GUI (`cart-gui`) in **Rust** (**GPUI** + **`libghostty-vt`**); transport-agnostic **Protobuf / gRPC** control protocol (local Unix socket by default, opt-in TLS/TCP for remote); **Starlark** Plan DSL; **Docker** container sandboxing; **Git** Snapshot backend (private `cartd` bare store + scoped per-attempt Smart HTTP remote + per-step exported branches). Do NOT scaffold code or introduce dependencies without explicit agreement.
 - **Document discipline:** Keep `AGENTS.md` concise and invariant-driven. Update it only when project invariants, core vocabulary, or standing conventions change.
 
 ## Core Vocabulary
