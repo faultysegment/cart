@@ -10,7 +10,7 @@
 
 Modern agent-aware terminals (such as Herdr and Rex) solve visibility and session survival across multiple running coding agents, but leave orchestration, dependency tracking, scope enforcement, rollback, and verification entirely to the human.
 
-`cart` delivers the ergonomics of a live agent control plane ("an agent terminal on steroids") while preserving deterministic orchestration: users inspect a live Execution Graph, stream containerized Node logs and Snapshot diffs, review Oracle outcomes, and drop into surgical interactive terminals only at explicit human-in-the-loop touchpoints—without losing running graphs when a terminal window closes or an SSH connection drops.
+`cart` delivers the ergonomics of a live agent control plane ("an agent terminal on steroids") while preserving deterministic orchestration: users inspect a live Execution Graph, stream Node process logs and Snapshot diffs, review Oracle outcomes, and drop into surgical interactive terminals only at explicit human-in-the-loop touchpoints—without losing running graphs when a terminal window closes or an SSH connection drops.
 
 ---
 
@@ -41,14 +41,14 @@ Modern agent-aware terminals (such as Herdr and Rex) solve visibility and sessio
 ## Constraints
 
 - Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 1–5 (deterministic control flow, frozen approved graphs, replayable run logs, immutable Snapshots, default distrust).
-- Must compose cleanly with the [Executor Harnesses design](./2026-12-14-executor-harnesses-design.md) (`cart` never authenticates users; Docker containers per Node), the [Plan DSL design](./2026-12-15-plan-dsl-design.md) (Plan as single source of truth; Starlark `eval` → frozen graph), and the [Tech Stack design](./2026-12-15-tech-stack-design.md) (Go `cartd`/CLI + Rust GPUI/`libghostty-vt` GUI).
+- Must compose cleanly with the [Executor Harnesses design](./2026-12-14-executor-harnesses-design.md) (`cart` never authenticates users; local subprocesses behind a pluggable `Runner`), the [Plan DSL design](./2026-12-15-plan-dsl-design.md) (Plan as single source of truth; Starlark `eval` → frozen graph), and the [Tech Stack design](./2026-12-15-tech-stack-design.md) (Go `cartd`/CLI + Rust GPUI/`libghostty-vt` GUI).
 
 ---
 
 ## Approaches Considered
 
 ### Approach 1: Transport-Agnostic Daemon (`cartd`) + Minimalist Native GPU GUI (`cart-gui`) & Headless CLI with Workflow-Scoped PTYs *(Selected)*
-A persistent Go daemon owns all graph execution, Docker lifecycles, Snapshots, Effect caching, Run Logs, and OS PTY processes. A minimalist native GPU desktop client (Rust + GPUI + `libghostty-vt`) and a headless CLI connect over a **transport-agnostic** versioned RPC + streaming protocol (local Unix domain socket by default; optional remote TCP with TLS + auth for devboxes/Tailscale/LAN).
+A persistent Go daemon owns all graph execution, local subprocess `Runner` lifecycles, Snapshots, Effect caching, Run Logs, and OS PTY processes. A minimalist native GPU desktop client (Rust + GPUI + `libghostty-vt`) and a headless CLI connect over a **transport-agnostic** versioned RPC + streaming protocol (local Unix domain socket by default; optional remote TCP with TLS + auth for devboxes/Tailscale/LAN).
 
 - **Trade-offs:** Introduces a Go/Rust cross-language protocol boundary and defers rich visual GUI features and ad-hoc non-Plan panes out of v1.
 - **Why selected:** Execution survives GUI restarts and SSH drops; native GPU text/terminal rendering fits code diffs, logs, and embedded PTYs far better than terminal UI constraints; keeping v1 minimalist avoids UI bloat while preserving a clear growth path; headless CLI guarantees full scriptability and SSH usability without the GUI.
@@ -73,7 +73,7 @@ Build a full Herdr/Rex-style general-purpose terminal multiplexer for arbitrary 
 |                  cartd (Go daemon, no cgo)                    |
 |  - Starlark Plan evaluator & Frozen Execution Graph engine    |
 |  - Immutable Snapshot store + Effect cache + Run Log          |
-|  - Docker Executor & Oracle runner (per-harness concurrency)  |
+|  - Pluggable Executor & Oracle Runner (per-harness concurrency)|
 |  - Workflow-scoped OS PTY manager + raw replay ring-buffer    |
 +-------------------------------^-------------------------------+
                                 | Pluggable transport:
@@ -89,7 +89,7 @@ Build a full Herdr/Rex-style general-purpose terminal multiplexer for arbitrary 
 
 ### 2. Daemon Responsibilities (`cartd`) *(User Decision + Proposed Boundaries)*
 - **Execution & State Ownership:** Evaluates Plans, freezes approved graph digests, schedules ready Nodes honoring per-harness `max_concurrency`, enforces formal write boundaries, runs external Oracles, manages bounded retries, and records all events and accepted Snapshots to the append-only Run Log.
-- **Harness Supervision:** Runs readiness checks (`doctor`), tracks per-harness user risk acknowledgments, and orchestrates ephemeral Docker containers with `tmpfs`/env auth and egress allowlists.
+- **Harness Supervision:** Runs readiness checks (`doctor`), tracks per-harness user risk acknowledgments, and executes unmodified vendor CLIs inside isolated per-attempt `git worktree` workspaces via the pluggable `Runner`.
 - **Controlled PTY Lifecycle:** Owns OS PTY processes and bounded raw replay ring-buffers for exactly three workflow-scoped interactive PTY session types:
   1. **Interactive Planning Session:** A read-only agent/planner session that helps the human draft or revise a `.star` Plan while `cartd` live-evaluates it into a DAG preview (never mutates the project directly).
   2. **Vendor CLI Login Handoff:** Spawns the unmodified vendor binary's native login flow (`claude login`, `codex login`, `agy login`, etc.) so the user authenticates directly without `cart` touching credentials.
@@ -99,7 +99,7 @@ Build a full Herdr/Rex-style general-purpose terminal multiplexer for arbitrary 
 ### 3. Client Surfaces *(User Decision + Proposed UX)*
 - **Minimalist Native GPU GUI (`cart-gui`, v1 scope):**
   - Live **Execution Graph / Node status view** (`pending`, `running`, `verifying`, `retrying`, `passed`, `paused`, `failed`) and active Executor harness.
-  - Selected-Node inspector: live streaming container logs, candidate Snapshot diff viewer, formal boundary report, and external Oracle output.
+  - Selected-Node inspector: live streaming process logs, candidate Snapshot diff viewer, formal boundary report, and external Oracle output.
   - Plan review flow: DAG preview from `plan.star` with explicit **Approve & Freeze** action before execution starts.
   - Embedded **`libghostty-vt`** terminal viewport to attach/detach to any of the three scoped PTY sessions (planning, login, paused-Node shell), replaying `cartd`'s raw ring-buffer on attach.
 - **Headless CLI Client (`cart <subcommand>`):**

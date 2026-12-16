@@ -10,8 +10,8 @@
 
 `cart` combines two very different workloads:
 
-1. **Infrastructure & orchestration (`cartd` + headless `cart` CLI):** Docker container lifecycles, embedded Starlark evaluation, HTTP/CONNECT egress allowlist proxying, concurrent Node scheduling, local and remote RPC, and OS PTY process management.
-2. **Text- and terminal-heavy desktop UI (`cart-gui`):** Inspecting Execution Graphs, streaming container logs, viewing Snapshot diffs, editing `.star` Plans, and embedding responsive, GPU-accelerated interactive terminal viewports for workflow-scoped PTYs.
+1. **Infrastructure & orchestration (`cartd` + headless `cart` CLI):** Embedded Starlark evaluation, embedded NATS JetStream event sourcing and queues, isolated per-attempt `git worktree` Snapshots, pluggable local subprocess `Runner`, concurrent Node scheduling, local and remote RPC, and OS PTY process management.
+2. **Text- and terminal-heavy desktop UI (`cart-gui`):** Inspecting Execution Graphs, streaming Node process logs, viewing Snapshot diffs, editing `.star` Plans, and embedding responsive, GPU-accelerated interactive terminal viewports for workflow-scoped PTYs.
 
 Splitting the backend/CLI in **Go** and the minimalist native GUI in **Rust (GPUI + `libghostty-vt`)** plays directly to each ecosystem's strengths while keeping `cartd` completely `cgo`-free and enforcing a clean, language-neutral daemon protocol from day one.
 
@@ -20,7 +20,7 @@ Splitting the backend/CLI in **Go** and the minimalist native GUI in **Rust (GPU
 ## Goals, Non-Goals & Anti-Goals
 
 ### Goals
-- Keep `cartd` and the headless `cart` CLI as a **pure Go (`CGO_ENABLED=0`)** static binary with fast compile cycles and native Docker/Starlark/proxy ergonomics.
+- Keep `cartd` and the headless `cart` CLI as a **pure Go (`CGO_ENABLED=0`)** static binary with fast compile cycles and zero external daemon dependencies.
 - Deliver a **minimalist v1 native GPU desktop client (`cart-gui`)** in **Rust** using **GPUI** (Zed's UI framework) and **`libghostty-vt`** for crisp text rendering and embedded workflow-scoped PTY viewports.
 - Enforce a single, versioned, language-neutral, **transport-agnostic** schema so `cartd` works both locally (Unix socket) and remotely over the network (TCP + TLS/auth, e.g., laptop `cart-gui` → remote Linux devbox `cartd`).
 - Keep v1 GUI scope deliberately minimal—proving core orchestration workflows before investing in advanced visual features.
@@ -34,7 +34,7 @@ Splitting the backend/CLI in **Go** and the minimalist native GUI in **Rust (GPU
 ### Anti-Goals
 - **No `cgo` inside `cartd`:** Keeping `libghostty-vt` on the Rust client side keeps `cartd` + `cart` CLI cleanly static and cross-compilable.
 - **No hand-duplicated wire structs across Go and Rust:** Protocol definitions must come from one shared schema to prevent silent drift.
-- **No Zig host rewrite:** While `libghostty-vt` is written in Zig, Zig lacks a native Starlark engine and mature Docker/HTTP-proxy ecosystems; consuming `libghostty-vt`'s frozen 1.0 C ABI from Rust gives native FFI without building Starlark from scratch.
+- **No Zig host rewrite:** While `libghostty-vt` is written in Zig, Zig lacks a native Starlark engine and embedded NATS JetStream ecosystem; consuming `libghostty-vt`'s frozen 1.0 C ABI from Rust gives native FFI without building Starlark from scratch.
 
 ---
 
@@ -48,20 +48,20 @@ Splitting the backend/CLI in **Go** and the minimalist native GUI in **Rust (GPU
 ## Approaches Considered
 
 ### Approach 1: Go Daemon & CLI (`cartd` / `cart`) + Rust Native GUI (`cart-gui` on GPUI + `libghostty-vt`) *(Selected)*
-- **Go (`CGO_ENABLED=0`):** `go.starlark.net`, Docker Go SDK (`moby/client`), stdlib HTTP/CONNECT egress allowlist proxy, `creack/pty` + bounded raw PTY replay ring-buffer, transport-agnostic gRPC server (Unix socket + TLS/TCP).
+- **Go (`CGO_ENABLED=0`):** `go.starlark.net`, embedded NATS JetStream (`nats-server/v2/server`), pluggable `Runner` (local `os/exec` subprocesses in v1), `git` plumbing/worktrees, `creack/pty` + bounded raw PTY replay ring-buffer, transport-agnostic gRPC server (Unix socket + TLS/TCP).
 - **Rust:** **GPUI** (Zed's GPU-accelerated text/UI framework) + **`libghostty-vt`** (stable 1.0 C ABI virtual terminal parser/state) for the minimalist desktop GUI.
 - **Trade-offs:** Requires two toolchains (Go + Rust) in build/CI and an explicit cross-language protocol schema.
-- **Why selected:** Matches each side to its strongest ecosystem (`go.starlark.net` + native Docker SDK + zero-`cgo` Go daemon; Zed's text-focused GPUI + zero-`cgo` native FFI to `libghostty-vt` in Rust), enforces a clean daemon protocol boundary from day one, and lets `cartd` + `cart` CLI be built and tested headlessly before GUI polish.
+- **Why selected:** Matches each side to its strongest ecosystem (`go.starlark.net` + embedded NATS JetStream + zero-`cgo` Go daemon; Zed's text-focused GPUI + zero-`cgo` native FFI to `libghostty-vt` in Rust), enforces a clean daemon protocol boundary from day one, and lets `cartd` + `cart` CLI be built and tested headlessly before GUI polish.
 
 ### Approach 2: All-Rust Cargo Workspace *(Rejected)*
-Build `cartd`, CLI, and `cart-gui` together in Rust (`starlark-rust`, `bollard`, `tokio`, GPUI, `libghostty-vt`).
-- **Trade-offs:** Single toolchain and shared Rust crates, but heavier compile times (`starlark-rust` + `tokio` + `bollard` + `gpui`), steeper lifetime friction in `starlark-rust`, and slower daemon iteration compared to Go.
+Build `cartd`, CLI, and `cart-gui` together in Rust (`starlark-rust`, `tokio`, GPUI, `libghostty-vt`).
+- **Trade-offs:** Single toolchain and shared Rust crates, but heavier compile times (`starlark-rust` + `tokio` + `gpui`), steeper lifetime friction in `starlark-rust`, no embedded NATS JetStream in Rust, and slower daemon iteration compared to Go.
 
 ### Approach 3: Web-Tech Desktop GUI (Wails / Tauri / Browser + React Flow + Monaco + xterm.js) *(Rejected)*
 - **Trade-offs:** Faster access to off-the-shelf DAG canvas and code editor widgets, but trades away native GPU text/terminal feel (GPUI + `libghostty-vt`) and introduces WebView/WebKitGTK quirks on Linux.
 
 ### Approach 4: Zig Host Application *(Rejected)*
-- **Trade-offs:** Native language of `libghostty-vt`, but has no native Starlark engine, no mature Docker SDK, and pre-1.0 stdlib HTTP/async churn—forcing a painful cross-language bridge for 90% of the system to simplify a 10% library that already exposes a stable C ABI.
+- **Trade-offs:** Native language of `libghostty-vt`, but has no native Starlark engine or embedded NATS JetStream and pre-1.0 stdlib HTTP/async churn—forcing a painful cross-language bridge for 90% of the system to simplify a 10% library that already exposes a stable C ABI.
 
 ---
 
@@ -69,8 +69,8 @@ Build `cartd`, CLI, and `cart-gui` together in Rust (`starlark-rust`, `bollard`,
 
 ### 1. Backend & Headless CLI: Go (`CGO_ENABLED=0`) *(User Decision)*
 - **Plan evaluation:** `go.starlark.net` (with `while` and recursion disabled, `SetMaxExecutionSteps`, `Thread.Cancel`; optional short-lived subprocess `RLIMIT_AS` guard if needed against memory bombs).
-- **Docker orchestration:** Official Docker Go client (`moby/client`) for ephemeral containers, `tmpfs`/env auth injection, and log streaming.
-- **Egress allowlist proxy:** Pure Go stdlib HTTP/CONNECT proxy enforcing strict per-harness domain allowlists.
+- **Event log, queues & caches:** Embedded NATS JetStream (`InProcessServer`, no external broker) + content-addressed `blobs/<sha256>`.
+- **Process execution (`Runner`):** Pluggable `Runner` interface using isolated local OS subprocesses (`os/exec`) inside detached per-attempt `git worktree` directories in v1 (stronger sandboxing can plug behind `Runner` later).
 - **PTY ownership:** `creack/pty` in `cartd` with a bounded raw output replay ring-buffer per active workflow-scoped PTY session; `cartd` stays 100% `cgo`-free.
 - **Headless CLI (`cart`):** Ships alongside (or as the same binary as) `cartd` for scripting, debugging, and SSH usage without needing the GUI.
 

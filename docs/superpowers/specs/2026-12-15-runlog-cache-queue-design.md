@@ -30,12 +30,12 @@ Because `cart` is primarily a local developer tool following the **self-containe
 ### Non-Goals
 - Requiring or clustering an external NATS/Redpanda server in v1 (embedded single-node JetStream only; multi-node/distributed workers remain a future option).
 - Full relational ACID / SQL querying (single-process `cartd` needs Atomicity and Durability, not multi-writer SQL MVCC or joins).
-- Deciding Oracle container images, build caches, or non-hermetic check semantics (covered in the next dedicated spec).
+- Deciding non-hermetic check semantics and retry summary formatting (covered in a separate spec).
 
 ### Anti-Goals
-- **No external infrastructure daemons:** Users must never install or operate a separate message broker or database to run `cart`.
-- **No large blobs inside JetStream messages:** Container stdout/stderr logs, full diffs, and Oracle outputs live as content-addressed files on disk (`blobs/<sha256>`), referenced by SHA-256 from small event payloads.
-- **No impure logic inside the state reducer:** The DAG/Run state machine must remain pure Go code testable without NATS, Docker, or filesystem I/O.
+- **No external infrastructure daemons:** Users must never install or operate a separate message broker, database, or container daemon to run `cart`.
+- **No large blobs inside JetStream messages:** Process stdout/stderr logs, full diffs, and Oracle outputs live as content-addressed files on disk (`blobs/<sha256>`), referenced by SHA-256 from small event payloads.
+- **No impure logic inside the state reducer:** The DAG/Run state machine must remain pure Go code testable without NATS, subprocesses, or filesystem I/O.
 
 ---
 
@@ -76,29 +76,29 @@ Relational SQLite database in WAL mode storing events, queue rows, and caches.
 ### 2. Pure Functional Core ↔ Side-Effect Shell
 - All Run state transitions live in a pure reducer:
   `Reduce(state RunState, event Event) -> (nextState RunState, commands []Command)`
-- On startup / crash recovery, `cartd` replays a Run's event stream from `seq = 1` through `Reduce` to reconstruct exact DAG state, reconciles any in-flight `AttemptStarted` events against active Docker containers, and re-dispatches unfinished work idempotently.
+- On startup / crash recovery, `cartd` replays a Run's event stream from `seq = 1` through `Reduce` to reconstruct exact DAG state, reconciles any in-flight `AttemptStarted` events whose child processes were terminated on restart, and re-dispatches unfinished work idempotently.
 
 ### 3. Streams, Queues, KV Buckets & Blobs *(Proposed Layout)*
 1. **Run Event Stream (`CART_EVENTS`, subject `runs.<run_id>.events`):**
    - Durable, strictly ordered append-only log with monotonic `seq` per stream:
-     `PlanFrozen`, `NodeScheduled`, `AttemptStarted`, `CandidatePushed`, `BoundaryChecked`, `OracleChecked`, `NodeAccepted`, `NodePaused`, `HumanActed`, `RunFinished`.
+     `PlanFrozen`, `NodeScheduled`, `AttemptStarted`, `CandidateCaptured`, `BoundaryChecked`, `OracleChecked`, `NodeAccepted`, `NodePaused`, `HumanActed`, `RunFinished`.
    - `cart-gui` and CLI clients subscribe via JetStream ordered consumers starting from any `seq` (instant historical catch-up + live streaming).
    - `cart logs <run-id> --jsonl` streams events out as newline-delimited JSON for `jq` and bug reports.
 2. **Work Queues (`CART_WORK`, WorkQueue retention):**
    - `work.executor.<harness>`: one durable consumer per harness with `MaxAckPending` bounded by that harness's configured `max_concurrency`.
-   - `work.oracle`: bounded local worker pool for external Oracle containers.
+   - `work.oracle`: bounded local worker pool for external Oracle checks.
    - `work.join`: fast host-side deterministic Git tree `join` jobs.
    - Consumers use JetStream `Nats-Msg-Id` deduplication keyed by `(run_id, node_id, attempt_id)` so redeliveries and replays never double-execute non-repeatable actions.
 3. **KV Buckets (`CART_EFFECT_CACHE`, `CART_REPLAY_INDEX`):**
-   - `CART_EFFECT_CACHE`: key = `sha256(oracle_def + snapshot_tree_sha + image_digest + env)` → cached Oracle outcome + summary blob SHA (used **only** for hermetic repeatable checks; non-hermetic checks bypass cache and record outcomes solely in `CART_EVENTS`).
+   - `CART_EFFECT_CACHE`: key = `sha256(oracle_def + snapshot_tree_sha + env_fingerprint)` → cached Oracle outcome + summary blob SHA (used **only** for hermetic repeatable checks; non-hermetic checks bypass cache and record outcomes solely in `CART_EVENTS`).
    - `CART_REPLAY_INDEX`: key = `sha256(input_snapshot_sha + node_id + goal + inputs + allow_write + executor + oracle_def)` → accepted `snapshot_tree_sha` + step commit SHA (powers zero-LLM prefix replay when `plan.star` is edited and re-frozen).
 4. **Content-Addressed Blobs (`blobs/<sha256>`):**
-   - Large artifacts (container stdout/stderr logs, unified diffs, Oracle output, compressed failure summaries) are written atomically (`write temp -> fsync -> rename`) as immutable files keyed by SHA-256 and referenced by digest inside JetStream events.
+   - Large artifacts (process stdout/stderr logs, unified diffs, Oracle output, compressed failure summaries) are written atomically (`write temp -> fsync -> rename`) as immutable files keyed by SHA-256 and referenced by digest inside JetStream events.
 
 ---
 
 ## Left to the Builder
 
 - Exact JetStream stream limits, retention/compaction policies, and `cart clean` garbage collection across streams, KV buckets, and `blobs/<sha256>`.
-- Exact crash-recovery reconciliation policy when `cartd` restarts and finds a Docker container still running from a previous `AttemptStarted` event (re-attach vs stop-and-retry).
-- Exact `Nats-Msg-Id` deduplication window sizing and JetStream `AckWait` / heartbeat (`InProgress()`) intervals for long-running Executor containers.
+- Exact crash-recovery reconciliation policy when `cartd` restarts after an unclean shutdown with orphaned attempt worktrees or child processes.
+- Exact `Nats-Msg-Id` deduplication window sizing and JetStream `AckWait` / heartbeat (`InProgress()`) intervals for long-running Executor processes.

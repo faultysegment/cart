@@ -23,7 +23,7 @@ In `cart`, an LLM planner translates a task into a **Plan** that a human reviews
 - Express reusable step templates, finite loops/comprehensions, sequential pipelines, and parallel tracks cleanly without copy-pasting.
 - Represent the Execution Graph as pure functional dataflow over immutable `Snapshot` values rather than imperative graph mutation.
 - Enforce explicit fan-in after parallel branches via two distinct primitives: a zero-LLM deterministic `join` (for statically disjoint write scopes) and an Executor+Oracle `merge` node (for overlapping or competing candidates).
-- Catch graph errors (duplicate IDs, missing boundaries/oracles, overlapping `join` write scopes, unreachable nodes) statically during Plan evaluation before any container starts.
+- Catch graph errors (duplicate IDs, missing boundaries/oracles, overlapping `join` write scopes, unreachable nodes) statically during Plan evaluation before any Executor starts.
 
 ### Non-Goals
 - Direct manual editing of the expanded Execution Graph (edits happen in the Plan source, which is re-evaluated into a fresh graph).
@@ -175,5 +175,5 @@ Evaluating a Plan MUST enforce all of the following before producing a valid Exe
 - Choice of embedded Starlark runtime (`go.starlark.net` vs `starlark-rust`), tied to the upcoming tech-stack decision.
 - Exact canonical serialization schema (e.g., canonical JSON + SHA-256 digest) for the frozen Execution Graph IR and human-readable DAG preview formatting.
 - Exact glob-disjointness algorithm (e.g., normalized path prefix trees / conservative finite-automaton intersection) and path normalization rules (rejecting `..` traversal or absolute paths).
-- Exact representation of read-only candidate diffs/views mounted into a `merge` node's container.
+- Exact representation of read-only candidate diffs/views exposed to a `merge` node's workspace.
 - Optional future deterministic selector combinators (e.g., selecting the first passing candidate by Oracle score) if needed beyond `join` and `merge`.
