@@ -59,4 +59,3 @@ The following design questions are explicitly unresolved. Do NOT silently assume
 
 1. **Step granularity:** Balancing overly tiny Nodes (where specification and verification outweigh the change) against overly broad Nodes (where the black box has enough room to reintroduce chaos).
 2. **Project overview for the planner:** Determining how much structural and relational project information belongs in the planning phase so generated graphs are realistic without bloating context before work begins.
-3. **Non-hermetic checks:** Handling steps and checks whose outcomes inevitably depend on time, external environment, or live state without eroding trust in caching and reproducibility.

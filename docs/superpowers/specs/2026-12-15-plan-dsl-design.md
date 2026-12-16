@@ -100,8 +100,7 @@ A Plan defines a pure entrypoint `plan(root)` that accepts the initial immutable
   - Suspends downstream execution (`awaiting_human`) until a human reviews the Snapshot diff and either approves, applies manual edits via a scoped PTY shell and approves, or rejects into a Plan revision with prefix replay (see [Human Intervention & Gates design](./2026-12-15-human-intervention-and-gates-design.md)).
 
 - **Oracle builders (minimal core):**
-  - Declarative pure constructors such as `cmd(command, ...)` and combinators such as `all_of(...)`.
-  - Handling of non-hermetic checks (Open Question #4 in [AGENTS.md](../../../AGENTS.md)) remains explicitly open for a dedicated spec; Oracle constructors must stay extensible to carry cacheability/hermeticity metadata once decided.
+  - Declarative pure constructors `cmd(command, ...)` (non-hermetic by default; never cross-run cached), `hermetic(oracle, env_vars=[...], toolchain=[...])` (explicit opt-in to `CART_EFFECT_CACHE` with declared environment fingerprint), and combinators such as `all_of(...)` (see [Oracle, Non-Hermetic Checks & Prototype Scope](./2026-12-16-oracle-hermeticity-and-prototype-scope-design.md)).
 
 ### 3. Example Plan Sketch
 ```python
