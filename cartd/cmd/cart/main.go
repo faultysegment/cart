@@ -38,6 +38,18 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	switch sub {
+	case "tui":
+		cmdTUI(ctx, args)
+		return
+	case "analyze":
+		cmdAnalyze(ctx, args)
+		return
+	case "plan":
+		cmdPlan(ctx, args)
+		return
+	}
+
 	client, conn, err := connect(ctx)
 	if err != nil {
 		fatalf("connect to cartd: %v", err)
@@ -45,8 +57,6 @@ func main() {
 	defer conn.Close()
 
 	switch sub {
-	case "tui":
-		cmdTUI(client, args)
 	case "eval":
 		cmdEval(ctx, client, args)
 	case "run":
@@ -88,7 +98,9 @@ func usage() {
 	fmt.Println(`cart - deterministic execution harness CLI
 
 Usage:
-  cart tui [--repo <dir>] [--plan <path>]
+  cart tui [--repo <dir>] [--plan <path>] [--spec <path>]
+  cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]
+  cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]
   cart eval <plan.star>
   cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
   cart status [run-id]
@@ -174,28 +186,148 @@ func autoStartDaemon(sockPath, stateDir, cfgPath string) error {
 	return fmt.Errorf("timed out waiting for cartd socket %q", sockPath)
 }
 
-func cmdTUI(client cartv1.CartServiceClient, args []string) {
+func cmdTUI(ctx context.Context, args []string) {
 	fs := flag.NewFlagSet("tui", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart tui [--repo <dir>] [--plan <path>] [--spec <path>]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
 	repoDir := fs.String("repo", "", "target Git repository directory (default: current directory)")
 	planPath := fs.String("plan", "plan.star", "default plan file path for Plan/Run actions")
+	specPath := fs.String("spec", "spec.md", "default specification file path for Analyze actions")
 	_ = fs.Parse(args)
 
-	targetRepo := *repoDir
-	if targetRepo == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			fatalf("getwd: %v", err)
-		}
-		targetRepo = wd
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
 	}
+	defer conn.Close()
+
+	targetRepo := resolveRepoDir(*repoDir)
 	isRemote := os.Getenv("CART_REMOTE") != ""
 	if err := tui.Run(context.Background(), client, tui.Config{
 		RepoDir:  targetRepo,
 		PlanPath: *planPath,
+		SpecPath: *specPath,
 		IsRemote: isRemote,
 	}); err != nil {
 		fatalf("tui error: %v", err)
 	}
+}
+
+func resolveRepoDir(repoDir string) string {
+	if repoDir != "" {
+		return repoDir
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		fatalf("getwd: %v", err)
+	}
+	return wd
+}
+
+func resolveInteractiveHarness(ctx context.Context, client cartv1.CartServiceClient, explicit string) string {
+	h := strings.TrimSpace(explicit)
+	if h == "shell" {
+		return ""
+	}
+	if h != "" {
+		return h
+	}
+	resp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
+	if err == nil {
+		for _, status := range resp.GetHarnesses() {
+			if status.GetReady() && status.GetName() != "mock" {
+				return status.GetName()
+			}
+		}
+	}
+	return "agy"
+}
+
+func cmdAnalyze(ctx context.Context, args []string) {
+	fs := flag.NewFlagSet("analyze", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness; 'shell' for $SHELL)")
+	specPath := fs.String("spec", "spec.md", "target Markdown specification file path")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	_ = fs.Parse(args)
+
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
+	}
+	defer conn.Close()
+
+	targetRepo := resolveRepoDir(*repoDir)
+	targetSpec := strings.TrimSpace(*specPath)
+	if targetSpec == "" {
+		targetSpec = "spec.md"
+	}
+	harness := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	rows, cols := rpc.TerminalSize(os.Stdin)
+
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness:  harness,
+		RepoDir:  targetRepo,
+		Rows:     rows,
+		Cols:     cols,
+		Prompt:   prompt,
+		SpecPath: targetSpec,
+	})
+	if err != nil {
+		fatalf("start analysis PTY: %v", err)
+	}
+	attachSession(context.Background(), client, startResp.GetSessionId())
+}
+
+func cmdPlan(ctx context.Context, args []string) {
+	fs := flag.NewFlagSet("plan", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness; 'shell' for $SHELL)")
+	planPath := fs.String("plan", "plan.star", "target Starlark plan file path")
+	specPath := fs.String("spec", "", "optional approved Markdown specification file path")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	_ = fs.Parse(args)
+
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
+	}
+	defer conn.Close()
+
+	targetRepo := resolveRepoDir(*repoDir)
+	targetPlan := strings.TrimSpace(*planPath)
+	if targetPlan == "" {
+		targetPlan = "plan.star"
+	}
+	targetSpec := strings.TrimSpace(*specPath)
+	harness := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	rows, cols := rpc.TerminalSize(os.Stdin)
+
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:     cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness:  harness,
+		RepoDir:  targetRepo,
+		Rows:     rows,
+		Cols:     cols,
+		Prompt:   prompt,
+		PlanPath: targetPlan,
+		SpecPath: targetSpec,
+	})
+	if err != nil {
+		fatalf("start planning PTY: %v", err)
+	}
+	attachSession(context.Background(), client, startResp.GetSessionId())
 }
 
 func cmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string) {
