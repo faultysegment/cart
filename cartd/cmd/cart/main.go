@@ -16,6 +16,7 @@ import (
 
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/config"
+	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"github.com/faultysegment/cart/cartd/internal/tui"
@@ -194,7 +195,7 @@ func cmdTUI(ctx context.Context, args []string) {
 	}
 	repoDir := fs.String("repo", "", "target Git repository directory (default: current directory)")
 	planPath := fs.String("plan", "plan.star", "default plan file path for Plan/Run actions")
-	specPath := fs.String("spec", "spec.md", "default specification file path for Analyze actions")
+	specPath := fs.String("spec", "", "explicit default specification file path for Analyze actions (default: auto-generated under docs/cart/)")
 	_ = fs.Parse(args)
 
 	client, conn, err := connect(ctx)
@@ -208,15 +209,11 @@ func cmdTUI(ctx context.Context, args []string) {
 	if targetPlan == "" {
 		targetPlan = "plan.star"
 	}
-	targetSpec := strings.TrimSpace(*specPath)
-	if targetSpec == "" {
-		targetSpec = "spec.md"
-	}
 	isRemote := os.Getenv("CART_REMOTE") != ""
 	if err := tui.Run(context.Background(), client, tui.Config{
 		RepoDir:  targetRepo,
 		PlanPath: targetPlan,
-		SpecPath: targetSpec,
+		SpecPath: strings.TrimSpace(*specPath),
 		IsRemote: isRemote,
 	}); err != nil {
 		fatalf("tui error: %v", err)
@@ -270,7 +267,7 @@ func cmdAnalyze(ctx context.Context, args []string) {
 		fs.PrintDefaults()
 	}
 	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
-	specPath := fs.String("spec", "spec.md", "target Markdown specification file path")
+	specPath := fs.String("spec", "", "target Markdown specification file path (default: auto-generated under docs/cart/)")
 	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
 	_ = fs.Parse(args)
 
@@ -281,15 +278,15 @@ func cmdAnalyze(ctx context.Context, args []string) {
 	defer conn.Close()
 
 	targetRepo := resolveRepoDir(*repoDir)
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	targetSpec := strings.TrimSpace(*specPath)
 	if targetSpec == "" {
-		targetSpec = "spec.md"
+		targetSpec = plan.GenerateSpecPath(targetRepo, prompt, time.Now())
 	}
 	harness, err := resolveInteractiveHarness(ctx, client, *harnessFlag)
 	if err != nil {
 		fatalf("select analysis harness: %v", err)
 	}
-	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	rows, cols := rpc.TerminalSize(os.Stdin)
 
 	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{

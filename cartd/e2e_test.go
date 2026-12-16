@@ -967,3 +967,386 @@ fi
 		t.Fatalf("unexpected EvalPlan result: %+v", evalResp)
 	}
 }
+
+func TestDefaultAutoSpecPathEndToEnd(t *testing.T) {
+	binDir := t.TempDir()
+	cartdBin := filepath.Join(binDir, "cartd")
+	cartBin := filepath.Join(binDir, "cart")
+
+	buildEnv := []string{"CGO_ENABLED=0", "GOPROXY=off"}
+	runBin(t, ".", buildEnv, "go", "build", "-o", cartdBin, "./cmd/cartd")
+	runBin(t, ".", buildEnv, "go", "build", "-o", cartBin, "./cmd/cart")
+
+	// Verify `cart analyze --help` and `cart tui --help` document the auto-generated docs/cart/ default.
+	for _, sub := range []string{"analyze", "tui"} {
+		subHelp := runBin(t, binDir, nil, cartBin, sub, "--help")
+		if !strings.Contains(subHelp, "docs/cart/") {
+			t.Fatalf("expected `cart %s --help` to document docs/cart/ default, got:\n%s", sub, subHelp)
+		}
+		if strings.Contains(subHelp, `(default "spec.md")`) {
+			t.Fatalf("expected `cart %s --help` not to default --spec to spec.md, got:\n%s", sub, subHelp)
+		}
+	}
+
+	// Prepare isolated Git repository and daemon temp files.
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "auto-spec-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runBin(t, repoDir, nil, "git", "init", "-b", "main")
+	runBin(t, repoDir, nil, "git", "add", "-A")
+	runBin(t, repoDir, nil, "git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+	stateDir := filepath.Join(tmp, "state")
+	sockPath := filepath.Join(tmp, "cartd.sock")
+	cfgPath := filepath.Join(tmp, "config.json")
+	analysisPromptFile := filepath.Join(tmp, "analysis-prompt.txt")
+	tuiPlanPromptFile := filepath.Join(tmp, "tui-plan-prompt.txt")
+
+	mockPlanScript := `
+prompt="$1"
+if printf '%s' "$prompt" | grep -q 'grill-with-doc'; then
+  printf '%s' "$prompt" > "` + analysisPromptFile + `"
+  spec_path=$(printf '%s\n' "$prompt" | head -n 1 | cut -d'` + "`" + `' -f2)
+  if [ -z "$spec_path" ]; then
+    printf 'failed to parse spec_path from analysis prompt\n' >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$spec_path")"
+  cat <<EOF > "$spec_path"
+# Auto-Generated Specification
+
+Target: $spec_path
+
+## Acceptance Criteria
+- README.md contains auto-feature-complete.
+EOF
+  printf 'analysis ok: %s\n' "$spec_path"
+elif printf '%s' "$prompt" | grep -q 'Approved specification:'; then
+  printf '%s' "$prompt" > "` + tuiPlanPromptFile + `"
+  spec_path=$(printf '%s\n' "$prompt" | grep '^Read ' | head -n 1 | cut -d'` + "`" + `' -f2)
+  if [ -z "$spec_path" ] || [ ! -f "$spec_path" ]; then
+    printf 'missing approved spec: %s\n' "$spec_path" >&2
+    exit 1
+  fi
+  cat <<EOF > plan.star
+def plan(root):
+    return node(
+        id="implement-auto-feature",
+        base=root,
+        goal="implement feature from $spec_path",
+        inputs=["README.md", "$spec_path"],
+        allow_write=["README.md"],
+        executor="mock",
+        oracle=hermetic(cmd("grep -q 'auto-feature-complete' README.md")),
+        retries=0,
+    )
+EOF
+  printf 'tui planning ok: %s\n' "$spec_path"
+else
+  printf 'unexpected prompt: %s\n' "$prompt" >&2
+  exit 1
+fi
+`
+
+	daemonCmd := exec.Command(cartdBin, "--socket", sockPath, "--state-dir", stateDir, "--config", cfgPath)
+	daemonCmd.Env = append(os.Environ(),
+		"SHELL=/bin/sh",
+		"CART_MOCK_PLAN_CMD="+mockPlanScript,
+	)
+	if err := daemonCmd.Start(); err != nil {
+		t.Fatalf("start cartd: %v", err)
+	}
+	defer func() {
+		_ = daemonCmd.Process.Signal(os.Interrupt)
+		_, _ = daemonCmd.Process.Wait()
+	}()
+
+	sockDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(sockDeadline) {
+		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	cliEnv := []string{
+		"CART_SOCKET=" + sockPath,
+		"CART_CONFIG=" + cfgPath,
+		"CART_STATE_DIR=" + stateDir,
+		"CART_DAEMON_BIN=" + cartdBin,
+	}
+
+	// (a) `cart analyze --harness mock --repo <dir> "OAuth2 device flow"` without --spec resolves
+	// docs/cart/<YYYY-MM-DD>-oauth2-device-flow-spec.md, embeds parent-dir & commit-only-spec
+	// instructions, writes under docs/cart/, and a second run with the same topic resolves -2-spec.md
+	// without overwriting the first.
+	beforeDate1 := time.Now().Format("2006-01-02")
+	analyzeOut1 := runBin(t, tmp, cliEnv, cartBin, "analyze", "--harness", "mock", "--repo", repoDir, "OAuth2 device flow")
+	afterDate1 := time.Now().Format("2006-01-02")
+
+	prompt1Raw, err := os.ReadFile(analysisPromptFile)
+	if err != nil {
+		t.Fatalf("read first captured analysis prompt: %v", err)
+	}
+	prompt1 := string(prompt1Raw)
+
+	dateUsed1 := beforeDate1
+	spec1 := "docs/cart/" + beforeDate1 + "-oauth2-device-flow-spec.md"
+	if !strings.Contains(prompt1, spec1) && afterDate1 != beforeDate1 {
+		dateUsed1 = afterDate1
+		spec1 = "docs/cart/" + afterDate1 + "-oauth2-device-flow-spec.md"
+	}
+	if !strings.Contains(analyzeOut1, "analysis ok: "+spec1) {
+		t.Fatalf("expected first `cart analyze` output to contain %q, got:\n%s", "analysis ok: "+spec1, analyzeOut1)
+	}
+	for _, want := range []string{
+		"grill-with-doc",
+		spec1,
+		"OAuth2 device flow",
+		"Create parent directories (e.g., `docs/cart/`)",
+		"stage and commit only `" + spec1 + "`",
+		"git add -- " + spec1,
+		"never stage or commit unrelated working-tree files",
+	} {
+		if !strings.Contains(prompt1, want) {
+			t.Fatalf("expected first analysis prompt to contain %q, got:\n%s", want, prompt1)
+		}
+	}
+	spec1Full := filepath.Join(repoDir, filepath.FromSlash(spec1))
+	spec1Bytes, err := os.ReadFile(spec1Full)
+	if err != nil {
+		t.Fatalf("expected first analysis session to write %q: %v", spec1Full, err)
+	}
+	if !strings.Contains(string(spec1Bytes), "Target: "+spec1) {
+		t.Fatalf("unexpected %s contents:\n%s", spec1, string(spec1Bytes))
+	}
+
+	// Second run with the same topic must resolve -2-spec.md without overwriting spec1.
+	analyzeOut2 := runBin(t, tmp, cliEnv, cartBin, "analyze", "--harness", "mock", "--repo", repoDir, "OAuth2 device flow")
+	afterDate2 := time.Now().Format("2006-01-02")
+
+	prompt2Raw, err := os.ReadFile(analysisPromptFile)
+	if err != nil {
+		t.Fatalf("read second captured analysis prompt: %v", err)
+	}
+	prompt2 := string(prompt2Raw)
+
+	spec2 := "docs/cart/" + dateUsed1 + "-oauth2-device-flow-2-spec.md"
+	if afterDate2 != dateUsed1 && !strings.Contains(prompt2, spec2) {
+		spec2 = "docs/cart/" + afterDate2 + "-oauth2-device-flow-spec.md"
+	}
+	if !strings.Contains(analyzeOut2, "analysis ok: "+spec2) {
+		t.Fatalf("expected second `cart analyze` output to contain %q, got:\n%s", "analysis ok: "+spec2, analyzeOut2)
+	}
+	if !strings.Contains(prompt2, spec2) {
+		t.Fatalf("expected second analysis prompt to contain %q, got:\n%s", spec2, prompt2)
+	}
+	spec2Full := filepath.Join(repoDir, filepath.FromSlash(spec2))
+	spec2Bytes, err := os.ReadFile(spec2Full)
+	if err != nil {
+		t.Fatalf("expected second analysis session to write %q: %v", spec2Full, err)
+	}
+	if !strings.Contains(string(spec2Bytes), "Target: "+spec2) {
+		t.Fatalf("unexpected %s contents:\n%s", spec2, string(spec2Bytes))
+	}
+	spec1After, err := os.ReadFile(spec1Full)
+	if err != nil {
+		t.Fatalf("re-read %q after second analysis: %v", spec1Full, err)
+	}
+	if !bytes.Equal(spec1After, spec1Bytes) {
+		t.Fatalf("first spec %q was modified by second analysis run:\nbefore:\n%s\nafter:\n%s", spec1, string(spec1Bytes), string(spec1After))
+	}
+
+	// (b) Live tui.Model configured with SpecPath: "" (auto mode):
+	//     ModalAnalyze (`s`) -> type topic & verify live-previewed docs/cart/...-spec.md ->
+	//     StartPTY(ANALYSIS) -> ModalSpecReview -> [Enter] Proceed to Plan -> ModalPlan ->
+	//     StartPTY(PLANNING) -> ModalPlanReview (EvalPlan passes) -> [Esc] -> `p` auto-fills lastSessionSpecPath.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rawClient, conn, err := rpc.DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	recClient := &recordingCartClient{
+		CartServiceClient: rawClient,
+		doctorDone:        make(chan struct{}),
+	}
+	m := tui.NewModel(recClient, tui.Config{
+		RepoDir:  repoDir,
+		PlanPath: "plan.star",
+		SpecPath: "",
+	})
+	obs := &observableTUIModel{inner: m}
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer inR.Close()
+	defer inW.Close()
+
+	prog := tea.NewProgram(obs, tea.WithInput(inR), tea.WithOutput(io.Discard))
+	progErrCh := make(chan error, 1)
+	go func() {
+		_, runErr := prog.Run()
+		progErrCh <- runErr
+	}()
+
+	sendSync := func(msg tea.Msg) {
+		t.Helper()
+		prog.Send(msg)
+		done := make(chan struct{})
+		prog.Send(tuiSyncMsg{done: done})
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for TUI to process message %T", msg)
+		}
+	}
+	waitView := func(substrs ...string) string {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			v := obs.SnapshotView()
+			ok := true
+			for _, s := range substrs {
+				if !strings.Contains(v, s) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return v
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for TUI view containing %v; last view:\n%s", substrs, obs.SnapshotView())
+		return ""
+	}
+
+	select {
+	case <-recClient.doctorDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for TUI Init Doctor RPC")
+	}
+
+	sendSync(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Open ModalAnalyze (`s`) in auto mode and verify default docs/cart/YYYY-MM-DD-spec.md preview.
+	tuiDateBefore := time.Now().Format("2006-01-02")
+	sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	waitView("Analyze & Write Spec", "docs/cart/", "-spec.md")
+
+	// Type topic and verify live-previewed docs/cart/YYYY-MM-DD-billing-retry-flow-spec.md.
+	const tuiTopic = "Billing retry flow"
+	for _, r := range tuiTopic {
+		sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	tuiDateAfter := time.Now().Format("2006-01-02")
+	tuiSpecPath := "docs/cart/" + tuiDateBefore + "-billing-retry-flow-spec.md"
+	if !strings.Contains(obs.SnapshotView(), tuiSpecPath) && tuiDateAfter != tuiDateBefore {
+		tuiSpecPath = "docs/cart/" + tuiDateAfter + "-billing-retry-flow-spec.md"
+	}
+	waitView("Analyze & Write Spec", tuiSpecPath)
+
+	// Move to harness picker (Tab x2), select `< mock >`, launch analysis PTY.
+	sendSync(tea.KeyMsg{Type: tea.KeyTab})
+	sendSync(tea.KeyMsg{Type: tea.KeyTab})
+	for i := 0; i < 6 && !strings.Contains(obs.SnapshotView(), "< mock >"); i++ {
+		sendSync(tea.KeyMsg{Type: tea.KeyRight})
+	}
+	if !strings.Contains(obs.SnapshotView(), "< mock >") {
+		t.Fatalf("could not select mock harness in ModalAnalyze:\n%s", obs.SnapshotView())
+	}
+	prog.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Wait for analysis PTY to write the auto-generated spec file and open ModalSpecReview.
+	waitView("Spec Review: "+tuiSpecPath, "# Auto-Generated Specification", "Target: "+tuiSpecPath, "Proceed to Plan")
+
+	if _, err := os.Stat(filepath.Join(repoDir, filepath.FromSlash(tuiSpecPath))); err != nil {
+		t.Fatalf("expected TUI analysis spec file %q on disk: %v", tuiSpecPath, err)
+	}
+
+	// Press [Enter] in ModalSpecReview -> Proceed to Plan (ModalPlan pre-filled with tuiSpecPath).
+	sendSync(tea.KeyMsg{Type: tea.KeyEnter})
+	waitView("Plan with LLM", tuiSpecPath)
+
+	// Ensure `< mock >` harness is selected in ModalPlan and press [Enter] to launch StartPTY(PLANNING).
+	if !strings.Contains(obs.SnapshotView(), "< mock >") {
+		sendSync(tea.KeyMsg{Type: tea.KeyTab})
+		sendSync(tea.KeyMsg{Type: tea.KeyTab})
+		sendSync(tea.KeyMsg{Type: tea.KeyTab})
+		for i := 0; i < 6 && !strings.Contains(obs.SnapshotView(), "< mock >"); i++ {
+			sendSync(tea.KeyMsg{Type: tea.KeyRight})
+		}
+	}
+	if !strings.Contains(obs.SnapshotView(), "< mock >") {
+		t.Fatalf("could not select mock harness in ModalPlan:\n%s", obs.SnapshotView())
+	}
+	prog.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Wait for planning PTY to write plan.star and ModalPlanReview to show evaluated graph digest.
+	waitView("Plan Review: plan.star", "Graph Digest:", "implement-auto-feature")
+
+	// Return to main screen (`Esc`) and press `p` -> verify ModalPlan auto-fills lastSessionSpecPath.
+	sendSync(tea.KeyMsg{Type: tea.KeyEsc})
+	waitView("cart tui", "Runs", "Graph & Nodes")
+	sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+	waitView("Plan with LLM", tuiSpecPath)
+
+	prog.Quit()
+	select {
+	case runErr := <-progErrCh:
+		if runErr != nil {
+			t.Fatalf("tea.Program.Run failed: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tea.Program to quit")
+	}
+
+	// Verify recorded StartPTY calls from TUI included ANALYSIS and PLANNING with tuiSpecPath.
+	reqs := recClient.recordedStartPTY()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 TUI StartPTY calls (ANALYSIS + PLANNING), got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].GetKind() != cartv1.PTYKind_PTY_KIND_ANALYSIS || reqs[0].GetSpecPath() != tuiSpecPath || reqs[0].GetPrompt() != tuiTopic || reqs[0].GetHarness() != "mock" {
+		t.Fatalf("unexpected TUI ANALYSIS StartPTY request: %+v", reqs[0])
+	}
+	if reqs[1].GetKind() != cartv1.PTYKind_PTY_KIND_PLANNING || reqs[1].GetSpecPath() != tuiSpecPath || reqs[1].GetPlanPath() != "plan.star" || reqs[1].GetHarness() != "mock" {
+		t.Fatalf("unexpected TUI PLANNING StartPTY request: %+v", reqs[1])
+	}
+
+	// Verify planner prompt referenced tuiSpecPath and generated plan.star passes EvalPlan.
+	tuiPlanPromptRaw, err := os.ReadFile(tuiPlanPromptFile)
+	if err != nil {
+		t.Fatalf("read captured tui plan prompt: %v", err)
+	}
+	for _, want := range []string{"Approved specification:", tuiSpecPath, "plan.star"} {
+		if !strings.Contains(string(tuiPlanPromptRaw), want) {
+			t.Fatalf("expected TUI planner prompt to contain %q, got:\n%s", want, string(tuiPlanPromptRaw))
+		}
+	}
+
+	planBytes, err := os.ReadFile(filepath.Join(repoDir, "plan.star"))
+	if err != nil {
+		t.Fatalf("expected planner to write plan.star: %v", err)
+	}
+	evalResp, err := rawClient.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+		Filename: "plan.star",
+		Source:   planBytes,
+	})
+	if err != nil {
+		t.Fatalf("EvalPlan(plan.star) failed: %v", err)
+	}
+	if evalResp.GetGraph().GetDigest() == "" || evalResp.GetGraph().GetTargetId() != "implement-auto-feature" {
+		t.Fatalf("unexpected EvalPlan result: %+v", evalResp)
+	}
+}
