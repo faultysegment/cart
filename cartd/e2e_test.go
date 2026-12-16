@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/rpc"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"github.com/faultysegment/cart/cartd/internal/tui"
+	"google.golang.org/grpc"
 )
 
 func runBin(t *testing.T, dir string, env []string, bin string, args ...string) string {
@@ -486,5 +489,481 @@ printf 'planned ok\n'
 	}
 	if got := runBin(t, repoDir, nil, "git", "show", "feat/tui-e2e:README.md"); !strings.Contains(got, "tui-generated") {
 		t.Fatalf("applied branch missing tui-generated content: %q", got)
+	}
+}
+
+type tuiSyncMsg struct {
+	done chan struct{}
+}
+
+type observableTUIModel struct {
+	inner *tui.Model
+	mu    sync.Mutex
+	view  string
+}
+
+func (o *observableTUIModel) Init() tea.Cmd {
+	return o.inner.Init()
+}
+
+func (o *observableTUIModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if s, ok := msg.(tuiSyncMsg); ok {
+		v := o.inner.View()
+		o.mu.Lock()
+		o.view = v
+		o.mu.Unlock()
+		close(s.done)
+		return o, nil
+	}
+	_, cmd := o.inner.Update(msg)
+	v := o.inner.View()
+	o.mu.Lock()
+	o.view = v
+	o.mu.Unlock()
+	return o, cmd
+}
+
+func (o *observableTUIModel) View() string {
+	return o.inner.View()
+}
+
+func (o *observableTUIModel) SnapshotView() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.view
+}
+
+type recordingCartClient struct {
+	cartv1.CartServiceClient
+	mu           sync.Mutex
+	startPTYReqs []*cartv1.StartPTYRequest
+	doctorDone   chan struct{}
+	doctorOnce   sync.Once
+}
+
+func (c *recordingCartClient) Doctor(ctx context.Context, req *cartv1.DoctorRequest, opts ...grpc.CallOption) (*cartv1.DoctorResponse, error) {
+	resp, err := c.CartServiceClient.Doctor(ctx, req, opts...)
+	c.doctorOnce.Do(func() { close(c.doctorDone) })
+	return resp, err
+}
+
+func (c *recordingCartClient) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest, opts ...grpc.CallOption) (*cartv1.StartPTYResponse, error) {
+	c.mu.Lock()
+	c.startPTYReqs = append(c.startPTYReqs, &cartv1.StartPTYRequest{
+		Kind:     req.GetKind(),
+		Harness:  req.GetHarness(),
+		RunId:    req.GetRunId(),
+		NodeId:   req.GetNodeId(),
+		RepoDir:  req.GetRepoDir(),
+		Rows:     req.GetRows(),
+		Cols:     req.GetCols(),
+		Prompt:   req.GetPrompt(),
+		PlanPath: req.GetPlanPath(),
+		SpecPath: req.GetSpecPath(),
+	})
+	c.mu.Unlock()
+	return c.CartServiceClient.StartPTY(ctx, req, opts...)
+}
+
+func (c *recordingCartClient) recordedStartPTY() []*cartv1.StartPTYRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]*cartv1.StartPTYRequest(nil), c.startPTYReqs...)
+}
+
+func TestAnalysisToPlanningEndToEnd(t *testing.T) {
+	binDir := t.TempDir()
+	cartdBin := filepath.Join(binDir, "cartd")
+	cartBin := filepath.Join(binDir, "cart")
+
+	buildEnv := []string{"CGO_ENABLED=0", "GOPROXY=off"}
+	runBin(t, ".", buildEnv, "go", "build", "-o", cartdBin, "./cmd/cartd")
+	runBin(t, ".", buildEnv, "go", "build", "-o", cartBin, "./cmd/cart")
+
+	// (c) Verify CLI help & --help output document --spec and the new subcommands.
+	helpOut := runBin(t, binDir, nil, cartBin, "help")
+	for _, want := range []string{
+		"cart tui [--repo <dir>] [--plan <path>] [--spec <path>]",
+		"cart analyze",
+		"cart plan",
+	} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("expected `cart help` to contain %q, got:\n%s", want, helpOut)
+		}
+	}
+	for _, sub := range []string{"analyze", "plan", "tui"} {
+		subHelp := runBin(t, binDir, nil, cartBin, sub, "--help")
+		if !strings.Contains(subHelp, "--spec") {
+			t.Fatalf("expected `cart %s --help` to document --spec, got:\n%s", sub, subHelp)
+		}
+	}
+
+	// Prepare isolated Git repository and daemon temp files.
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "analysis-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runBin(t, repoDir, nil, "git", "init", "-b", "main")
+	runBin(t, repoDir, nil, "git", "add", "-A")
+	runBin(t, repoDir, nil, "git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+	stateDir := filepath.Join(tmp, "state")
+	sockPath := filepath.Join(tmp, "cartd.sock")
+	cfgPath := filepath.Join(tmp, "config.json")
+	analysisPromptFile := filepath.Join(tmp, "analysis-prompt.txt")
+	cliPlanPromptFile := filepath.Join(tmp, "cli-plan-prompt.txt")
+	tuiPlanPromptFile := filepath.Join(tmp, "tui-plan-prompt.txt")
+
+	mockPlanScript := `
+prompt="$1"
+if printf '%s' "$prompt" | grep -q 'grill-with-doc'; then
+  printf '%s' "$prompt" > "` + analysisPromptFile + `"
+  cat <<'EOF' > design.md
+# Feature Design Specification
+
+## Goal
+Add the requested feature to README.md.
+
+## Acceptance Criteria
+- README.md contains feature-complete.
+EOF
+  printf 'analysis ok\n'
+elif printf '%s' "$prompt" | grep -q 'cli-plan.star'; then
+  printf '%s' "$prompt" > "` + cliPlanPromptFile + `"
+  test -f design.md
+  cat <<'EOF' > cli-plan.star
+def plan(root):
+    return node(
+        id="cli-feature",
+        base=root,
+        goal="implement feature from design.md via cli",
+        inputs=["README.md", "design.md"],
+        allow_write=["README.md"],
+        executor="mock",
+        oracle=hermetic(cmd("grep -q 'feature-complete' README.md")),
+        retries=0,
+    )
+EOF
+  printf 'cli planning ok\n'
+elif printf '%s' "$prompt" | grep -q 'Approved specification:'; then
+  printf '%s' "$prompt" > "` + tuiPlanPromptFile + `"
+  test -f design.md
+  cat <<'EOF' > plan.star
+def plan(root):
+    return node(
+        id="implement-feature",
+        base=root,
+        goal="implement feature from design.md",
+        inputs=["README.md", "design.md"],
+        allow_write=["README.md"],
+        executor="mock",
+        oracle=hermetic(cmd("grep -q 'feature-complete' README.md")),
+        retries=0,
+    )
+EOF
+  printf 'tui planning ok\n'
+else
+  printf 'unexpected prompt: %s\n' "$prompt" >&2
+  exit 1
+fi
+`
+
+	daemonCmd := exec.Command(cartdBin, "--socket", sockPath, "--state-dir", stateDir, "--config", cfgPath)
+	daemonCmd.Env = append(os.Environ(),
+		"SHELL=/bin/sh",
+		"CART_MOCK_PLAN_CMD="+mockPlanScript,
+	)
+	if err := daemonCmd.Start(); err != nil {
+		t.Fatalf("start cartd: %v", err)
+	}
+	defer func() {
+		_ = daemonCmd.Process.Signal(os.Interrupt)
+		_, _ = daemonCmd.Process.Wait()
+	}()
+
+	sockDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(sockDeadline) {
+		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	cliEnv := []string{
+		"CART_SOCKET=" + sockPath,
+		"CART_CONFIG=" + cfgPath,
+		"CART_STATE_DIR=" + stateDir,
+		"CART_DAEMON_BIN=" + cartdBin,
+	}
+
+	// (a) Run `cart analyze --harness mock --spec design.md --repo <dir> "add feature"` via real CLI binary.
+	analyzeOut := runBin(t, tmp, cliEnv, cartBin, "analyze", "--harness", "mock", "--spec", "design.md", "--repo", repoDir, "add feature")
+	if !strings.Contains(analyzeOut, "analysis ok") {
+		t.Fatalf("expected `cart analyze` output to contain 'analysis ok', got:\n%s", analyzeOut)
+	}
+	analysisPromptRaw, err := os.ReadFile(analysisPromptFile)
+	if err != nil {
+		t.Fatalf("read captured analysis prompt: %v", err)
+	}
+	analysisPrompt := string(analysisPromptRaw)
+	for _, want := range []string{"grill-with-doc", "design.md", "add feature"} {
+		if !strings.Contains(analysisPrompt, want) {
+			t.Fatalf("expected analysis prompt to contain %q, got:\n%s", want, analysisPrompt)
+		}
+	}
+	specRaw, err := os.ReadFile(filepath.Join(repoDir, "design.md"))
+	if err != nil {
+		t.Fatalf("expected analysis session to write design.md: %v", err)
+	}
+	if !strings.Contains(string(specRaw), "# Feature Design Specification") {
+		t.Fatalf("unexpected design.md contents:\n%s", string(specRaw))
+	}
+
+	// Also exercise `cart plan` CLI subcommand with --spec and verify its generated plan passes `cart eval`.
+	cliPlanOut := runBin(t, tmp, cliEnv, cartBin, "plan", "--harness", "mock", "--plan", "cli-plan.star", "--spec", "design.md", "--repo", repoDir, "draft cli plan")
+	if !strings.Contains(cliPlanOut, "cli planning ok") {
+		t.Fatalf("expected `cart plan` output to contain 'cli planning ok', got:\n%s", cliPlanOut)
+	}
+	cliPlanPromptRaw, err := os.ReadFile(cliPlanPromptFile)
+	if err != nil {
+		t.Fatalf("read captured cli plan prompt: %v", err)
+	}
+	for _, want := range []string{"Approved specification:", "design.md", "cli-plan.star", "draft cli plan"} {
+		if !strings.Contains(string(cliPlanPromptRaw), want) {
+			t.Fatalf("expected cli plan prompt to contain %q, got:\n%s", want, string(cliPlanPromptRaw))
+		}
+	}
+	cliEvalOut := runBin(t, tmp, cliEnv, cartBin, "eval", filepath.Join(repoDir, "cli-plan.star"))
+	if !strings.Contains(cliEvalOut, "Graph Digest:") || !strings.Contains(cliEvalOut, "cli-feature") {
+		t.Fatalf("unexpected `cart eval cli-plan.star` output:\n%s", cliEvalOut)
+	}
+
+	// Verify `--harness shell` and relative `--repo .` resolve against the CLI cwd and spawn $SHELL cleanly.
+	shellCmd := exec.Command(cartBin, "analyze", "--harness", "shell", "--repo", ".")
+	shellCmd.Dir = repoDir
+	shellCmd.Env = append(os.Environ(), cliEnv...)
+	shellCmd.Stdin = strings.NewReader("printf 'SHELL_%s PWD=%s\\n' READY \"$PWD\"; exit\n")
+	shellOut, err := shellCmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(shellOut), "SHELL_READY") || !strings.Contains(string(shellOut), "PWD="+repoDir) {
+		t.Fatalf("expected `cart analyze --harness shell --repo .` to spawn $SHELL in %q: err=%v out=%q", repoDir, err, string(shellOut))
+	}
+
+	// Verify invalid harness returns a clean error instead of spawning a PTY.
+	badHarnessCmd := exec.Command(cartBin, "analyze", "--harness", "nonexistent-harness", "--repo", repoDir)
+	badHarnessCmd.Dir = tmp
+	badHarnessCmd.Env = append(os.Environ(), cliEnv...)
+	badOut, badErr := badHarnessCmd.CombinedOutput()
+	if badErr == nil || !strings.Contains(string(badOut), "unknown harness adapter") {
+		t.Fatalf("expected invalid harness error for `cart analyze --harness nonexistent-harness`, err=%v out=%q", badErr, string(badOut))
+	}
+
+	// Verify Doctor fallback when no non-mock harness is ready falls back cleanly to $SHELL with a stderr notice.
+	noReadyTmp := t.TempDir()
+	noReadySock := filepath.Join(noReadyTmp, "cartd.sock")
+	noReadyState := filepath.Join(noReadyTmp, "state")
+	noReadyCfg := filepath.Join(noReadyTmp, "config.json")
+	noReadyCfgJSON := `{"socket_path":"` + noReadySock + `","state_dir":"` + noReadyState + `","harnesses":{"agy":{"name":"agy","binary":"/nonexistent/agy","max_concurrency":1},"claude":{"name":"claude","binary":"/nonexistent/claude","max_concurrency":1},"mock":{"name":"mock","binary":"mock","max_concurrency":1,"risk_acked":true}}}`
+	if err := os.WriteFile(noReadyCfg, []byte(noReadyCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noReadyDaemon := exec.Command(cartdBin, "--socket", noReadySock, "--state-dir", noReadyState, "--config", noReadyCfg)
+	noReadyDaemon.Env = append(os.Environ(), "SHELL=/bin/sh")
+	if err := noReadyDaemon.Start(); err != nil {
+		t.Fatalf("start no-ready cartd: %v", err)
+	}
+	defer func() {
+		_ = noReadyDaemon.Process.Signal(os.Interrupt)
+		_, _ = noReadyDaemon.Process.Wait()
+	}()
+	noReadyDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(noReadyDeadline) {
+		if c, derr := net.DialTimeout("unix", noReadySock, 50*time.Millisecond); derr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	fallbackCmd := exec.Command(cartBin, "analyze", "--repo", repoDir)
+	fallbackCmd.Dir = tmp
+	fallbackCmd.Env = append(os.Environ(),
+		"CART_SOCKET="+noReadySock,
+		"CART_CONFIG="+noReadyCfg,
+		"CART_STATE_DIR="+noReadyState,
+		"CART_DAEMON_BIN="+cartdBin,
+	)
+	fallbackCmd.Stdin = strings.NewReader("printf 'DOCTOR_FALLBACK_%s\\n' OK; exit\n")
+	fallbackOut, fallbackErr := fallbackCmd.CombinedOutput()
+	if fallbackErr != nil || !strings.Contains(string(fallbackOut), "DOCTOR_FALLBACK_OK") || !strings.Contains(string(fallbackOut), "falling back to $SHELL") {
+		t.Fatalf("expected Doctor fallback to $SHELL when no ready harness exists: err=%v out=%q", fallbackErr, string(fallbackOut))
+	}
+
+	// (b) Drive live tui.Model against cartd:
+	//     ModalAnalyze -> StartPTY(ANALYSIS) -> ModalSpecReview (design.md) -> [Enter] Proceed to Plan ->
+	//     ModalPlan -> StartPTY(PLANNING) -> ModalPlanReview (EvalPlan of plan.star).
+	if err := os.Remove(filepath.Join(repoDir, "design.md")); err != nil {
+		t.Fatalf("remove design.md before TUI analysis pass: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rawClient, conn, err := rpc.DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	recClient := &recordingCartClient{
+		CartServiceClient: rawClient,
+		doctorDone:        make(chan struct{}),
+	}
+	m := tui.NewModel(recClient, tui.Config{
+		RepoDir:  repoDir,
+		PlanPath: "plan.star",
+		SpecPath: "design.md",
+	})
+	obs := &observableTUIModel{inner: m}
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer inR.Close()
+	defer inW.Close()
+
+	prog := tea.NewProgram(obs, tea.WithInput(inR), tea.WithOutput(io.Discard))
+	progErrCh := make(chan error, 1)
+	go func() {
+		_, runErr := prog.Run()
+		progErrCh <- runErr
+	}()
+
+	sendSync := func(msg tea.Msg) {
+		t.Helper()
+		prog.Send(msg)
+		done := make(chan struct{})
+		prog.Send(tuiSyncMsg{done: done})
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for TUI to process message %T", msg)
+		}
+	}
+	waitView := func(substrs ...string) string {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			v := obs.SnapshotView()
+			ok := true
+			for _, s := range substrs {
+				if !strings.Contains(v, s) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return v
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for TUI view containing %v; last view:\n%s", substrs, obs.SnapshotView())
+		return ""
+	}
+
+	select {
+	case <-recClient.doctorDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for TUI Init Doctor RPC")
+	}
+
+	sendSync(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Open ModalAnalyze (`s`), move to harness picker (Tab x2), select `< mock >`, launch analysis PTY.
+	sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	waitView("Analyze & Write Spec", "design.md")
+	sendSync(tea.KeyMsg{Type: tea.KeyTab})
+	sendSync(tea.KeyMsg{Type: tea.KeyTab})
+	for i := 0; i < 6 && !strings.Contains(obs.SnapshotView(), "< mock >"); i++ {
+		sendSync(tea.KeyMsg{Type: tea.KeyRight})
+	}
+	if !strings.Contains(obs.SnapshotView(), "< mock >") {
+		t.Fatalf("could not select mock harness in ModalAnalyze:\n%s", obs.SnapshotView())
+	}
+	prog.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Wait for analysis PTY to finish writing design.md and land in ModalSpecReview.
+	waitView("Spec Review: design.md", "# Feature Design Specification", "Proceed to Plan")
+
+	// Press [Enter] in ModalSpecReview -> Proceed to Plan (ModalPlan pre-filled with design.md).
+	sendSync(tea.KeyMsg{Type: tea.KeyEnter})
+	waitView("Plan with LLM", "design.md")
+
+	// Ensure `< mock >` harness is selected in ModalPlan and press [Enter] to launch StartPTY(PLANNING).
+	if !strings.Contains(obs.SnapshotView(), "< mock >") {
+		sendSync(tea.KeyMsg{Type: tea.KeyTab})
+		sendSync(tea.KeyMsg{Type: tea.KeyTab})
+		sendSync(tea.KeyMsg{Type: tea.KeyTab})
+		for i := 0; i < 6 && !strings.Contains(obs.SnapshotView(), "< mock >"); i++ {
+			sendSync(tea.KeyMsg{Type: tea.KeyRight})
+		}
+	}
+	if !strings.Contains(obs.SnapshotView(), "< mock >") {
+		t.Fatalf("could not select mock harness in ModalPlan:\n%s", obs.SnapshotView())
+	}
+	prog.Send(tea.KeyMsg{Type: tea.KeyEnter})
+
+	// Wait for planning PTY to write plan.star and ModalPlanReview to show evaluated graph digest.
+	waitView("Plan Review: plan.star", "Graph Digest:", "implement-feature")
+
+	prog.Quit()
+	select {
+	case runErr := <-progErrCh:
+		if runErr != nil {
+			t.Fatalf("tea.Program.Run failed: %v", runErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tea.Program to quit")
+	}
+
+	// Verify recorded StartPTY calls from TUI included ANALYSIS and PLANNING with design.md.
+	reqs := recClient.recordedStartPTY()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 TUI StartPTY calls (ANALYSIS + PLANNING), got %d: %+v", len(reqs), reqs)
+	}
+	if reqs[0].GetKind() != cartv1.PTYKind_PTY_KIND_ANALYSIS || reqs[0].GetSpecPath() != "design.md" || reqs[0].GetHarness() != "mock" {
+		t.Fatalf("unexpected TUI ANALYSIS StartPTY request: %+v", reqs[0])
+	}
+	if reqs[1].GetKind() != cartv1.PTYKind_PTY_KIND_PLANNING || reqs[1].GetSpecPath() != "design.md" || reqs[1].GetPlanPath() != "plan.star" || reqs[1].GetHarness() != "mock" {
+		t.Fatalf("unexpected TUI PLANNING StartPTY request: %+v", reqs[1])
+	}
+
+	// Verify planner prompt referenced design.md and generated plan.star passes EvalPlan.
+	tuiPlanPromptRaw, err := os.ReadFile(tuiPlanPromptFile)
+	if err != nil {
+		t.Fatalf("read captured tui plan prompt: %v", err)
+	}
+	for _, want := range []string{"Approved specification:", "design.md", "plan.star"} {
+		if !strings.Contains(string(tuiPlanPromptRaw), want) {
+			t.Fatalf("expected TUI planner prompt to contain %q, got:\n%s", want, string(tuiPlanPromptRaw))
+		}
+	}
+
+	planBytes, err := os.ReadFile(filepath.Join(repoDir, "plan.star"))
+	if err != nil {
+		t.Fatalf("expected planner to write plan.star: %v", err)
+	}
+	evalResp, err := rawClient.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+		Filename: "plan.star",
+		Source:   planBytes,
+	})
+	if err != nil {
+		t.Fatalf("EvalPlan(plan.star) failed: %v", err)
+	}
+	if evalResp.GetGraph().GetDigest() == "" || evalResp.GetGraph().GetTargetId() != "implement-feature" {
+		t.Fatalf("unexpected EvalPlan result: %+v", evalResp)
 	}
 }

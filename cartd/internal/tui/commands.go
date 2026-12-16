@@ -143,7 +143,57 @@ func cleanRunCmd(client cartv1.CartServiceClient, runID, repoDir string) tea.Cmd
 	}
 }
 
-func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, planPath string) tea.Cmd {
+func loadSpecFileCmd(repoDir, specPath string) tea.Cmd {
+	return func() tea.Msg {
+		specPath = strings.TrimSpace(specPath)
+		if specPath == "" {
+			specPath = "spec.md"
+		}
+		fullPath := resolveSpecPath(repoDir, specPath)
+		fi, err := os.Stat(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec file %q not found", fullPath)}
+			}
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("stat %q: %w", fullPath, err)}
+		}
+		if fi.IsDir() {
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec path %q is a directory, expected a Markdown file", fullPath)}
+		}
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("read %q: %w", fullPath, err)}
+		}
+		content := string(data)
+		if strings.TrimSpace(content) == "" {
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec file %q is empty", fullPath)}
+		}
+		return specLoadedMsg{specPath: specPath, content: content}
+	}
+}
+
+func startAnalysisPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, specPath string) tea.Cmd {
+	return func() tea.Msg {
+		rows, cols := rpc.TerminalSize(os.Stdin)
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			Harness:  harness,
+			RepoDir:  repoDir,
+			Rows:     rows,
+			Cols:     cols,
+			Prompt:   prompt,
+			SpecPath: specPath,
+		})
+		if err != nil {
+			return analyzePTYStartedMsg{specPath: specPath, err: err}
+		}
+		return analyzePTYStartedMsg{sessionID: resp.GetSessionId(), specPath: specPath}
+	}
+}
+
+func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, planPath, specPath string) tea.Cmd {
 	return func() tea.Msg {
 		rows, cols := rpc.TerminalSize(os.Stdin)
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
@@ -156,6 +206,7 @@ func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prom
 			Cols:     cols,
 			Prompt:   prompt,
 			PlanPath: planPath,
+			SpecPath: specPath,
 		})
 		if err != nil {
 			return planPTYStartedMsg{planPath: planPath, err: err}
@@ -293,7 +344,7 @@ func loadDiffOrPlanCmd(isRemote bool, repoDir, planPath string, run *cartv1.GetR
 		if header.Len() > 0 {
 			return diffLoadedMsg{key: key, text: header.String() + "\n(no exported branch yet)"}
 		}
-		return diffLoadedMsg{key: key, text: fmt.Sprintf("No exported branch selected and %q not found.\nPress 'p' to plan with an LLM.", fullPath)}
+		return diffLoadedMsg{key: key, text: fmt.Sprintf("No exported branch selected and %q not found.\nPress 's' to analyze/write a spec or 'p' to plan with an LLM.", fullPath)}
 	}
 }
 
@@ -312,14 +363,27 @@ func runLocalGitDiff(repoDir, branch string) string {
 	return strings.TrimSpace(out.String())
 }
 
+func resolveRepoPath(repoDir, path string) string {
+	if filepath.IsAbs(path) || repoDir == "" {
+		return path
+	}
+	return filepath.Join(repoDir, path)
+}
+
 func resolvePlanPath(repoDir, planPath string) string {
+	planPath = strings.TrimSpace(planPath)
 	if planPath == "" {
 		planPath = "plan.star"
 	}
-	if filepath.IsAbs(planPath) || repoDir == "" {
-		return planPath
+	return resolveRepoPath(repoDir, planPath)
+}
+
+func resolveSpecPath(repoDir, specPath string) string {
+	specPath = strings.TrimSpace(specPath)
+	if specPath == "" {
+		specPath = "spec.md"
 	}
-	return filepath.Join(repoDir, planPath)
+	return resolveRepoPath(repoDir, specPath)
 }
 
 func findNodeSpec(g *cartv1.GraphIR, id string) *cartv1.NodeSpec {

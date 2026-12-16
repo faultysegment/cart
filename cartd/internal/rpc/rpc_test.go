@@ -369,6 +369,204 @@ func TestStartPTYPlanningUsesAdapterPlanCommandAndPrompt(t *testing.T) {
 	}
 }
 
+func TestStartPTYPlanningFlowsSpecPathIntoPrompt(t *testing.T) {
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'PLAN_PROMPT=%s\n' "$1"`)
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "plan-spec-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:     cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness:  "mock",
+		RepoDir:  t.TempDir(),
+		Rows:     24,
+		Cols:     80,
+		Prompt:   "implement spec",
+		PlanPath: "plans/feature.star",
+		SpecPath: "docs/feature-spec.md",
+	})
+	if err != nil || startResp.SessionId == "" {
+		t.Fatalf("StartPTY(PLANNING with SpecPath) failed: resp=%+v err=%v", startResp, err)
+	}
+
+	stream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&cartv1.PTYFrame{SessionId: startResp.SessionId}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for {
+		frame, rerr := stream.Recv()
+		if rerr != nil {
+			break
+		}
+		out.Write(frame.Data)
+		if frame.Exited {
+			break
+		}
+	}
+	got := out.String()
+	for _, want := range []string{
+		"PLAN_PROMPT=",
+		"plans/feature.star",
+		"docs/feature-spec.md",
+		"Approved specification:",
+		"implement spec",
+		"def plan(root):",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("planning PTY output with spec missing %q, got:\n%s", want, got)
+		}
+	}
+}
+
+func TestStartPTYAnalysisHarnessShellFallbackAndInvalidHarness(t *testing.T) {
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'ANALYSIS_PROMPT=%s\nPWD=%s\nTERM=%s\n' "$1" "$PWD" "$TERM"`)
+	t.Setenv("SHELL", "/bin/sh")
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "analysis-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1) Invalid harness must be rejected with InvalidArgument.
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "nonexistent-harness",
+		RepoDir: t.TempDir(),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for unknown harness in PTY_KIND_ANALYSIS, got %v", err)
+	}
+
+	// 2) Valid harness launches adapter.PlanCommand with BuildAnalysisPrompt as KindAnalysis.
+	repoDir := t.TempDir()
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness:  "mock",
+		RepoDir:  repoDir,
+		Rows:     24,
+		Cols:     80,
+		Prompt:   "clarify cache eviction rules",
+		SpecPath: "docs/cache-spec.md",
+	})
+	if err != nil || startResp.SessionId == "" {
+		t.Fatalf("StartPTY(ANALYSIS, harness=mock) failed: resp=%+v err=%v", startResp, err)
+	}
+	info, err := srv.deps.PTYManager.GetInfo(startResp.SessionId)
+	if err != nil {
+		t.Fatalf("GetInfo(analysis): %v", err)
+	}
+	if info.Kind != ptymgr.KindAnalysis {
+		t.Fatalf("expected PTY kind %q, got %q", ptymgr.KindAnalysis, info.Kind)
+	}
+	if info.Harness != "mock" {
+		t.Fatalf("expected harness %q, got %q", "mock", info.Harness)
+	}
+
+	stream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&cartv1.PTYFrame{SessionId: startResp.SessionId}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for {
+		frame, rerr := stream.Recv()
+		if rerr != nil {
+			break
+		}
+		out.Write(frame.Data)
+		if frame.Exited {
+			break
+		}
+	}
+	got := out.String()
+	for _, want := range []string{
+		"ANALYSIS_PROMPT=",
+		"docs/cache-spec.md",
+		"clarify cache eviction rules",
+		"grill-with-doc",
+		"do NOT write `plan.star` yet",
+		"TERM=xterm-256color",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("analysis PTY output missing %q, got:\n%s", want, got)
+		}
+	}
+
+	// 3) Empty harness falls back to $SHELL as KindAnalysis.
+	shellResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "",
+		RepoDir: repoDir,
+		Rows:    24,
+		Cols:    80,
+	})
+	if err != nil || shellResp.SessionId == "" {
+		t.Fatalf("StartPTY(ANALYSIS, shell fallback) failed: resp=%+v err=%v", shellResp, err)
+	}
+	shellInfo, err := srv.deps.PTYManager.GetInfo(shellResp.SessionId)
+	if err != nil {
+		t.Fatalf("GetInfo(shell fallback): %v", err)
+	}
+	if shellInfo.Kind != ptymgr.KindAnalysis {
+		t.Fatalf("expected shell fallback PTY kind %q, got %q", ptymgr.KindAnalysis, shellInfo.Kind)
+	}
+
+	shellStream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shellStream.Send(&cartv1.PTYFrame{
+		SessionId: shellResp.SessionId,
+		Data:      []byte("printf 'analysis-shell-fallback-ok\\n'; exit 0\n"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var shellOut strings.Builder
+	shellExited := false
+	for {
+		frame, rerr := shellStream.Recv()
+		if rerr != nil {
+			break
+		}
+		shellOut.Write(frame.Data)
+		if frame.Exited {
+			shellExited = true
+			if frame.ExitCode != 0 {
+				t.Fatalf("expected shell fallback exit code 0, got %d", frame.ExitCode)
+			}
+			break
+		}
+	}
+	if !shellExited || !strings.Contains(shellOut.String(), "analysis-shell-fallback-ok") {
+		t.Fatalf("unexpected shell fallback output: exited=%v out=%q", shellExited, shellOut.String())
+	}
+}
+
 func TestStartPTYInterventionReusesPreservedWorktreeAndRejectsMismatchedSession(t *testing.T) {
 	srv, cleanup := newTestServer(t)
 	defer cleanup()
@@ -474,5 +672,137 @@ def plan(root):
 		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for wrong-kind session_id, got %v", err)
+	}
+	analysisSess, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "mock",
+		RepoDir: repo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:     runID,
+		NodeId:    "s1",
+		SessionId: analysisSess.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for analysis session_id in START_PTY_INTERVENTION, got %v", err)
+	}
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		SessionId: analysisSess.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for analysis session_id in COMPLETE_PTY_INTERVENTION, got %v", err)
+	}
+}
+
+func TestStartPTYScrubbedEnvAllowlistUnsetShellFallbackAndPlanningInvalidHarness(t *testing.T) {
+	t.Setenv("CART_BEARER_TOKEN", "top-secret-daemon-token")
+	t.Setenv("CART_TEST_ALLOW_VAR", "allowlisted-value-42")
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'TOKEN=%s ALLOW=%s TERM=%s GIT=%s\n' "$CART_BEARER_TOKEN" "$CART_TEST_ALLOW_VAR" "$TERM" "$GIT_TERMINAL_PROMPT"`)
+	t.Setenv("SHELL", "")
+
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+	srv.deps.Config.Harnesses["mock"].EnvAllowlist = []string{"CART_TEST_ALLOW_VAR"}
+
+	sockPath := filepath.Join(t.TempDir(), "env-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1) Invalid harness in PTY_KIND_PLANNING must fail with InvalidArgument.
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness: "nonexistent-planner",
+		RepoDir: t.TempDir(),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for unknown harness in PTY_KIND_PLANNING, got %v", err)
+	}
+
+	// 2) Both ANALYSIS and PLANNING must scrub CART_BEARER_TOKEN while propagating EnvAllowlist + TERM + GIT_TERMINAL_PROMPT=0.
+	repoDir := t.TempDir()
+	for _, kind := range []cartv1.PTYKind{cartv1.PTYKind_PTY_KIND_ANALYSIS, cartv1.PTYKind_PTY_KIND_PLANNING} {
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:    kind,
+			Harness: "mock",
+			RepoDir: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("StartPTY(%v): %v", kind, err)
+		}
+		stream, err := client.AttachPTY(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&cartv1.PTYFrame{SessionId: resp.SessionId}); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		for {
+			frame, rerr := stream.Recv()
+			if rerr != nil {
+				break
+			}
+			out.Write(frame.Data)
+			if frame.Exited {
+				break
+			}
+		}
+		got := out.String()
+		if strings.Contains(got, "top-secret-daemon-token") {
+			t.Fatalf("StartPTY(%v) leaked CART_BEARER_TOKEN:\n%s", kind, got)
+		}
+		for _, want := range []string{"ALLOW=allowlisted-value-42", "TERM=xterm-256color", "GIT=0"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("StartPTY(%v) missing %q in env output:\n%s", kind, want, got)
+			}
+		}
+	}
+
+	// 3) Empty $SHELL + empty harness must fall back cleanly to /bin/sh and still scrub secrets.
+	shellResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "",
+		RepoDir: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(ANALYSIS, empty SHELL fallback): %v", err)
+	}
+	shellStream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shellStream.Send(&cartv1.PTYFrame{
+		SessionId: shellResp.SessionId,
+		Data:      []byte("printf 'BINSH_OK TOKEN=%s\\n' \"$CART_BEARER_TOKEN\"; exit 0\n"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var shellOut strings.Builder
+	for {
+		frame, rerr := shellStream.Recv()
+		if rerr != nil {
+			break
+		}
+		shellOut.Write(frame.Data)
+		if frame.Exited {
+			break
+		}
+	}
+	gotShell := shellOut.String()
+	if !strings.Contains(gotShell, "BINSH_OK") {
+		t.Fatalf("expected /bin/sh fallback output, got %q", gotShell)
+	}
+	if strings.Contains(gotShell, "top-secret-daemon-token") {
+		t.Fatalf("/bin/sh fallback leaked CART_BEARER_TOKEN: %q", gotShell)
 	}
 }

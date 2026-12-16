@@ -63,6 +63,7 @@ enum PTYKind {
   PTY_KIND_PLANNING = 1;
   PTY_KIND_VENDOR_LOGIN = 2;
   PTY_KIND_PAUSED_NODE_SHELL = 3;
+  PTY_KIND_ANALYSIS = 4;
 }
 
 message OracleSpec {
@@ -230,6 +231,9 @@ message StartPTYRequest {
   uint32 cols = 7;
   string prompt = 8;
   string plan_path = 9;
+  // Optional Markdown specification file path used as the target output for
+  // PTY_KIND_ANALYSIS and as an optional input reference for PTY_KIND_PLANNING.
+  string spec_path = 10;
 }
 
 message StartPTYResponse {

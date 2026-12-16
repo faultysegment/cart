@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
@@ -160,6 +161,7 @@ type fakeExecFactory struct {
 	ptySessions  []string
 	editedFiles  []string
 	onAttachHook func(sessionID string)
+	onEditHook   func(path string)
 }
 
 func (e *fakeExecFactory) AttachPTY(sessionID string, onDone func(int, error) tea.Msg) tea.Cmd {
@@ -179,7 +181,11 @@ func (e *fakeExecFactory) EditFile(path string, onDone func(error) tea.Msg) tea.
 	return func() tea.Msg {
 		e.mu.Lock()
 		e.editedFiles = append(e.editedFiles, path)
+		hook := e.onEditHook
 		e.mu.Unlock()
+		if hook != nil {
+			hook(path)
+		}
 		return onDone(nil)
 	}
 }
@@ -216,10 +222,16 @@ func keyMsg(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyEsc}
 	case "tab":
 		return tea.KeyMsg{Type: tea.KeyTab}
+	case "shift+tab":
+		return tea.KeyMsg{Type: tea.KeyShiftTab}
 	case "down":
 		return tea.KeyMsg{Type: tea.KeyDown}
 	case "up":
 		return tea.KeyMsg{Type: tea.KeyUp}
+	case "left":
+		return tea.KeyMsg{Type: tea.KeyLeft}
+	case "right":
+		return tea.KeyMsg{Type: tea.KeyRight}
 	default:
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 	}
@@ -785,5 +797,476 @@ func TestRunLocalGitDiffShowsPatchForMultiParentJoinCommit(t *testing.T) {
 	diff := runLocalGitDiff(repo, "cart/run-j/join-1")
 	if !strings.Contains(diff, "billing.txt") || !strings.Contains(diff, "+billing impl") {
 		t.Fatalf("expected multi-parent join diff to include billing.txt patch, got:\n%s", diff)
+	}
+}
+
+func TestModelAnalyzeWorkflowSpecReviewAndHandoffToPlan(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	if m.cfg.SpecPath != "spec.md" {
+		t.Fatalf("expected default cfg.SpecPath='spec.md', got %q", m.cfg.SpecPath)
+	}
+	mainView := m.View()
+	if !strings.Contains(mainView, "s:Spec") {
+		t.Fatalf("expected footer hint 's:Spec' in main view, got:\n%s", mainView)
+	}
+	if !strings.Contains(mainView, "'s'") {
+		t.Fatalf("expected idle status banner to mention 's', got:\n%s", mainView)
+	}
+
+	// 1) Press 's' -> ModalAnalyze pre-filled with cfg.SpecPath ("spec.md").
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze {
+		t.Fatalf("expected ModalAnalyze, got %v", m.modal)
+	}
+	if m.analyzeFocusField != 0 || m.specPathInput.Value() != "spec.md" {
+		t.Fatalf("unexpected ModalAnalyze initial state: focus=%d spec=%q", m.analyzeFocusField, m.specPathInput.Value())
+	}
+
+	// Fill topic (field 0), Tab -> spec path (field 1), Tab -> harness picker (field 2), pick claude.
+	m.textInput.SetValue("Design OAuth flow")
+	_, _ = m.Update(keyMsg("tab"))
+	if m.analyzeFocusField != 1 {
+		t.Fatalf("expected analyzeFocusField=1, got %d", m.analyzeFocusField)
+	}
+	m.specPathInput.SetValue("docs/auth-spec.md")
+	_, _ = m.Update(keyMsg("tab"))
+	if m.analyzeFocusField != 2 {
+		t.Fatalf("expected analyzeFocusField=2, got %d", m.analyzeFocusField)
+	}
+	_, _ = m.Update(keyMsg("right")) // agy -> claude
+
+	// Launch Analysis PTY when spec file does NOT exist yet -> exits into ModalSpecReview with missing error.
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	req := fc.startPTYCalls[0]
+	if req.Kind != cartv1.PTYKind_PTY_KIND_ANALYSIS || req.Harness != "claude" || req.Prompt != "Design OAuth flow" || req.SpecPath != "docs/auth-spec.md" || req.RepoDir != repo {
+		t.Fatalf("unexpected ANALYSIS StartPTY request: %+v", req)
+	}
+	if m.modal != ModalSpecReview || m.specReviewErr == "" {
+		t.Fatalf("expected ModalSpecReview with missing spec error, got modal=%v err=%q", m.modal, m.specReviewErr)
+	}
+	missingView := m.View()
+	if !strings.Contains(missingView, "Failed to load spec") || strings.Contains(missingView, "Proceed to Plan") {
+		t.Fatalf("expected missing spec error without Proceed to Plan action, got:\n%s", missingView)
+	}
+
+	// Pressing Enter while spec failed to load must stay in ModalSpecReview.
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalSpecReview {
+		t.Fatalf("expected Enter disabled when spec failed to load, got modal=%v", m.modal)
+	}
+
+	// 2) Press 's' inside ModalSpecReview -> re-opens ModalAnalyze pre-filled with docs/auth-spec.md.
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || m.specPathInput.Value() != "docs/auth-spec.md" {
+		t.Fatalf("expected ModalAnalyze pre-filled with docs/auth-spec.md, got modal=%v spec=%q", m.modal, m.specPathInput.Value())
+	}
+
+	// Simulate analysis PTY writing docs/auth-spec.md on disk.
+	specFile := filepath.Join(repo, "docs/auth-spec.md")
+	fe.onAttachHook = func(_ string) {
+		_ = os.MkdirAll(filepath.Dir(specFile), 0o755)
+		_ = os.WriteFile(specFile, []byte("# Auth Spec\n\n- Support PKCE\n- Persist tokens\n"), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewErr != "" || !strings.Contains(m.specReviewContent, "Support PKCE") {
+		t.Fatalf("expected loaded ModalSpecReview, got modal=%v err=%q content=%q", m.modal, m.specReviewErr, m.specReviewContent)
+	}
+	loadedView := m.View()
+	if !strings.Contains(loadedView, "# Auth Spec") || !strings.Contains(loadedView, "Proceed to Plan") {
+		t.Fatalf("expected spec preview and Proceed to Plan hint, got:\n%s", loadedView)
+	}
+
+	// 3) Press 'e' inside ModalSpecReview -> opens $EDITOR and reloads updated spec.
+	fe.onEditHook = func(path string) {
+		_ = os.WriteFile(path, []byte("# Auth Spec v2\n\n- Updated via editor\n"), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if len(fe.editedFiles) != 1 || fe.editedFiles[0] != specFile {
+		t.Fatalf("expected EditFile(%q), got %+v", specFile, fe.editedFiles)
+	}
+	if m.modal != ModalSpecReview || !strings.Contains(m.specReviewContent, "Updated via editor") {
+		t.Fatalf("expected reloaded spec content after editor exit, got modal=%v content=%q", m.modal, m.specReviewContent)
+	}
+
+	// 4) Press Enter in ModalSpecReview -> opens ModalPlan pre-filled with specPathInput = docs/auth-spec.md.
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan after Proceed to Plan, got %v", m.modal)
+	}
+	if m.specPathInput.Value() != "docs/auth-spec.md" {
+		t.Fatalf("expected ModalPlan specPathInput pre-filled with 'docs/auth-spec.md', got %q", m.specPathInput.Value())
+	}
+
+	// Launch Planning PTY -> sends SpecPath on PTY_KIND_PLANNING.
+	fe.onAttachHook = nil
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 3 {
+		t.Fatalf("expected 3 total StartPTY calls, got %d", len(fc.startPTYCalls))
+	}
+	planReq := fc.startPTYCalls[2]
+	if planReq.Kind != cartv1.PTYKind_PTY_KIND_PLANNING || planReq.SpecPath != "docs/auth-spec.md" || planReq.PlanPath != "plan.star" {
+		t.Fatalf("expected PLANNING StartPTY with SpecPath='docs/auth-spec.md', got %+v", planReq)
+	}
+}
+
+func TestModelAnalyzeEmptySpecShowsErrorAndBlocksProceed(t *testing.T) {
+	repo := t.TempDir()
+	specFile := filepath.Join(repo, "spec.md")
+	if err := os.WriteFile(specFile, []byte("   \n\t\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	_, _ = m.Update(keyMsg("s"))
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || !strings.Contains(m.specReviewErr, "empty") {
+		t.Fatalf("expected empty spec error in ModalSpecReview, got modal=%v err=%q", m.modal, m.specReviewErr)
+	}
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalSpecReview {
+		t.Fatalf("expected Enter disabled for empty spec, got modal=%v", m.modal)
+	}
+}
+
+func TestModelDirectPlanEmptyAndManualSpecPathAndFieldCycling(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star", SpecPath: "spec.md"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Direct 'p' leaves specPathInput blank by default even when cfg.SpecPath is set.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan, got %v", m.modal)
+	}
+	if m.specPathInput.Value() != "" {
+		t.Fatalf("expected direct 'p' to leave specPathInput blank, got %q", m.specPathInput.Value())
+	}
+
+	// Verify 4 Tab-cycled fields: 0 -> 1 -> 2 -> 3 -> 0.
+	for _, want := range []int{1, 2, 3, 0} {
+		_, _ = m.Update(keyMsg("tab"))
+		if m.planFocusField != want {
+			t.Fatalf("expected planFocusField=%d after tab, got %d", want, m.planFocusField)
+		}
+	}
+
+	// Submit directly with blank spec_path.
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 || fc.startPTYCalls[0].Kind != cartv1.PTYKind_PTY_KIND_PLANNING || fc.startPTYCalls[0].SpecPath != "" {
+		t.Fatalf("expected direct PLANNING call with empty SpecPath, got %+v", fc.startPTYCalls)
+	}
+
+	// Close review modal, open 'p' again, enter manual spec_path on field 1, custom plan_path on field 2, harness on field 3.
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("p"))
+	_, _ = m.Update(keyMsg("tab")) // field 1: specPathInput
+	for _, r := range "custom-spec.md" {
+		_, _ = m.Update(keyMsg(string(r)))
+	}
+	if m.specPathInput.Value() != "custom-spec.md" {
+		t.Fatalf("expected typed specPathInput 'custom-spec.md', got %q", m.specPathInput.Value())
+	}
+	// Non-key message forwarding on specPathInput should not panic.
+	_, _ = m.Update(struct{}{})
+
+	_, _ = m.Update(keyMsg("tab")) // field 2: planPathInput
+	m.planPathInput.SetValue("custom.star")
+	_, _ = m.Update(keyMsg("tab"))   // field 3: harness
+	_, _ = m.Update(keyMsg("right")) // agy -> claude
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 2 {
+		t.Fatalf("expected 2 StartPTY calls, got %d", len(fc.startPTYCalls))
+	}
+	req := fc.startPTYCalls[1]
+	if req.Kind != cartv1.PTYKind_PTY_KIND_PLANNING || req.SpecPath != "custom-spec.md" || req.PlanPath != "custom.star" || req.Harness != "claude" {
+		t.Fatalf("unexpected manual PLANNING StartPTY request: %+v", req)
+	}
+}
+
+func TestModelRemoteModeGuardsAnalysisAndSpecEditor(t *testing.T) {
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star", IsRemote: true})
+	m.exec = fe
+	drainCmd(m, m.Init())
+
+	// 's' from main view is blocked in CART_REMOTE mode.
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalNone || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for 's', got modal=%v err=%v status=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+
+	// Inside ModalSpecReview, [e] Edit, [s] Re-open Analysis, and [Enter] Proceed to Plan are gated in CART_REMOTE.
+	m.modal = ModalSpecReview
+	m.specReviewPath = "spec.md"
+	m.specReviewContent = "# Spec\ncontent"
+	m.specReviewErr = ""
+
+	_, cmd := m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if len(fe.editedFiles) != 0 || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for spec editor, edited=%v status=%q", fe.editedFiles, m.statusMsg)
+	}
+
+	m.setStatus("", false)
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalSpecReview || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for re-open analysis in ModalSpecReview, modal=%v status=%q", m.modal, m.statusMsg)
+	}
+
+	m.setStatus("", false)
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalSpecReview || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for proceed to plan in ModalSpecReview, modal=%v status=%q", m.modal, m.statusMsg)
+	}
+}
+
+func TestModelAnalysisAndPlanModalsRenderCleanlyAtZeroAndNarrowSizes(t *testing.T) {
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star", SpecPath: "docs/very-long-spec-path.md"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	var longSpec strings.Builder
+	for i := 0; i < 40; i++ {
+		longSpec.WriteString("## Section with a very long heading that exceeds narrow terminal widths easily 0123456789\n")
+	}
+
+	sizes := [][2]int{{0, 0}, {60, 18}, {80, 24}, {140, 40}}
+	for _, sz := range sizes {
+		if sz[0] > 0 || sz[1] > 0 {
+			_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+			if m.specPathInput.Width != m.textInput.Width || m.specPathInput.Width != m.planPathInput.Width {
+				t.Fatalf("expected resizeViewport to sync specPathInput.Width (%d) with textInput (%d) and planPathInput (%d)",
+					m.specPathInput.Width, m.textInput.Width, m.planPathInput.Width)
+			}
+		}
+
+		// ModalAnalyze
+		m.openAnalyzeModal("spec.md")
+		if v := m.View(); v == "" || !strings.Contains(v, "Analyze") {
+			t.Fatalf("ModalAnalyze failed to render cleanly at %dx%d", sz[0], sz[1])
+		}
+
+		// ModalSpecReview (loaded long spec)
+		m.modal = ModalSpecReview
+		m.specReviewPath = "docs/very-long-spec-path.md"
+		m.specReviewContent = longSpec.String()
+		m.specReviewErr = ""
+		v := m.View()
+		if v == "" || !strings.Contains(v, "more lines") {
+			t.Fatalf("ModalSpecReview (long spec) failed to render clamped preview at %dx%d:\n%s", sz[0], sz[1], v)
+		}
+		if sz[1] > 0 {
+			if gotLines := len(strings.Split(v, "\n")); gotLines > sz[1] {
+				t.Fatalf("ModalSpecReview overflowed vertically at %dx%d: %d > %d", sz[0], sz[1], gotLines, sz[1])
+			}
+		}
+
+		// ModalSpecReview (error state)
+		m.specReviewContent = ""
+		m.specReviewErr = "read spec.md: no such file or directory"
+		if v := m.View(); v == "" || !strings.Contains(v, "Failed to load spec") {
+			t.Fatalf("ModalSpecReview (error) failed to render at %dx%d", sz[0], sz[1])
+		}
+
+		// ModalPlan (4 fields)
+		m.openPlanModal("spec.md")
+		v = m.View()
+		if v == "" || !strings.Contains(v, "Spec file") || !strings.Contains(v, "Plan file path") {
+			t.Fatalf("ModalPlan failed to render 4 fields at %dx%d:\n%s", sz[0], sz[1], v)
+		}
+	}
+}
+
+func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing.T) {
+	repo := t.TempDir()
+	// Create a directory at the spec path to verify directory error handling.
+	specDir := filepath.Join(repo, "docs-dir")
+	if err := os.MkdirAll(specDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	// Whitespace-only PlanPath and SpecPath must normalize to defaults.
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "   ", SpecPath: "   "})
+	if m.cfg.PlanPath != "plan.star" || m.cfg.SpecPath != "spec.md" {
+		t.Fatalf("expected whitespace config paths to default, got plan=%q spec=%q", m.cfg.PlanPath, m.cfg.SpecPath)
+	}
+	m.exec = fe
+	drainCmd(m, m.Init())
+
+	// 1) ModalAnalyze: Shift+Tab reverse cycling (0 -> 2 -> 1 -> 0) and blink routing per field.
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || m.analyzeFocusField != 0 {
+		t.Fatalf("expected ModalAnalyze field 0, got modal=%v field=%d", m.modal, m.analyzeFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+		t.Fatal("expected non-nil blink cmd for ModalAnalyze field 0 (textInput)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.analyzeFocusField != 2 {
+		t.Fatalf("expected analyzeFocusField=2 after Shift+Tab from 0, got %d", m.analyzeFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd != nil {
+		t.Fatal("expected nil blink cmd on ModalAnalyze harness picker (field 2)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.analyzeFocusField != 1 {
+		t.Fatalf("expected analyzeFocusField=1 after Shift+Tab from 2, got %d", m.analyzeFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+		t.Fatal("expected non-nil blink cmd for ModalAnalyze field 1 (specPathInput)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.analyzeFocusField != 0 {
+		t.Fatalf("expected analyzeFocusField=0 after Shift+Tab from 1, got %d", m.analyzeFocusField)
+	}
+
+	// Point specPathInput at a directory -> exits into ModalSpecReview with directory error and Enter blocked.
+	m.specPathInput.SetValue("docs-dir")
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || !strings.Contains(strings.ToLower(m.specReviewErr), "directory") {
+		t.Fatalf("expected directory error in ModalSpecReview, got modal=%v err=%q", m.modal, m.specReviewErr)
+	}
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalSpecReview {
+		t.Fatalf("expected Enter disabled for directory spec path, got modal=%v", m.modal)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// 2) ModalPlan: Shift+Tab reverse cycling (0 -> 3 -> 2 -> 1 -> 0) and blink routing across all 3 inputs.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.planFocusField != 0 {
+		t.Fatalf("expected ModalPlan field 0, got modal=%v field=%d", m.modal, m.planFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+		t.Fatal("expected non-nil blink cmd for ModalPlan field 0 (textInput)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.planFocusField != 3 {
+		t.Fatalf("expected planFocusField=3 after Shift+Tab from 0, got %d", m.planFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd != nil {
+		t.Fatal("expected nil blink cmd on ModalPlan harness picker (field 3)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.planFocusField != 2 {
+		t.Fatalf("expected planFocusField=2 after Shift+Tab from 3, got %d", m.planFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+		t.Fatal("expected non-nil blink cmd for ModalPlan field 2 (planPathInput)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.planFocusField != 1 {
+		t.Fatalf("expected planFocusField=1 after Shift+Tab from 2, got %d", m.planFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd == nil {
+		t.Fatal("expected non-nil blink cmd for ModalPlan field 1 (specPathInput)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.planFocusField != 0 {
+		t.Fatalf("expected planFocusField=0 after Shift+Tab from 1, got %d", m.planFocusField)
+	}
+}
+
+func TestModelSpecReviewClampsLongTabbedSpecWithErrorBannerAtMinTerminalSize(t *testing.T) {
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	var longSpec strings.Builder
+	for i := 0; i < 60; i++ {
+		longSpec.WriteString("\t\t- Deeply indented specification bullet with tabs and long trailing text 0123456789abcdef\n")
+	}
+
+	m.modal = ModalSpecReview
+	m.specReviewPath = "docs/very-long-spec-file-name-for-clamping-test.md"
+	m.specReviewContent = longSpec.String()
+	m.specReviewErr = ""
+	m.setStatus("Remote mode (CART_REMOTE): sample modal error banner", true)
+
+	for _, sz := range [][2]int{{40, 16}, {60, 18}, {80, 24}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		v := m.View()
+		if !strings.Contains(v, "more lines") {
+			t.Fatalf("expected clamped preview marker at %dx%d:\n%s", sz[0], sz[1], v)
+		}
+		if gotLines := len(strings.Split(v, "\n")); gotLines > sz[1] {
+			t.Fatalf("ModalSpecReview overflowed vertically at %dx%d: %d > %d:\n%s", sz[0], sz[1], gotLines, sz[1], v)
+		}
+	}
+}
+
+func TestModelDoctorNoReadyHarnessDefaultsToShellAndReopenPlannerPreservesSpec(t *testing.T) {
+	repo := t.TempDir()
+	specFile := filepath.Join(repo, "spec.md")
+	if err := os.WriteFile(specFile, []byte("# Approved Spec\n- goal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	fc.harnesses = []*cartv1.HarnessStatus{
+		{Name: "agy", Binary: "agy", Installed: false, Ready: false},
+		{Name: "claude", Binary: "claude", Installed: false, Ready: false},
+		{Name: "mock", Binary: "mock", Installed: true, Ready: true, RiskAcked: true},
+	}
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star", SpecPath: "spec.md"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+
+	// When Doctor reports zero ready non-mock harnesses, default picker choice falls back to "shell" (Harness == "").
+	_, _ = m.Update(keyMsg("s"))
+	if got := m.planHarnesses[m.planHarnessIdx]; got != "shell" {
+		t.Fatalf("expected default harness 'shell' when no non-mock harness is ready, got %q", got)
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 || fc.startPTYCalls[0].Kind != cartv1.PTYKind_PTY_KIND_ANALYSIS || fc.startPTYCalls[0].Harness != "" {
+		t.Fatalf("expected shell fallback ANALYSIS StartPTY with empty harness, got %+v", fc.startPTYCalls)
+	}
+
+	// Proceed to Plan from ModalSpecReview -> launch planning (plan.star missing -> ModalPlanReview error) -> press 'p' to reopen planner.
+	if m.modal != ModalSpecReview {
+		t.Fatalf("expected ModalSpecReview, got %v", m.modal)
+	}
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != "spec.md" {
+		t.Fatalf("expected ModalPlan pre-filled with spec.md, got modal=%v spec=%q", m.modal, m.specPathInput.Value())
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlanReview || m.planReviewErr == "" {
+		t.Fatalf("expected ModalPlanReview with missing plan.star error, got modal=%v err=%q", m.modal, m.planReviewErr)
+	}
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != "spec.md" {
+		t.Fatalf("expected reopening ModalPlan from ModalPlanReview to preserve spec.md, got modal=%v spec=%q", m.modal, m.specPathInput.Value())
 	}
 }

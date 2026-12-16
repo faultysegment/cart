@@ -269,6 +269,7 @@ const (
 	PTYKind_PTY_KIND_PLANNING          PTYKind = 1
 	PTYKind_PTY_KIND_VENDOR_LOGIN      PTYKind = 2
 	PTYKind_PTY_KIND_PAUSED_NODE_SHELL PTYKind = 3
+	PTYKind_PTY_KIND_ANALYSIS          PTYKind = 4
 )
 
 // Enum value maps for PTYKind.
@@ -278,12 +279,14 @@ var (
 		1: "PTY_KIND_PLANNING",
 		2: "PTY_KIND_VENDOR_LOGIN",
 		3: "PTY_KIND_PAUSED_NODE_SHELL",
+		4: "PTY_KIND_ANALYSIS",
 	}
 	PTYKind_value = map[string]int32{
 		"PTY_KIND_UNSPECIFIED":       0,
 		"PTY_KIND_PLANNING":          1,
 		"PTY_KIND_VENDOR_LOGIN":      2,
 		"PTY_KIND_PAUSED_NODE_SHELL": 3,
+		"PTY_KIND_ANALYSIS":          4,
 	}
 )
 
@@ -1859,16 +1862,19 @@ func (x *HumanActionResponse) GetDetail() string {
 }
 
 type StartPTYRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Kind          PTYKind                `protobuf:"varint,1,opt,name=kind,proto3,enum=cart.v1.PTYKind" json:"kind,omitempty"`
-	Harness       string                 `protobuf:"bytes,2,opt,name=harness,proto3" json:"harness,omitempty"`
-	RunId         string                 `protobuf:"bytes,3,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	RepoDir       string                 `protobuf:"bytes,5,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
-	Rows          uint32                 `protobuf:"varint,6,opt,name=rows,proto3" json:"rows,omitempty"`
-	Cols          uint32                 `protobuf:"varint,7,opt,name=cols,proto3" json:"cols,omitempty"`
-	Prompt        string                 `protobuf:"bytes,8,opt,name=prompt,proto3" json:"prompt,omitempty"`
-	PlanPath      string                 `protobuf:"bytes,9,opt,name=plan_path,json=planPath,proto3" json:"plan_path,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Kind     PTYKind                `protobuf:"varint,1,opt,name=kind,proto3,enum=cart.v1.PTYKind" json:"kind,omitempty"`
+	Harness  string                 `protobuf:"bytes,2,opt,name=harness,proto3" json:"harness,omitempty"`
+	RunId    string                 `protobuf:"bytes,3,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	NodeId   string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	RepoDir  string                 `protobuf:"bytes,5,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
+	Rows     uint32                 `protobuf:"varint,6,opt,name=rows,proto3" json:"rows,omitempty"`
+	Cols     uint32                 `protobuf:"varint,7,opt,name=cols,proto3" json:"cols,omitempty"`
+	Prompt   string                 `protobuf:"bytes,8,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	PlanPath string                 `protobuf:"bytes,9,opt,name=plan_path,json=planPath,proto3" json:"plan_path,omitempty"`
+	// Optional Markdown specification file path used as the target output for
+	// PTY_KIND_ANALYSIS and as an optional input reference for PTY_KIND_PLANNING.
+	SpecPath      string `protobuf:"bytes,10,opt,name=spec_path,json=specPath,proto3" json:"spec_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1962,6 +1968,13 @@ func (x *StartPTYRequest) GetPrompt() string {
 func (x *StartPTYRequest) GetPlanPath() string {
 	if x != nil {
 		return x.PlanPath
+	}
+	return ""
+}
+
+func (x *StartPTYRequest) GetSpecPath() string {
+	if x != nil {
+		return x.SpecPath
 	}
 	return ""
 }
@@ -2360,7 +2373,7 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x16\n" +
-	"\x06detail\x18\x03 \x01(\tR\x06detail\"\xf9\x01\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\"\x96\x02\n" +
 	"\x0fStartPTYRequest\x12$\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x10.cart.v1.PTYKindR\x04kind\x12\x18\n" +
 	"\aharness\x18\x02 \x01(\tR\aharness\x12\x15\n" +
@@ -2370,7 +2383,9 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\x04rows\x18\x06 \x01(\rR\x04rows\x12\x12\n" +
 	"\x04cols\x18\a \x01(\rR\x04cols\x12\x16\n" +
 	"\x06prompt\x18\b \x01(\tR\x06prompt\x12\x1b\n" +
-	"\tplan_path\x18\t \x01(\tR\bplanPath\"1\n" +
+	"\tplan_path\x18\t \x01(\tR\bplanPath\x12\x1b\n" +
+	"\tspec_path\x18\n" +
+	" \x01(\tR\bspecPath\"1\n" +
 	"\x10StartPTYResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"3\n" +
@@ -2420,12 +2435,13 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"!HUMAN_ACTION_KIND_RETRY_WITH_HINT\x10\x02\x12,\n" +
 	"(HUMAN_ACTION_KIND_START_PTY_INTERVENTION\x10\x03\x12/\n" +
 	"+HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION\x10\x04\x12&\n" +
-	"\"HUMAN_ACTION_KIND_REJECT_TO_REPLAN\x10\x05*u\n" +
+	"\"HUMAN_ACTION_KIND_REJECT_TO_REPLAN\x10\x05*\x8c\x01\n" +
 	"\aPTYKind\x12\x18\n" +
 	"\x14PTY_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11PTY_KIND_PLANNING\x10\x01\x12\x19\n" +
 	"\x15PTY_KIND_VENDOR_LOGIN\x10\x02\x12\x1e\n" +
-	"\x1aPTY_KIND_PAUSED_NODE_SHELL\x10\x032\xc7\x06\n" +
+	"\x1aPTY_KIND_PAUSED_NODE_SHELL\x10\x03\x12\x15\n" +
+	"\x11PTY_KIND_ANALYSIS\x10\x042\xc7\x06\n" +
 	"\vCartService\x12?\n" +
 	"\bEvalPlan\x12\x18.cart.v1.EvalPlanRequest\x1a\x19.cart.v1.EvalPlanResponse\x12]\n" +
 	"\x12ApproveAndStartRun\x12\".cart.v1.ApproveAndStartRunRequest\x1a#.cart.v1.ApproveAndStartRunResponse\x129\n" +

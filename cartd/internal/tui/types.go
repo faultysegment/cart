@@ -16,6 +16,7 @@ import (
 type Config struct {
 	RepoDir  string
 	PlanPath string
+	SpecPath string
 	IsRemote bool
 }
 
@@ -42,6 +43,8 @@ type ModalKind int
 
 const (
 	ModalNone ModalKind = iota
+	ModalAnalyze
+	ModalSpecReview
 	ModalPlan
 	ModalRunPlan
 	ModalPlanReview
@@ -157,6 +160,29 @@ type runEventMsg struct {
 type runStreamEndedMsg struct {
 	runID string
 	err   error
+}
+
+type analyzePTYStartedMsg struct {
+	sessionID string
+	specPath  string
+	err       error
+}
+
+type analyzePTYExitedMsg struct {
+	specPath string
+	exitCode int
+	err      error
+}
+
+type specEditorExitedMsg struct {
+	specPath string
+	err      error
+}
+
+type specLoadedMsg struct {
+	specPath string
+	content  string
+	err      error
 }
 
 type planPTYStartedMsg struct {
