@@ -424,22 +424,40 @@ func (m *Model) renderModal(lay uiLayout) string {
 			m.appendModalError(&b, innerW)
 			b.WriteString(styleMuted.Render("s: Re-open Analysis  •  e: Edit in $EDITOR  •  Esc: close"))
 		} else {
-			maxPreviewLines := lay.h - 12
-			if maxPreviewLines < 3 {
-				maxPreviewLines = 3
+			footer := "Enter: Proceed to Plan  •  e: Edit in $EDITOR  •  s: Re-open Analysis  •  Esc: close"
+			wrapW := modalW - 4
+			if wrapW < innerW {
+				wrapW = innerW
+			}
+			footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(footer))
+			errLines := 0
+			if m.statusMsg != "" && m.statusErr {
+				errLines = 2
+			}
+			// Overhead: 4 (modal border+padding) + 2 (title+blank) + 1 (blank after preview) + errLines + footerLines.
+			availPreview := lay.h - (7 + errLines + footerLines)
+			if availPreview < 2 {
+				availPreview = 2
 			}
 			rawLines := strings.Split(strings.TrimRight(m.specReviewContent, "\r\n"), "\n")
+			maxPreviewLines := availPreview
+			if len(rawLines) > availPreview {
+				maxPreviewLines = availPreview - 1
+				if maxPreviewLines < 1 {
+					maxPreviewLines = 1
+				}
+			}
 			clamped := make([]string, 0, maxPreviewLines+1)
 			for i := 0; i < len(rawLines) && i < maxPreviewLines; i++ {
-				line := strings.TrimRight(rawLines[i], "\r")
+				line := strings.ReplaceAll(strings.TrimRight(rawLines[i], "\r"), "\t", "  ")
 				clamped = append(clamped, truncate(line, innerW))
 			}
 			if len(rawLines) > maxPreviewLines {
-				clamped = append(clamped, styleMuted.Render(fmt.Sprintf("... (%d more lines)", len(rawLines)-maxPreviewLines)))
+				clamped = append(clamped, styleMuted.Render(truncate(fmt.Sprintf("... (%d more lines)", len(rawLines)-maxPreviewLines), innerW)))
 			}
 			b.WriteString(strings.Join(clamped, "\n") + "\n\n")
 			m.appendModalError(&b, innerW)
-			b.WriteString(styleMuted.Render("Enter: Proceed to Plan  •  e: Edit in $EDITOR  •  s: Re-open Analysis  •  Esc: close"))
+			b.WriteString(styleMuted.Render(footer))
 		}
 
 	case ModalPlan:
@@ -476,7 +494,7 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(styleMuted.Render("Enter: evaluate plan  •  Esc: cancel"))
 
 	case ModalPlanReview:
-		b.WriteString(styleTitle.Render("Plan Review: "+m.planReviewPath) + "\n\n")
+		b.WriteString(styleTitle.Render(truncate("Plan Review: "+m.planReviewPath, innerW)) + "\n\n")
 		if m.planReviewErr != "" {
 			b.WriteString(styleStatusErr.Render("Evaluation failed:\n"+m.planReviewErr) + "\n\n")
 			m.appendModalError(&b, innerW)

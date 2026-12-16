@@ -145,10 +145,21 @@ func cleanRunCmd(client cartv1.CartServiceClient, runID, repoDir string) tea.Cmd
 
 func loadSpecFileCmd(repoDir, specPath string) tea.Cmd {
 	return func() tea.Msg {
+		specPath = strings.TrimSpace(specPath)
 		if specPath == "" {
 			specPath = "spec.md"
 		}
 		fullPath := resolveSpecPath(repoDir, specPath)
+		fi, err := os.Stat(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec file %q not found", fullPath)}
+			}
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("stat %q: %w", fullPath, err)}
+		}
+		if fi.IsDir() {
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec path %q is a directory, expected a Markdown file", fullPath)}
+		}
 		data, err := os.ReadFile(fullPath)
 		if err != nil {
 			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("read %q: %w", fullPath, err)}
@@ -333,7 +344,7 @@ func loadDiffOrPlanCmd(isRemote bool, repoDir, planPath string, run *cartv1.GetR
 		if header.Len() > 0 {
 			return diffLoadedMsg{key: key, text: header.String() + "\n(no exported branch yet)"}
 		}
-		return diffLoadedMsg{key: key, text: fmt.Sprintf("No exported branch selected and %q not found.\nPress 'p' to plan with an LLM.", fullPath)}
+		return diffLoadedMsg{key: key, text: fmt.Sprintf("No exported branch selected and %q not found.\nPress 's' to analyze/write a spec or 'p' to plan with an LLM.", fullPath)}
 	}
 }
 
@@ -360,6 +371,7 @@ func resolveRepoPath(repoDir, path string) string {
 }
 
 func resolvePlanPath(repoDir, planPath string) string {
+	planPath = strings.TrimSpace(planPath)
 	if planPath == "" {
 		planPath = "plan.star"
 	}
@@ -367,6 +379,7 @@ func resolvePlanPath(repoDir, planPath string) string {
 }
 
 func resolveSpecPath(repoDir, specPath string) string {
+	specPath = strings.TrimSpace(specPath)
 	if specPath == "" {
 		specPath = "spec.md"
 	}

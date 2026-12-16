@@ -673,4 +673,136 @@ def plan(root):
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for wrong-kind session_id, got %v", err)
 	}
+	analysisSess, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "mock",
+		RepoDir: repo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:     runID,
+		NodeId:    "s1",
+		SessionId: analysisSess.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for analysis session_id in START_PTY_INTERVENTION, got %v", err)
+	}
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		SessionId: analysisSess.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for analysis session_id in COMPLETE_PTY_INTERVENTION, got %v", err)
+	}
+}
+
+func TestStartPTYScrubbedEnvAllowlistUnsetShellFallbackAndPlanningInvalidHarness(t *testing.T) {
+	t.Setenv("CART_BEARER_TOKEN", "top-secret-daemon-token")
+	t.Setenv("CART_TEST_ALLOW_VAR", "allowlisted-value-42")
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'TOKEN=%s ALLOW=%s TERM=%s GIT=%s\n' "$CART_BEARER_TOKEN" "$CART_TEST_ALLOW_VAR" "$TERM" "$GIT_TERMINAL_PROMPT"`)
+	t.Setenv("SHELL", "")
+
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+	srv.deps.Config.Harnesses["mock"].EnvAllowlist = []string{"CART_TEST_ALLOW_VAR"}
+
+	sockPath := filepath.Join(t.TempDir(), "env-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1) Invalid harness in PTY_KIND_PLANNING must fail with InvalidArgument.
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness: "nonexistent-planner",
+		RepoDir: t.TempDir(),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for unknown harness in PTY_KIND_PLANNING, got %v", err)
+	}
+
+	// 2) Both ANALYSIS and PLANNING must scrub CART_BEARER_TOKEN while propagating EnvAllowlist + TERM + GIT_TERMINAL_PROMPT=0.
+	repoDir := t.TempDir()
+	for _, kind := range []cartv1.PTYKind{cartv1.PTYKind_PTY_KIND_ANALYSIS, cartv1.PTYKind_PTY_KIND_PLANNING} {
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:    kind,
+			Harness: "mock",
+			RepoDir: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("StartPTY(%v): %v", kind, err)
+		}
+		stream, err := client.AttachPTY(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&cartv1.PTYFrame{SessionId: resp.SessionId}); err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		for {
+			frame, rerr := stream.Recv()
+			if rerr != nil {
+				break
+			}
+			out.Write(frame.Data)
+			if frame.Exited {
+				break
+			}
+		}
+		got := out.String()
+		if strings.Contains(got, "top-secret-daemon-token") {
+			t.Fatalf("StartPTY(%v) leaked CART_BEARER_TOKEN:\n%s", kind, got)
+		}
+		for _, want := range []string{"ALLOW=allowlisted-value-42", "TERM=xterm-256color", "GIT=0"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("StartPTY(%v) missing %q in env output:\n%s", kind, want, got)
+			}
+		}
+	}
+
+	// 3) Empty $SHELL + empty harness must fall back cleanly to /bin/sh and still scrub secrets.
+	shellResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "",
+		RepoDir: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(ANALYSIS, empty SHELL fallback): %v", err)
+	}
+	shellStream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shellStream.Send(&cartv1.PTYFrame{
+		SessionId: shellResp.SessionId,
+		Data:      []byte("printf 'BINSH_OK TOKEN=%s\\n' \"$CART_BEARER_TOKEN\"; exit 0\n"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var shellOut strings.Builder
+	for {
+		frame, rerr := shellStream.Recv()
+		if rerr != nil {
+			break
+		}
+		shellOut.Write(frame.Data)
+		if frame.Exited {
+			break
+		}
+	}
+	gotShell := shellOut.String()
+	if !strings.Contains(gotShell, "BINSH_OK") {
+		t.Fatalf("expected /bin/sh fallback output, got %q", gotShell)
+	}
+	if strings.Contains(gotShell, "top-secret-daemon-token") {
+		t.Fatalf("/bin/sh fallback leaked CART_BEARER_TOKEN: %q", gotShell)
+	}
 }

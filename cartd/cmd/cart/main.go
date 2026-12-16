@@ -204,11 +204,19 @@ func cmdTUI(ctx context.Context, args []string) {
 	defer conn.Close()
 
 	targetRepo := resolveRepoDir(*repoDir)
+	targetPlan := strings.TrimSpace(*planPath)
+	if targetPlan == "" {
+		targetPlan = "plan.star"
+	}
+	targetSpec := strings.TrimSpace(*specPath)
+	if targetSpec == "" {
+		targetSpec = "spec.md"
+	}
 	isRemote := os.Getenv("CART_REMOTE") != ""
 	if err := tui.Run(context.Background(), client, tui.Config{
 		RepoDir:  targetRepo,
-		PlanPath: *planPath,
-		SpecPath: *specPath,
+		PlanPath: targetPlan,
+		SpecPath: targetSpec,
 		IsRemote: isRemote,
 	}); err != nil {
 		fatalf("tui error: %v", err)
@@ -216,33 +224,43 @@ func cmdTUI(ctx context.Context, args []string) {
 }
 
 func resolveRepoDir(repoDir string) string {
-	if repoDir != "" {
-		return repoDir
+	dir := strings.TrimSpace(repoDir)
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fatalf("getwd: %v", err)
+		}
+		return wd
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		fatalf("getwd: %v", err)
+	if os.Getenv("CART_REMOTE") == "" && !filepath.IsAbs(dir) {
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			fatalf("resolve repo path %q: %v", dir, err)
+		}
+		return abs
 	}
-	return wd
+	return dir
 }
 
-func resolveInteractiveHarness(ctx context.Context, client cartv1.CartServiceClient, explicit string) string {
+func resolveInteractiveHarness(ctx context.Context, client cartv1.CartServiceClient, explicit string) (string, error) {
 	h := strings.TrimSpace(explicit)
-	if h == "shell" {
-		return ""
+	if strings.EqualFold(h, "shell") {
+		return "", nil
 	}
 	if h != "" {
-		return h
+		return h, nil
 	}
 	resp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
-	if err == nil {
-		for _, status := range resp.GetHarnesses() {
-			if status.GetReady() && status.GetName() != "mock" {
-				return status.GetName()
-			}
+	if err != nil {
+		return "", fmt.Errorf("doctor: %w", err)
+	}
+	for _, st := range resp.GetHarnesses() {
+		if st.GetReady() && st.GetName() != "mock" {
+			return st.GetName(), nil
 		}
 	}
-	return "agy"
+	fmt.Fprintf(os.Stderr, "note: no ready vendor harness found via doctor; falling back to $SHELL (run 'cart doctor' or pass --harness <name>)\n")
+	return "", nil
 }
 
 func cmdAnalyze(ctx context.Context, args []string) {
@@ -251,7 +269,7 @@ func cmdAnalyze(ctx context.Context, args []string) {
 		fmt.Fprintf(fs.Output(), "Usage: cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness; 'shell' for $SHELL)")
+	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
 	specPath := fs.String("spec", "spec.md", "target Markdown specification file path")
 	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
 	_ = fs.Parse(args)
@@ -267,7 +285,10 @@ func cmdAnalyze(ctx context.Context, args []string) {
 	if targetSpec == "" {
 		targetSpec = "spec.md"
 	}
-	harness := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	harness, err := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	if err != nil {
+		fatalf("select analysis harness: %v", err)
+	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	rows, cols := rpc.TerminalSize(os.Stdin)
 
@@ -292,7 +313,7 @@ func cmdPlan(ctx context.Context, args []string) {
 		fmt.Fprintf(fs.Output(), "Usage: cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness; 'shell' for $SHELL)")
+	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
 	planPath := fs.String("plan", "plan.star", "target Starlark plan file path")
 	specPath := fs.String("spec", "", "optional approved Markdown specification file path")
 	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
@@ -310,7 +331,10 @@ func cmdPlan(ctx context.Context, args []string) {
 		targetPlan = "plan.star"
 	}
 	targetSpec := strings.TrimSpace(*specPath)
-	harness := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	harness, err := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	if err != nil {
+		fatalf("select planning harness: %v", err)
+	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	rows, cols := rpc.TerminalSize(os.Stdin)
 

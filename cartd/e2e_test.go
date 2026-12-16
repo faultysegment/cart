@@ -743,14 +743,63 @@ fi
 		t.Fatalf("unexpected `cart eval cli-plan.star` output:\n%s", cliEvalOut)
 	}
 
-	// Verify `--harness shell` passes empty harness to StartPTY so cartd spawns $SHELL.
-	shellCmd := exec.Command(cartBin, "analyze", "--harness", "shell", "--repo", repoDir)
-	shellCmd.Dir = tmp
+	// Verify `--harness shell` and relative `--repo .` resolve against the CLI cwd and spawn $SHELL cleanly.
+	shellCmd := exec.Command(cartBin, "analyze", "--harness", "shell", "--repo", ".")
+	shellCmd.Dir = repoDir
 	shellCmd.Env = append(os.Environ(), cliEnv...)
-	shellCmd.Stdin = strings.NewReader("printf 'SHELL_%s\\n' READY; exit\n")
+	shellCmd.Stdin = strings.NewReader("printf 'SHELL_%s PWD=%s\\n' READY \"$PWD\"; exit\n")
 	shellOut, err := shellCmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(shellOut), "SHELL_READY") {
-		t.Fatalf("expected `cart analyze --harness shell` to spawn $SHELL cleanly: err=%v out=%q", err, string(shellOut))
+	if err != nil || !strings.Contains(string(shellOut), "SHELL_READY") || !strings.Contains(string(shellOut), "PWD="+repoDir) {
+		t.Fatalf("expected `cart analyze --harness shell --repo .` to spawn $SHELL in %q: err=%v out=%q", repoDir, err, string(shellOut))
+	}
+
+	// Verify invalid harness returns a clean error instead of spawning a PTY.
+	badHarnessCmd := exec.Command(cartBin, "analyze", "--harness", "nonexistent-harness", "--repo", repoDir)
+	badHarnessCmd.Dir = tmp
+	badHarnessCmd.Env = append(os.Environ(), cliEnv...)
+	badOut, badErr := badHarnessCmd.CombinedOutput()
+	if badErr == nil || !strings.Contains(string(badOut), "unknown harness adapter") {
+		t.Fatalf("expected invalid harness error for `cart analyze --harness nonexistent-harness`, err=%v out=%q", badErr, string(badOut))
+	}
+
+	// Verify Doctor fallback when no non-mock harness is ready falls back cleanly to $SHELL with a stderr notice.
+	noReadyTmp := t.TempDir()
+	noReadySock := filepath.Join(noReadyTmp, "cartd.sock")
+	noReadyState := filepath.Join(noReadyTmp, "state")
+	noReadyCfg := filepath.Join(noReadyTmp, "config.json")
+	noReadyCfgJSON := `{"socket_path":"` + noReadySock + `","state_dir":"` + noReadyState + `","harnesses":{"agy":{"name":"agy","binary":"/nonexistent/agy","max_concurrency":1},"claude":{"name":"claude","binary":"/nonexistent/claude","max_concurrency":1},"mock":{"name":"mock","binary":"mock","max_concurrency":1,"risk_acked":true}}}`
+	if err := os.WriteFile(noReadyCfg, []byte(noReadyCfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	noReadyDaemon := exec.Command(cartdBin, "--socket", noReadySock, "--state-dir", noReadyState, "--config", noReadyCfg)
+	noReadyDaemon.Env = append(os.Environ(), "SHELL=/bin/sh")
+	if err := noReadyDaemon.Start(); err != nil {
+		t.Fatalf("start no-ready cartd: %v", err)
+	}
+	defer func() {
+		_ = noReadyDaemon.Process.Signal(os.Interrupt)
+		_, _ = noReadyDaemon.Process.Wait()
+	}()
+	noReadyDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(noReadyDeadline) {
+		if c, derr := net.DialTimeout("unix", noReadySock, 50*time.Millisecond); derr == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	fallbackCmd := exec.Command(cartBin, "analyze", "--repo", repoDir)
+	fallbackCmd.Dir = tmp
+	fallbackCmd.Env = append(os.Environ(),
+		"CART_SOCKET="+noReadySock,
+		"CART_CONFIG="+noReadyCfg,
+		"CART_STATE_DIR="+noReadyState,
+		"CART_DAEMON_BIN="+cartdBin,
+	)
+	fallbackCmd.Stdin = strings.NewReader("printf 'DOCTOR_FALLBACK_%s\\n' OK; exit\n")
+	fallbackOut, fallbackErr := fallbackCmd.CombinedOutput()
+	if fallbackErr != nil || !strings.Contains(string(fallbackOut), "DOCTOR_FALLBACK_OK") || !strings.Contains(string(fallbackOut), "falling back to $SHELL") {
+		t.Fatalf("expected Doctor fallback to $SHELL when no ready harness exists: err=%v out=%q", fallbackErr, string(fallbackOut))
 	}
 
 	// (b) Drive live tui.Model against cartd:

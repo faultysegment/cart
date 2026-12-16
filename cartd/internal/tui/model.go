@@ -90,9 +90,11 @@ type Model struct {
 
 // NewModel constructs a Bubble Tea Model wired to client and cfg.
 func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
+	cfg.PlanPath = strings.TrimSpace(cfg.PlanPath)
 	if cfg.PlanPath == "" {
 		cfg.PlanPath = "plan.star"
 	}
+	cfg.SpecPath = strings.TrimSpace(cfg.SpecPath)
 	if cfg.SpecPath == "" {
 		cfg.SpecPath = "spec.md"
 	}
@@ -105,11 +107,13 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 	si := textinput.New()
 	si.CharLimit = 256
 	si.Width = 56
+	si.Placeholder = "spec.md"
 	si.SetValue(cfg.SpecPath)
 
 	pi := textinput.New()
 	pi.CharLimit = 256
 	pi.Width = 56
+	pi.Placeholder = "plan.star"
 	pi.SetValue(cfg.PlanPath)
 
 	vp := viewport.New(76, 10)
@@ -902,6 +906,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
 				return m, nil
 			}
+			m.setStatus("", false)
 			fullPath := resolvePlanPath(m.cfg.RepoDir, m.planReviewPath)
 			planPath := m.planReviewPath
 			return m, m.exec.EditFile(fullPath, func(err error) tea.Msg {
@@ -1109,6 +1114,7 @@ func (m *Model) openPlanModal(specPath string) {
 	m.textInput.SetValue("")
 	m.specPathInput.Placeholder = "Optional spec file (e.g. spec.md)"
 	m.specPathInput.SetValue(specPath)
+	m.planPathInput.Placeholder = "plan.star"
 	m.planPathInput.SetValue(m.cfg.PlanPath)
 	m.refreshPlannerHarnessChoices()
 	m.syncPlanModalFocus()
@@ -1149,7 +1155,11 @@ func (m *Model) refreshPlannerHarnessChoices() {
 	}
 	choices = append(choices, "shell")
 	if defaultIdx == -1 {
-		defaultIdx = 0
+		if len(m.harnesses) > 0 {
+			defaultIdx = len(choices) - 1
+		} else {
+			defaultIdx = 0
+		}
 	}
 	m.planHarnesses = choices
 	if m.planHarnessIdx < 0 || m.planHarnessIdx >= len(m.planHarnesses) {

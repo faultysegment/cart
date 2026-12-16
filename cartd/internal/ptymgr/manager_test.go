@@ -174,3 +174,52 @@ done:
 		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
 	}
 }
+
+func TestPTYExplicitEnvReplacesHostEnvironment(t *testing.T) {
+	t.Setenv("CART_SECRET_SHOULD_NOT_LEAK", "super-secret-value")
+	mgr := NewManager(16 * 1024)
+	defer mgr.CloseAll()
+
+	sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    KindAnalysis,
+		Command: []string{"/bin/sh", "-c", "printf 'ALLOWED=%s SECRET=%s TERM=%s\\n' \"$CART_ALLOWED_VAR\" \"$CART_SECRET_SHOULD_NOT_LEAK\" \"$TERM\""},
+		Dir:     t.TempDir(),
+		Env:     []string{"PATH=/usr/bin:/bin", "CART_ALLOWED_VAR=visible-ok", "TERM=xterm-256color"},
+	})
+	if err != nil {
+		t.Fatalf("StartSession(explicit env): %v", err)
+	}
+
+	replay, live, detach, err := mgr.Attach(sessID)
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer detach()
+
+	var out strings.Builder
+	out.Write(replay)
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case chunk, ok := <-live:
+			if !ok {
+				goto done
+			}
+			out.Write(chunk)
+		case <-deadline:
+			t.Fatalf("timed out waiting for PTY exit, got %q", out.String())
+		}
+	}
+done:
+	got := out.String()
+	if !strings.Contains(got, "ALLOWED=visible-ok") || !strings.Contains(got, "TERM=xterm-256color") {
+		t.Fatalf("expected explicit env vars in PTY output, got %q", got)
+	}
+	if strings.Contains(got, "super-secret-value") {
+		t.Fatalf("host secret env var leaked into PTY despite explicit req.Env: %q", got)
+	}
+	code, err := mgr.Wait(sessID)
+	if err != nil || code != 0 {
+		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
+	}
+}

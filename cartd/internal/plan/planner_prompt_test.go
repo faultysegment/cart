@@ -105,4 +105,21 @@ func TestBuildPlannerPromptWithSpec(t *testing.T) {
 			t.Fatalf("planner prompt with spec missing %q:\n%s", want, withSpec)
 		}
 	}
+
+	// Blank planPath, blank userGoal, and empty harnesses fall back cleanly while preserving specPath.
+	withSpecDefaults := BuildPlannerPromptWithSpec("   ", "   ", "spec.md", nil)
+	for _, want := range []string{
+		"`plan.star`",
+		"Approved specification:",
+		"Read `spec.md` first",
+		"objective oracles in `plan.star`",
+		"Configured executors: agy, claude",
+	} {
+		if !strings.Contains(withSpecDefaults, want) {
+			t.Fatalf("planner prompt with spec defaults missing %q:\n%s", want, withSpecDefaults)
+		}
+	}
+	if strings.Contains(withSpecDefaults, "User goal:") {
+		t.Fatalf("expected blank userGoal to be omitted from planner prompt with spec:\n%s", withSpecDefaults)
+	}
 }
