@@ -9,19 +9,15 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
-	"github.com/creack/pty"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
-	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 )
 
@@ -400,10 +396,7 @@ func cmdLogin(client cartv1.CartServiceClient, args []string) {
 	if len(args) < 1 {
 		fatalf("usage: cart login <harness>")
 	}
-	rows, cols := uint32(24), uint32(80)
-	if r, c, err := pty.Getsize(os.Stdin); err == nil && r > 0 && c > 0 {
-		rows, cols = uint32(r), uint32(c)
-	}
+	rows, cols := rpc.TerminalSize(os.Stdin)
 	wd, _ := os.Getwd()
 	ctx := context.Background()
 	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
@@ -510,112 +503,13 @@ func cmdAttach(client cartv1.CartServiceClient, args []string) {
 	attachSession(context.Background(), client, args[0])
 }
 
-func makeRawTerminal(fd int) (restore func(), isTTY bool) {
-	oldState, err := unix.IoctlGetTermios(fd, unix.TCGETS)
-	if err != nil {
-		return func() {}, false
-	}
-	raw := *oldState
-	raw.Iflag &^= unix.IGNBRK | unix.BRKINT | unix.PARMRK | unix.ISTRIP | unix.INLCR | unix.IGNCR | unix.ICRNL | unix.IXON
-	raw.Oflag &^= unix.OPOST
-	raw.Lflag &^= unix.ECHO | unix.ECHONL | unix.ICANON | unix.ISIG | unix.IEXTEN
-	raw.Cflag &^= unix.CSIZE | unix.PARENB
-	raw.Cflag |= unix.CS8
-	raw.Cc[unix.VMIN] = 1
-	raw.Cc[unix.VTIME] = 0
-	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
-		return func() {}, false
-	}
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			_ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState)
-		})
-	}, true
-}
-
 func attachSession(ctx context.Context, client cartv1.CartServiceClient, sessionID string) {
-	stream, err := client.AttachPTY(ctx)
+	code, err := rpc.AttachPTYInteractive(ctx, client, sessionID, os.Stdin, os.Stdout)
 	if err != nil {
-		fatalf("attach PTY: %v", err)
+		fatalf("%v", err)
 	}
-
-	restore, isTTY := makeRawTerminal(int(os.Stdin.Fd()))
-	defer restore()
-
-	var sendMu sync.Mutex
-	sendFrame := func(f *cartv1.PTYFrame) error {
-		sendMu.Lock()
-		defer sendMu.Unlock()
-		return stream.Send(f)
-	}
-
-	initFrame := &cartv1.PTYFrame{SessionId: sessionID}
-	if isTTY {
-		if rows, cols, err := pty.Getsize(os.Stdin); err == nil && rows > 0 && cols > 0 {
-			initFrame.Resize = &cartv1.PTYResize{Rows: uint32(rows), Cols: uint32(cols)}
-		}
-	}
-	if err := sendFrame(initFrame); err != nil {
-		restore()
-		fatalf("send attach header: %v", err)
-	}
-
-	stopWinch := make(chan struct{})
-	if isTTY {
-		winchCh := make(chan os.Signal, 2)
-		signal.Notify(winchCh, syscall.SIGWINCH)
-		defer func() {
-			signal.Stop(winchCh)
-			close(stopWinch)
-		}()
-		go func() {
-			for {
-				select {
-				case <-winchCh:
-					if rows, cols, err := pty.Getsize(os.Stdin); err == nil && rows > 0 && cols > 0 {
-						_ = sendFrame(&cartv1.PTYFrame{
-							SessionId: sessionID,
-							Resize:    &cartv1.PTYResize{Rows: uint32(rows), Cols: uint32(cols)},
-						})
-					}
-				case <-stopWinch:
-					return
-				}
-			}
-		}()
-	}
-
-	go func() {
-		buf := make([]byte, 1024)
-		for {
-			n, rerr := os.Stdin.Read(buf)
-			if n > 0 {
-				if serr := sendFrame(&cartv1.PTYFrame{SessionId: sessionID, Data: append([]byte(nil), buf[:n]...)}); serr != nil {
-					return
-				}
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
-	for {
-		frame, err := stream.Recv()
-		if err == io.EOF {
-			return
-		}
-		if err != nil {
-			restore()
-			fatalf("pty stream error: %v", err)
-		}
-		if len(frame.GetData()) > 0 {
-			_, _ = os.Stdout.Write(frame.GetData())
-		}
-		if frame.GetExited() {
-			restore()
-			os.Exit(int(frame.GetExitCode()))
-		}
+	if code != 0 {
+		os.Exit(code)
 	}
 }
 
