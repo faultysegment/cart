@@ -86,3 +86,36 @@ doneRead:
 		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
 	}
 }
+
+func TestPTYAttachConcurrentWithExitNoDeadlock(t *testing.T) {
+	mgr := NewManager(16 * 1024)
+	defer mgr.CloseAll()
+
+	for i := 0; i < 15; i++ {
+		sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+			Kind:    KindVendorLogin,
+			Command: []string{"sh", "-c", "printf 'quick-exit\\n'"},
+			Dir:     t.TempDir(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, live, detach, err := mgr.Attach(sessID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			for range live {
+			}
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iteration %d: Attach live channel deadlocked on rapid exit", i)
+		}
+		detach()
+		_, _ = mgr.Wait(sessID)
+	}
+}

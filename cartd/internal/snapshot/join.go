@@ -78,6 +78,9 @@ func (s *Store) WriteMergeCandidateDiffs(ctx context.Context, outDir string, bas
 			return fmt.Errorf("diff candidate %q: %w", id, err)
 		}
 		p := filepath.Join(outDir, id+".diff")
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			return fmt.Errorf("mkdir diff parent %q: %w", filepath.Dir(p), err)
+		}
 		if err := os.WriteFile(p, []byte(diff), 0o444); err != nil {
 			return fmt.Errorf("write diff %q: %w", p, err)
 		}

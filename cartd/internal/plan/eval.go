@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
@@ -51,12 +52,40 @@ type builder struct {
 	joinCount int
 }
 
+func validateNodeID(id string) error {
+	if id == "" || id == RootSnapshotID {
+		return fmt.Errorf("invalid node id %q", id)
+	}
+	if strings.HasPrefix(id, "/") || strings.HasSuffix(id, "/") || strings.Contains(id, "//") {
+		return fmt.Errorf("invalid node id %q: leading, trailing, or consecutive '/' not allowed", id)
+	}
+	if strings.Contains(id, "..") || strings.Contains(id, "@{") || strings.ContainsRune(id, '\\') {
+		return fmt.Errorf("invalid node id %q: contains forbidden path/ref sequence", id)
+	}
+	for _, r := range id {
+		if r <= 0x20 || r == 0x7f || strings.ContainsRune("~^:?*[", r) {
+			return fmt.Errorf("invalid node id %q: contains forbidden character %q", id, r)
+		}
+	}
+	for _, seg := range strings.Split(id, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") || strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, ".lock") {
+			return fmt.Errorf("invalid node id %q: invalid ref segment %q", id, seg)
+		}
+	}
+	return nil
+}
+
 func (b *builder) register(n NodeIR) (*snapshotVal, error) {
-	if n.ID == "" || n.ID == RootSnapshotID {
-		return nil, fmt.Errorf("invalid node id %q", n.ID)
+	if err := validateNodeID(n.ID); err != nil {
+		return nil, err
 	}
 	if _, exists := b.nodes[n.ID]; exists {
 		return nil, fmt.Errorf("duplicate node id %q", n.ID)
+	}
+	for existing := range b.nodes {
+		if strings.HasPrefix(n.ID, existing+"/") || strings.HasPrefix(existing, n.ID+"/") {
+			return nil, fmt.Errorf("node id %q collides with Git ref prefix of %q", n.ID, existing)
+		}
 	}
 	if b.opts.MaxNodes > 0 && len(b.nodes)+1 > b.opts.MaxNodes {
 		return nil, fmt.Errorf("plan exceeds maximum allowed node count (%d)", b.opts.MaxNodes)

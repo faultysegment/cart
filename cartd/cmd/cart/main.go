@@ -6,16 +6,21 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/creack/pty"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 )
 
@@ -60,6 +65,12 @@ func main() {
 		cmdApprove(ctx, client, args)
 	case "retry":
 		cmdRetry(ctx, client, args)
+	case "intervene":
+		cmdIntervene(ctx, client, args)
+	case "complete":
+		cmdComplete(ctx, client, args)
+	case "reject":
+		cmdReject(ctx, client, args)
 	case "attach":
 		cmdAttach(client, args)
 	case "clean":
@@ -82,8 +93,20 @@ Usage:
   cart login <harness>
   cart approve <run-id> <gate-id>
   cart retry [--hint <text>] <run-id> <node-id>
+  cart intervene <run-id> <node-id>
+  cart complete <session-id>
+  cart reject <run-id> [node-id]
   cart attach <session-id>
   cart clean [--repo <dir>] <run-id>`)
+}
+
+func probeUnixSocket(sockPath string, timeout time.Duration) bool {
+	c, err := net.DialTimeout("unix", sockPath, timeout)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
 }
 
 func connect(ctx context.Context) (cartv1.CartServiceClient, *grpc.ClientConn, error) {
@@ -104,7 +127,7 @@ func connect(ctx context.Context) (cartv1.CartServiceClient, *grpc.ClientConn, e
 		stateDir = s
 	}
 
-	if _, err := os.Stat(sockPath); os.IsNotExist(err) {
+	if !probeUnixSocket(sockPath, 300*time.Millisecond) {
 		if err := autoStartDaemon(sockPath, stateDir, cfgPath); err != nil {
 			return nil, nil, err
 		}
@@ -136,7 +159,7 @@ func autoStartDaemon(sockPath, stateDir, cfgPath string) error {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(sockPath); err == nil {
+		if probeUnixSocket(sockPath, 100*time.Millisecond) {
 			return nil
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -400,6 +423,56 @@ func cmdRetry(ctx context.Context, client cartv1.CartServiceClient, args []strin
 	fmt.Println(resp.GetDetail())
 }
 
+func cmdIntervene(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 2 {
+		fatalf("usage: cart intervene <run-id> <node-id>")
+	}
+	resp, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:  args[0],
+		NodeId: args[1],
+		Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	})
+	if err != nil {
+		fatalf("start intervention: %v", err)
+	}
+	fmt.Fprintf(os.Stderr, "session_id=%s\nworktree=%s\nWhen finished editing, exit the shell and run: cart complete %s\n",
+		resp.GetSessionId(), resp.GetDetail(), resp.GetSessionId())
+	attachSession(context.Background(), client, resp.GetSessionId())
+}
+
+func cmdComplete(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart complete <session-id>")
+	}
+	resp, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		SessionId: args[0],
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION,
+	})
+	if err != nil {
+		fatalf("complete intervention: %v", err)
+	}
+	fmt.Println(resp.GetDetail())
+}
+
+func cmdReject(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart reject <run-id> [node-id]")
+	}
+	nodeID := ""
+	if len(args) >= 2 {
+		nodeID = args[1]
+	}
+	resp, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:  args[0],
+		NodeId: nodeID,
+		Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_REJECT_TO_REPLAN,
+	})
+	if err != nil {
+		fatalf("reject run: %v", err)
+	}
+	fmt.Println(resp.GetDetail())
+}
+
 func cmdAttach(client cartv1.CartServiceClient, args []string) {
 	if len(args) < 1 {
 		fatalf("usage: cart attach <session-id>")
@@ -407,20 +480,88 @@ func cmdAttach(client cartv1.CartServiceClient, args []string) {
 	attachSession(context.Background(), client, args[0])
 }
 
+func makeRawTerminal(fd int) (restore func(), isTTY bool) {
+	oldState, err := unix.IoctlGetTermios(fd, unix.TCGETS)
+	if err != nil {
+		return func() {}, false
+	}
+	raw := *oldState
+	raw.Iflag &^= unix.IGNBRK | unix.BRKINT | unix.PARMRK | unix.ISTRIP | unix.INLCR | unix.IGNCR | unix.ICRNL | unix.IXON
+	raw.Oflag &^= unix.OPOST
+	raw.Lflag &^= unix.ECHO | unix.ECHONL | unix.ICANON | unix.ISIG | unix.IEXTEN
+	raw.Cflag &^= unix.CSIZE | unix.PARENB
+	raw.Cflag |= unix.CS8
+	raw.Cc[unix.VMIN] = 1
+	raw.Cc[unix.VTIME] = 0
+	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &raw); err != nil {
+		return func() {}, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = unix.IoctlSetTermios(fd, unix.TCSETS, oldState)
+		})
+	}, true
+}
+
 func attachSession(ctx context.Context, client cartv1.CartServiceClient, sessionID string) {
 	stream, err := client.AttachPTY(ctx)
 	if err != nil {
 		fatalf("attach PTY: %v", err)
 	}
-	if err := stream.Send(&cartv1.PTYFrame{SessionId: sessionID}); err != nil {
+
+	restore, isTTY := makeRawTerminal(int(os.Stdin.Fd()))
+	defer restore()
+
+	var sendMu sync.Mutex
+	sendFrame := func(f *cartv1.PTYFrame) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(f)
+	}
+
+	initFrame := &cartv1.PTYFrame{SessionId: sessionID}
+	if isTTY {
+		if rows, cols, err := pty.Getsize(os.Stdin); err == nil && rows > 0 && cols > 0 {
+			initFrame.Resize = &cartv1.PTYResize{Rows: uint32(rows), Cols: uint32(cols)}
+		}
+	}
+	if err := sendFrame(initFrame); err != nil {
+		restore()
 		fatalf("send attach header: %v", err)
 	}
+
+	stopWinch := make(chan struct{})
+	if isTTY {
+		winchCh := make(chan os.Signal, 2)
+		signal.Notify(winchCh, syscall.SIGWINCH)
+		defer func() {
+			signal.Stop(winchCh)
+			close(stopWinch)
+		}()
+		go func() {
+			for {
+				select {
+				case <-winchCh:
+					if rows, cols, err := pty.Getsize(os.Stdin); err == nil && rows > 0 && cols > 0 {
+						_ = sendFrame(&cartv1.PTYFrame{
+							SessionId: sessionID,
+							Resize:    &cartv1.PTYResize{Rows: uint32(rows), Cols: uint32(cols)},
+						})
+					}
+				case <-stopWinch:
+					return
+				}
+			}
+		}()
+	}
+
 	go func() {
 		buf := make([]byte, 1024)
 		for {
 			n, rerr := os.Stdin.Read(buf)
 			if n > 0 {
-				if serr := stream.Send(&cartv1.PTYFrame{SessionId: sessionID, Data: append([]byte(nil), buf[:n]...)}); serr != nil {
+				if serr := sendFrame(&cartv1.PTYFrame{SessionId: sessionID, Data: append([]byte(nil), buf[:n]...)}); serr != nil {
 					return
 				}
 			}
@@ -435,12 +576,14 @@ func attachSession(ctx context.Context, client cartv1.CartServiceClient, session
 			return
 		}
 		if err != nil {
+			restore()
 			fatalf("pty stream error: %v", err)
 		}
 		if len(frame.GetData()) > 0 {
 			_, _ = os.Stdout.Write(frame.GetData())
 		}
 		if frame.GetExited() {
+			restore()
 			os.Exit(int(frame.GetExitCode()))
 		}
 	}

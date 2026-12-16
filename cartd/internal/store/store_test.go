@@ -18,13 +18,13 @@ func TestEmbeddedNATSPersistenceDedupAndReplay(t *testing.T) {
 	}
 
 	// Duplicate msgID must deduplicate (Review Focus #4).
-	seq1, err := s.AppendEvent(ctx, "run-1", "run-1:n1:1:started", []byte(`{"type":"AttemptStarted"}`))
-	if err != nil {
-		t.Fatalf("AppendEvent 1: %v", err)
+	seq1, dup1, err := s.AppendEvent(ctx, "run-1", "run-1:n1:1:started", []byte(`{"type":"AttemptStarted"}`))
+	if err != nil || dup1 {
+		t.Fatalf("AppendEvent 1: dup=%v err=%v", dup1, err)
 	}
-	seq2, err := s.AppendEvent(ctx, "run-1", "run-1:n1:1:started", []byte(`{"type":"AttemptStarted"}`))
-	if err != nil {
-		t.Fatalf("AppendEvent 2: %v", err)
+	seq2, dup2, err := s.AppendEvent(ctx, "run-1", "run-1:n1:1:started", []byte(`{"type":"AttemptStarted"}`))
+	if err != nil || !dup2 {
+		t.Fatalf("AppendEvent 2 expected duplicate=true, got dup=%v err=%v", dup2, err)
 	}
 	if seq1 != seq2 {
 		t.Fatalf("expected deduplicated seq, got %d vs %d", seq1, seq2)
@@ -82,7 +82,7 @@ func TestSubscribeEventsCatchUpAndLive(t *testing.T) {
 	}
 	defer s.Close()
 
-	if _, err := s.AppendEvent(ctx, "run-sub", "m1", []byte(`{"n":1}`)); err != nil {
+	if _, _, err := s.AppendEvent(ctx, "run-sub", "m1", []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	ch, unsub, err := s.SubscribeEvents(ctx, "run-sub", 1)
@@ -95,13 +95,56 @@ func TestSubscribeEventsCatchUpAndLive(t *testing.T) {
 	if string(ev1.Payload) != `{"n":1}` {
 		t.Fatalf("unexpected historical event: %q", string(ev1.Payload))
 	}
-	if _, err := s.AppendEvent(ctx, "run-sub", "m2", []byte(`{"n":2}`)); err != nil {
+	if _, _, err := s.AppendEvent(ctx, "run-sub", "m2", []byte(`{"n":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	ev2 := <-ch
 	if string(ev2.Payload) != `{"n":2}` {
 		t.Fatalf("unexpected live event: %q", string(ev2.Payload))
 	}
+}
+
+func TestSubscribeAndConsumeShutdownNoPanicUnderConcurrency(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	pubCtx, pubCancel := context.WithCancel(context.Background())
+	go func() {
+		for i := 0; i < 100 && pubCtx.Err() == nil; i++ {
+			_, _, _ = s.AppendEvent(pubCtx, "run-stress", "", []byte(`{"tick":true}`))
+			_ = s.EnqueueWork(pubCtx, "work.executor.stress", "", []byte(`{"tick":true}`))
+		}
+	}()
+
+	for i := 0; i < 15; i++ {
+		cctx, ccancel := context.WithCancel(context.Background())
+		ch, unsub, err := s.SubscribeEvents(cctx, "run-stress", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Millisecond):
+		}
+		ccancel()
+		unsub()
+	}
+
+	wctx, wcancel := context.WithCancel(context.Background())
+	stop, err := s.ConsumeWork(wctx, "stress-worker", "work.executor.stress", 4, func(ctx context.Context, msg WorkMsg) error {
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	wcancel()
+	stop()
+	pubCancel()
 }
 
 func TestWorkQueueConcurrencyAndAck(t *testing.T) {

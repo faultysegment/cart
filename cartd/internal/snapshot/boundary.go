@@ -1,13 +1,17 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/faultysegment/cart/cartd/internal/plan"
 )
+
+const maxSymlinkHops = 40
 
 // Change describes a single file entry difference between base and candidate trees.
 type Change struct {
@@ -27,7 +31,8 @@ type BoundaryReport struct {
 }
 
 // VerifyBoundaries enforces formal write boundaries (allow_write) and rejects any symlink
-// escaping the workspace root, purely on the host against Git trees.
+// (including multi-hop chained symlinks or symlink loops) escaping the workspace root,
+// purely on the host against Git trees.
 func (s *Store) VerifyBoundaries(ctx context.Context, baseTreeSHA, candidateTreeSHA string, allowWrite []string) (*BoundaryReport, error) {
 	changes, err := s.diffTreeRaw(ctx, baseTreeSHA, candidateTreeSHA)
 	if err != nil {
@@ -37,54 +42,144 @@ func (s *Store) VerifyBoundaries(ctx context.Context, baseTreeSHA, candidateTree
 		Passed:  true,
 		Changed: changes,
 	}
+	changedSymlinks := make(map[string]bool)
 	for _, ch := range changes {
 		if !plan.MatchAny(allowWrite, ch.Path) {
 			rep.Passed = false
 			rep.Violations = append(rep.Violations, fmt.Sprintf("path %q (%s) is outside allow_write %v", ch.Path, ch.Status, allowWrite))
 		}
 		if ch.NewMode == "120000" && ch.Status != "D" {
-			target, err := s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "cat-file", "blob", ch.NewSHA)
-			if err != nil {
-				return nil, fmt.Errorf("read symlink %q: %w", ch.Path, err)
+			changedSymlinks[ch.Path] = true
+		}
+	}
+
+	if len(changedSymlinks) > 0 {
+		symlinks, err := s.listTreeSymlinks(ctx, candidateTreeSHA)
+		if err != nil {
+			return nil, fmt.Errorf("list candidate symlinks: %w", err)
+		}
+		paths := make([]string, 0, len(symlinks))
+		for p := range symlinks {
+			paths = append(paths, p)
+		}
+		sort.Strings(paths)
+		for _, symPath := range paths {
+			escaped, reason, traversed := resolveSymlinkInTree(symPath, symlinks)
+			if !escaped {
+				continue
 			}
-			if symlinkEscapesWorkspace(ch.Path, target) {
+			relevant := changedSymlinks[symPath]
+			if !relevant {
+				for _, hop := range traversed {
+					if changedSymlinks[hop] {
+						relevant = true
+						break
+					}
+				}
+			}
+			if relevant {
 				rep.Passed = false
-				rep.Violations = append(rep.Violations, fmt.Sprintf("symlink %q points outside workspace (%q)", ch.Path, target))
+				rep.Violations = append(rep.Violations, fmt.Sprintf("symlink %q escapes workspace (%s)", symPath, reason))
 			}
 		}
 	}
 	return rep, nil
 }
 
-func symlinkEscapesWorkspace(relPath, target string) bool {
-	if target == "" || strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') {
-		return true
+func (s *Store) listTreeSymlinks(ctx context.Context, treeSHA string) (map[string]string, error) {
+	out, err := s.runGitRaw(ctx, "", nil, "--git-dir", s.bareDir, "ls-tree", "-r", "-z", treeSHA)
+	if err != nil {
+		return nil, fmt.Errorf("git ls-tree: %w", err)
 	}
-	resolved := path.Clean(path.Join(path.Dir(relPath), target))
-	return resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/")
+	symlinks := make(map[string]string)
+	for _, entry := range bytes.Split(out, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(entry, '\t')
+		if tab == -1 {
+			continue
+		}
+		fields := strings.Fields(string(entry[:tab]))
+		if len(fields) < 3 || fields[0] != "120000" {
+			continue
+		}
+		sha := fields[2]
+		symPath := string(entry[tab+1:])
+		targetRaw, err := s.runGitRaw(ctx, "", nil, "--git-dir", s.bareDir, "cat-file", "blob", sha)
+		if err != nil {
+			return nil, fmt.Errorf("read symlink %q: %w", symPath, err)
+		}
+		symlinks[symPath] = string(targetRaw)
+	}
+	return symlinks, nil
+}
+
+func resolveSymlinkInTree(symPath string, symlinks map[string]string) (escaped bool, reason string, traversed []string) {
+	target := symlinks[symPath]
+	if target == "" || strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') {
+		return true, fmt.Sprintf("absolute or invalid target %q", target), []string{symPath}
+	}
+
+	var stack []string
+	if dir := path.Dir(symPath); dir != "." && dir != "" {
+		stack = strings.Split(dir, "/")
+	}
+	remaining := strings.Split(target, "/")
+	hops := 1
+	traversed = []string{symPath}
+
+	for len(remaining) > 0 {
+		seg := remaining[0]
+		remaining = remaining[1:]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return true, fmt.Sprintf("target %q traverses above workspace root", target), traversed
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+		curPath := strings.Join(stack, "/")
+		if nextTarget, isSym := symlinks[curPath]; isSym {
+			hops++
+			traversed = append(traversed, curPath)
+			if hops > maxSymlinkHops {
+				return true, fmt.Sprintf("symlink loop or depth > %d via %q", maxSymlinkHops, curPath), traversed
+			}
+			if nextTarget == "" || strings.HasPrefix(nextTarget, "/") || strings.ContainsRune(nextTarget, '\\') {
+				return true, fmt.Sprintf("chained symlink %q has absolute or invalid target %q", curPath, nextTarget), traversed
+			}
+			// Replace the symlink component with its target relative to its parent directory.
+			stack = stack[:len(stack)-1]
+			remaining = append(strings.Split(nextTarget, "/"), remaining...)
+		}
+	}
+	return false, "", traversed
 }
 
 func (s *Store) diffTreeRaw(ctx context.Context, baseTreeSHA, candTreeSHA string) ([]Change, error) {
-	out, err := s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "diff-tree", "--no-renames", "-r", "--raw", baseTreeSHA, candTreeSHA)
+	out, err := s.runGitRaw(ctx, "", nil, "--git-dir", s.bareDir, "diff-tree", "-z", "--no-renames", "-r", "--raw", baseTreeSHA, candTreeSHA)
 	if err != nil {
 		return nil, fmt.Errorf("git diff-tree: %w", err)
 	}
-	if out == "" {
+	if len(out) == 0 {
 		return nil, nil
 	}
-	lines := strings.Split(out, "\n")
-	changes := make([]Change, 0, len(lines))
-	for _, line := range lines {
-		if line == "" {
-			continue
+	parts := bytes.Split(out, []byte{0})
+	changes := make([]Change, 0, len(parts)/2)
+	for i := 0; i+1 < len(parts); i += 2 {
+		metaRaw := string(parts[i])
+		if metaRaw == "" {
+			break
 		}
-		tabIdx := strings.IndexByte(line, '\t')
-		if tabIdx == -1 {
-			return nil, fmt.Errorf("unexpected diff-tree line %q", line)
-		}
-		meta := strings.Fields(strings.TrimPrefix(line[:tabIdx], ":"))
+		filePath := string(parts[i+1])
+		meta := strings.Fields(strings.TrimPrefix(metaRaw, ":"))
 		if len(meta) < 5 {
-			return nil, fmt.Errorf("unexpected diff-tree metadata %q", line)
+			return nil, fmt.Errorf("unexpected diff-tree metadata %q", metaRaw)
 		}
 		changes = append(changes, Change{
 			OldMode: meta[0],
@@ -92,7 +187,7 @@ func (s *Store) diffTreeRaw(ctx context.Context, baseTreeSHA, candTreeSHA string
 			OldSHA:  meta[2],
 			NewSHA:  meta[3],
 			Status:  meta[4],
-			Path:    line[tabIdx+1:],
+			Path:    filePath,
 		})
 	}
 	return changes, nil

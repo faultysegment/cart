@@ -186,16 +186,17 @@ func runEventSubject(runID string) string {
 }
 
 // AppendEvent appends an event to runs.<runID>.events with optional Nats-Msg-Id deduplication.
-func (s *Store) AppendEvent(ctx context.Context, runID string, msgID string, payload []byte) (uint64, error) {
+// It returns the stream sequence number and whether JetStream deduplicated the message.
+func (s *Store) AppendEvent(ctx context.Context, runID string, msgID string, payload []byte) (uint64, bool, error) {
 	var opts []jetstream.PublishOpt
 	if msgID != "" {
 		opts = append(opts, jetstream.WithMsgID(msgID))
 	}
 	ack, err := s.js.Publish(ctx, runEventSubject(runID), payload, opts...)
 	if err != nil {
-		return 0, fmt.Errorf("append event for %q: %w", runID, err)
+		return 0, false, fmt.Errorf("append event for %q: %w", runID, err)
 	}
-	return ack.Sequence, nil
+	return ack.Sequence, ack.Duplicate, nil
 }
 
 // ReadEvents reads all currently persisted events for runID with stream sequence >= fromSeq.
@@ -273,18 +274,28 @@ func (s *Store) SubscribeEvents(ctx context.Context, runID string, fromSeq uint6
 	}
 
 	ch := make(chan StoredEvent, 128)
+	stopCh := make(chan struct{})
 	var closeOnce sync.Once
 	var cc jetstream.ConsumeContext
 	stop := func() {
 		closeOnce.Do(func() {
+			close(stopCh)
 			if cc != nil {
 				cc.Stop()
+				<-cc.Closed()
 			}
 			close(ch)
 		})
 	}
 
 	cc, err = cons.Consume(func(msg jetstream.Msg) {
+		select {
+		case <-stopCh:
+			return
+		case <-ctx.Done():
+			return
+		default:
+		}
 		meta, err := msg.Metadata()
 		if err != nil {
 			return
@@ -298,6 +309,7 @@ func (s *Store) SubscribeEvents(ctx context.Context, runID string, fromSeq uint6
 		}
 		select {
 		case ch <- ev:
+		case <-stopCh:
 		case <-ctx.Done():
 		}
 	})
@@ -351,9 +363,18 @@ func (s *Store) ConsumeWork(
 	var wg sync.WaitGroup
 
 	cc, err := cons.Consume(func(msg jetstream.Msg) {
+		if workerCtx.Err() != nil {
+			_ = msg.Nak()
+			return
+		}
 		select {
 		case sem <- struct{}{}:
 		case <-workerCtx.Done():
+			_ = msg.Nak()
+			return
+		}
+		if workerCtx.Err() != nil {
+			<-sem
 			_ = msg.Nak()
 			return
 		}
@@ -395,10 +416,14 @@ func (s *Store) ConsumeWork(
 		return nil, fmt.Errorf("consume work %q: %w", consumerName, err)
 	}
 
+	var stopOnce sync.Once
 	stop := func() {
-		cc.Stop()
-		cancel()
-		wg.Wait()
+		stopOnce.Do(func() {
+			cancel()
+			cc.Stop()
+			<-cc.Closed()
+			wg.Wait()
+		})
 	}
 	return stop, nil
 }

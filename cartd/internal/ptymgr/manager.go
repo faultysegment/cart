@@ -54,6 +54,7 @@ type session struct {
 	ptmx *os.File
 
 	mu        sync.Mutex
+	closed    bool
 	replay    []byte
 	maxReplay int
 	subs      map[int]chan []byte
@@ -161,17 +162,19 @@ func (s *session) pump() {
 			waitErr = nil
 		}
 	}
-	_ = s.ptmx.Close()
-
 	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		_ = s.ptmx.Close()
+	}
 	s.exitCode = code
 	s.exitErr = waitErr
 	for id, ch := range s.subs {
 		close(ch)
 		delete(s.subs, id)
 	}
-	s.mu.Unlock()
 	close(s.done)
+	s.mu.Unlock()
 }
 
 func (s *session) appendAndBroadcast(chunk []byte) {
@@ -242,6 +245,11 @@ func (m *Manager) WriteInput(sessionID string, data []byte) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("PTY session %q is closed", sessionID)
+	}
 	_, err = s.ptmx.Write(data)
 	return err
 }
@@ -253,6 +261,11 @@ func (m *Manager) Resize(sessionID string, rows, cols uint16) error {
 		return err
 	}
 	if rows == 0 || cols == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
 		return nil
 	}
 	return pty.Setsize(s.ptmx, &pty.Winsize{Rows: rows, Cols: cols})
@@ -289,7 +302,12 @@ func (m *Manager) CloseAll() {
 		if s.cmd != nil && s.cmd.Process != nil {
 			_ = s.cmd.Process.Kill()
 		}
-		_ = s.ptmx.Close()
+		s.mu.Lock()
+		if !s.closed {
+			s.closed = true
+			_ = s.ptmx.Close()
+		}
+		s.mu.Unlock()
 	}
 }
 

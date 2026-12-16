@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,7 @@ type RemoteConfig struct {
 
 // Config is the persistent local configuration for cartd and the headless cart CLI.
 type Config struct {
+	mu         sync.RWMutex
 	SocketPath string                    `json:"socket_path"`
 	StateDir   string                    `json:"state_dir"`
 	Remote     RemoteConfig              `json:"remote,omitempty"`
@@ -133,7 +136,9 @@ func Save(path string, cfg *Config) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config dir %q: %w", dir, err)
 	}
+	cfg.mu.RLock()
 	data, err := json.MarshalIndent(cfg, "", "  ")
+	cfg.mu.RUnlock()
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -175,6 +180,8 @@ func Save(path string, cfg *Config) error {
 
 // AckRisk records explicit user acknowledgment of legal/ToS responsibility for a harness.
 func (c *Config) AckRisk(harness string, now time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	h, ok := c.Harnesses[harness]
 	if !ok {
 		return fmt.Errorf("unknown harness %q", harness)
@@ -186,6 +193,8 @@ func (c *Config) AckRisk(harness string, now time.Time) error {
 
 // RequireAcked verifies that harness exists and has been explicitly acknowledged by the user.
 func (c *Config) RequireAcked(harness string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	h, ok := c.Harnesses[harness]
 	if !ok {
 		return fmt.Errorf("unknown harness %q", harness)
@@ -198,9 +207,53 @@ func (c *Config) RequireAcked(harness string) error {
 
 // ConcurrencyFor returns the configured per-harness max_concurrency (minimum 1).
 func (c *Config) ConcurrencyFor(harness string) int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	h, ok := c.Harnesses[harness]
 	if !ok || h.MaxConcurrency < 1 {
 		return 1
 	}
 	return h.MaxConcurrency
+}
+
+// HarnessSnapshot returns a thread-safe value copy of a single HarnessConfig.
+func (c *Config) HarnessSnapshot(harness string) (HarnessConfig, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	h, ok := c.Harnesses[harness]
+	if !ok || h == nil {
+		return HarnessConfig{}, false
+	}
+	cp := *h
+	if len(h.EnvAllowlist) > 0 {
+		cp.EnvAllowlist = append([]string(nil), h.EnvAllowlist...)
+	}
+	return cp, true
+}
+
+// SnapshotHarnesses returns a thread-safe, name-sorted slice of HarnessConfig value copies.
+func (c *Config) SnapshotHarnesses() []HarnessConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	names := make([]string, 0, len(c.Harnesses))
+	for name := range c.Harnesses {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]HarnessConfig, 0, len(names))
+	for _, name := range names {
+		h := c.Harnesses[name]
+		if h == nil {
+			continue
+		}
+		cp := *h
+		if cp.Name == "" {
+			cp.Name = name
+		}
+		if len(h.EnvAllowlist) > 0 {
+			cp.EnvAllowlist = append([]string(nil), h.EnvAllowlist...)
+		}
+		out = append(out, cp)
+	}
+	return out
 }

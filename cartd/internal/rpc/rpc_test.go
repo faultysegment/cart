@@ -122,6 +122,22 @@ func newTestServer(t *testing.T) (*Server, func()) {
 	return srv, cleanup
 }
 
+func waitForUnixSocket(t *testing.T, sockPath string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		info, err := os.Stat(sockPath)
+		if err == nil && info.Mode().Perm() == 0o600 {
+			if c, derr := net.DialTimeout("unix", sockPath, 50*time.Millisecond); derr == nil {
+				_ = c.Close()
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for unix socket %q", sockPath)
+}
+
 func TestUnixSocketPermissionsAndEvalRunStream(t *testing.T) {
 	srv, cleanup := newTestServer(t)
 	defer cleanup()
@@ -131,13 +147,7 @@ func TestUnixSocketPermissionsAndEvalRunStream(t *testing.T) {
 	defer cancel()
 
 	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(sockPath); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitForUnixSocket(t, sockPath)
 
 	info, err := os.Stat(sockPath)
 	if err != nil {
@@ -255,13 +265,7 @@ func TestAttachPTYBidirectionalStream(t *testing.T) {
 	defer cancel()
 
 	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(sockPath); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitForUnixSocket(t, sockPath)
 
 	client, conn, err := DialUnix(ctx, sockPath)
 	if err != nil {

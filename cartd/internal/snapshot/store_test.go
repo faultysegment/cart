@@ -90,7 +90,7 @@ func TestCaptureRootWorktreeCaptureAndPerStepExport(t *testing.T) {
 	// Simulate Executor edit inside allow_write.
 	mustWrite(t, filepath.Join(wtDir, "pkg", "auth", "auth.go"), "package auth\n// updated\n")
 
-	candTree, err := st.CaptureWorkspace(ctx, wtDir)
+	candTree, err := st.CaptureWorkspace(ctx, wtDir, rootTree)
 	if err != nil {
 		t.Fatalf("CaptureWorkspace: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestVerifyBoundariesRejectsOutOfScopeSymlinkEscapeAndIgnoresGitTampering(t 
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(wt1, "README.md"), "unauthorized edit\n")
-	t1, err := st.CaptureWorkspace(ctx, wt1)
+	t1, err := st.CaptureWorkspace(ctx, wt1, rootTree)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestVerifyBoundariesRejectsOutOfScopeSymlinkEscapeAndIgnoresGitTampering(t 
 	if err := os.Symlink("/etc/passwd", filepath.Join(wt2, "pkg", "auth", "leak")); err != nil {
 		t.Fatal(err)
 	}
-	t2, err := st.CaptureWorkspace(ctx, wt2)
+	t2, err := st.CaptureWorkspace(ctx, wt2, rootTree)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestVerifyBoundariesRejectsOutOfScopeSymlinkEscapeAndIgnoresGitTampering(t 
 	if err := os.Symlink("../../../outside-secret", filepath.Join(wt3, "pkg", "auth", "rel")); err != nil {
 		t.Fatal(err)
 	}
-	t3, err := st.CaptureWorkspace(ctx, wt3)
+	t3, err := st.CaptureWorkspace(ctx, wt3, rootTree)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestVerifyBoundariesRejectsOutOfScopeSymlinkEscapeAndIgnoresGitTampering(t 
 	_ = os.Chmod(hookPath, 0o755)
 	mustWrite(t, filepath.Join(wt4, "pkg", "auth", "auth.go"), "package auth\n// safe\n")
 
-	t4, err := st.CaptureWorkspace(ctx, wt4)
+	t4, err := st.CaptureWorkspace(ctx, wt4, rootTree)
 	if err != nil {
 		t.Fatalf("CaptureWorkspace after .git tamper failed: %v", err)
 	}
@@ -248,11 +248,11 @@ func TestJoinTreesMultiParentCommitAndMergeDiffs(t *testing.T) {
 	mustWrite(t, filepath.Join(wtA, "pkg", "auth", "token.go"), "package auth\n// token\n")
 	mustWrite(t, filepath.Join(wtB, "pkg", "billing", "webhook.go"), "package billing\n// webhook\n")
 
-	treeA, err := st.CaptureWorkspace(ctx, wtA)
+	treeA, err := st.CaptureWorkspace(ctx, wtA, rootTree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	treeB, err := st.CaptureWorkspace(ctx, wtB)
+	treeB, err := st.CaptureWorkspace(ctx, wtB, rootTree)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,5 +292,88 @@ func TestJoinTreesMultiParentCommitAndMergeDiffs(t *testing.T) {
 	diffA, err := os.ReadFile(filepath.Join(diffDir, "a.diff"))
 	if err != nil || !strings.Contains(string(diffA), "token.go") {
 		t.Fatalf("expected diff for candidate a, got %q (err=%v)", string(diffA), err)
+	}
+
+	// Candidate ID containing '/' must also work without ENOENT.
+	if err := st.WriteMergeCandidateDiffs(ctx, diffDir, rootTree, map[string]string{"impl-pkg/auth": treeA}); err != nil {
+		t.Fatalf("WriteMergeCandidateDiffs with slash id: %v", err)
+	}
+}
+
+func TestVerifyBoundariesRejectsChainedSymlinkEscape(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanBase, err := st.CreateOrphanBase(ctx, rootTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(t.TempDir(), "wt-chain")
+	if err := st.ProvisionWorktree(ctx, wt, orphanBase); err != nil {
+		t.Fatal(err)
+	}
+	// Two-hop symlink escape: up -> ../.. (root), leak -> up/../../../etc/passwd
+	if err := os.Symlink("../..", filepath.Join(wt, "pkg", "auth", "up")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("up/../../../etc/passwd", filepath.Join(wt, "pkg", "auth", "leak")); err != nil {
+		t.Fatal(err)
+	}
+	candTree, err := st.CaptureWorkspace(ctx, wt, rootTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := st.VerifyBoundaries(ctx, rootTree, candTree, []string{"pkg/auth/**"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Passed {
+		t.Fatalf("expected chained symlink escape to be rejected, got rep=%+v", rep)
+	}
+}
+
+func TestCapturePreservesTrackedIgnoredFileAndHandlesUTF8Paths(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	// Force-track an ignored file + UTF-8 path in base commit.
+	mustWrite(t, filepath.Join(userRepo, "pkg", "billing", "ignored.tmp"), "tracked-ignored\n")
+	mustWrite(t, filepath.Join(userRepo, "pkg", "auth", "café.txt"), "v1\n")
+	runGit(t, userRepo, "add", "-f", "pkg/billing/ignored.tmp", "pkg/auth/café.txt")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "track ignored and utf8")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphanBase, err := st.CreateOrphanBase(ctx, rootTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(t.TempDir(), "wt-utf8")
+	if err := st.ProvisionWorktree(ctx, wt, orphanBase); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(wt, "pkg", "auth", "café.txt"), "v2\n")
+	candTree, err := st.CaptureWorkspace(ctx, wt, rootTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := st.VerifyBoundaries(ctx, rootTree, candTree, []string{"pkg/auth/**"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Passed {
+		t.Fatalf("expected UTF-8 edit & tracked ignored file to pass boundaries, violations=%v", rep.Violations)
 	}
 }

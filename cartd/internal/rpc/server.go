@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"time"
 
@@ -235,28 +234,17 @@ func (s *Server) GetBlob(_ context.Context, req *cartv1.GetBlobRequest) (*cartv1
 }
 
 func (s *Server) Doctor(ctx context.Context, _ *cartv1.DoctorRequest) (*cartv1.DoctorResponse, error) {
-	s.mu.Lock()
-	names := make([]string, 0, len(s.deps.Config.Harnesses))
-	for name := range s.deps.Config.Harnesses {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	s.mu.Unlock()
-
-	var out []*cartv1.HarnessStatus
-	for _, name := range names {
-		s.mu.Lock()
-		hcfg := s.deps.Config.Harnesses[name]
-		s.mu.Unlock()
-
-		st := runner.ReadinessStatus{Name: name, Binary: hcfg.Binary}
-		if adapter, err := s.deps.Registry.Get(name); err == nil {
+	harnesses := s.deps.Config.SnapshotHarnesses()
+	out := make([]*cartv1.HarnessStatus, 0, len(harnesses))
+	for _, hcfg := range harnesses {
+		st := runner.ReadinessStatus{Name: hcfg.Name, Binary: hcfg.Binary}
+		if adapter, err := s.deps.Registry.Get(hcfg.Name); err == nil {
 			st = adapter.CheckReady(ctx, hcfg.Binary)
 		} else {
 			st.Detail = err.Error()
 		}
 		out = append(out, &cartv1.HarnessStatus{
-			Name:           name,
+			Name:           hcfg.Name,
 			Binary:         st.Binary,
 			Installed:      st.Installed,
 			Ready:          st.Ready,
@@ -319,6 +307,7 @@ func (s *Server) HumanAction(ctx context.Context, req *cartv1.HumanActionRequest
 			Kind:    ptymgr.KindPausedNodeShell,
 			Command: []string{shell},
 			Dir:     wtDir,
+			Env:     append(runner.BuildScrubbedEnv(nil), "TERM=xterm-256color"),
 			RunID:   req.GetRunId(),
 			NodeID:  req.GetNodeId(),
 		})
@@ -331,6 +320,9 @@ func (s *Server) HumanAction(ctx context.Context, req *cartv1.HumanActionRequest
 		info, err := s.deps.PTYManager.GetInfo(req.GetSessionId())
 		if err != nil {
 			return nil, status.Errorf(codes.NotFound, "%v", err)
+		}
+		if info.Kind != ptymgr.KindPausedNodeShell {
+			return nil, status.Errorf(codes.InvalidArgument, "PTY session %q has kind %q (expected %q)", req.GetSessionId(), info.Kind, ptymgr.KindPausedNodeShell)
 		}
 		if err := s.deps.Orchestrator.CompletePausedNodeByHand(ctx, info.RunID, info.NodeID, info.Dir); err != nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
@@ -359,13 +351,18 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			return nil, status.Errorf(codes.InvalidArgument, "%v", err)
 		}
 		bin := req.GetHarness()
-		if hcfg, ok := s.deps.Config.Harnesses[req.GetHarness()]; ok && hcfg.Binary != "" {
-			bin = hcfg.Binary
+		var envAllow []string
+		if hcfg, ok := s.deps.Config.HarnessSnapshot(req.GetHarness()); ok {
+			if hcfg.Binary != "" {
+				bin = hcfg.Binary
+			}
+			envAllow = hcfg.EnvAllowlist
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
 			Kind:    ptymgr.KindVendorLogin,
 			Command: adapter.LoginCommand(bin),
 			Dir:     req.GetRepoDir(),
+			Env:     append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color"),
 			Rows:    rows,
 			Cols:    cols,
 			Harness: req.GetHarness(),
@@ -381,15 +378,20 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			shell = "/bin/sh"
 		}
 		cmd := []string{shell}
+		var envAllow []string
 		if req.GetHarness() != "" {
-			if hcfg, ok := s.deps.Config.Harnesses[req.GetHarness()]; ok && hcfg.Binary != "" {
-				cmd = []string{hcfg.Binary}
+			if hcfg, ok := s.deps.Config.HarnessSnapshot(req.GetHarness()); ok {
+				if hcfg.Binary != "" {
+					cmd = []string{hcfg.Binary}
+				}
+				envAllow = hcfg.EnvAllowlist
 			}
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
 			Kind:    ptymgr.KindPlanning,
 			Command: cmd,
 			Dir:     req.GetRepoDir(),
+			Env:     append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color"),
 			Rows:    rows,
 			Cols:    cols,
 			Harness: req.GetHarness(),
@@ -412,6 +414,7 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			Kind:    ptymgr.KindPausedNodeShell,
 			Command: []string{shell},
 			Dir:     wtDir,
+			Env:     append(runner.BuildScrubbedEnv(nil), "TERM=xterm-256color"),
 			Rows:    rows,
 			Cols:    cols,
 			RunID:   req.GetRunId(),

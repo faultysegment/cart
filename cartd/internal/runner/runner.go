@@ -8,10 +8,63 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
 )
+
+var safeBaselineEnvKeys = []string{
+	"PATH",
+	"HOME",
+	"USER",
+	"LOGNAME",
+	"SHELL",
+	"TERM",
+	"LANG",
+	"LC_ALL",
+	"TMPDIR",
+	"XDG_CONFIG_HOME",
+	"XDG_CACHE_HOME",
+	"XDG_DATA_HOME",
+	"XDG_STATE_HOME",
+	"XDG_RUNTIME_DIR",
+	"GOPATH",
+	"GOMODCACHE",
+	"GOCACHE",
+	"GOPROXY",
+	"CGO_ENABLED",
+	"CART_MOCK_CMD",
+}
+
+// BuildScrubbedEnv constructs a minimal subprocess environment containing only safe baseline
+// developer variables plus explicitly allowlisted keys, preventing daemon secrets such as
+// CART_BEARER_TOKEN from leaking into untrusted Executor or Oracle subprocesses.
+func BuildScrubbedEnv(allowlist []string) []string {
+	allowed := make(map[string]bool, len(safeBaselineEnvKeys)+len(allowlist))
+	for _, k := range safeBaselineEnvKeys {
+		allowed[k] = true
+	}
+	for _, k := range allowlist {
+		if k != "" {
+			allowed[k] = true
+		}
+	}
+	keys := make([]string, 0, len(allowed))
+	for k := range allowed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	env := make([]string, 0, len(keys)+1)
+	for _, k := range keys {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	env = append(env, "GIT_TERMINAL_PROMPT=0")
+	return env
+}
 
 // ProcessRequest describes a single isolated subprocess invocation.
 type ProcessRequest struct {

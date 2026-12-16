@@ -366,6 +366,218 @@ def plan(root):
 	}
 }
 
+func TestOrchestratorDuplicateEventNoDoubleFoldAndVerifyingRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stateDir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = stateDir
+	repo := initRepoForEngine(t)
+
+	g, err := plan.Eval("dup.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="do-s1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=1)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+	runID, err := orch.SeedInterruptedRunForTest(ctx, repo, g, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate boundary failure with identical msgID must NOT burn retries twice!
+	failEv := Event{Type: EventBoundaryChecked, RunID: runID, NodeID: "s1", Attempt: 1, Passed: false, Summary: "oops"}
+	if err := orch.applyAndDispatch(ctx, runID, runID+":s1:1:boundary", failEv); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.applyAndDispatch(ctx, runID, runID+":s1:1:boundary", failEv); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Nodes["s1"].Status != StatusRetrying || rs.Nodes["s1"].RetriesLeft != 0 {
+		t.Fatalf("duplicate event must not double-fold into PausedFailed, got %+v", rs.Nodes["s1"])
+	}
+
+	// Also mark node as StatusVerifying (CandidateCaptured) and restart -> RecoverRuns must complete it!
+	capEv := Event{Type: EventCandidateCaptured, RunID: runID, NodeID: "s1", Attempt: 2, SnapshotSHA: rs.RootTreeSHA}
+	if err := orch.applyAndDispatch(ctx, runID, runID+":s1:2:captured", capEv); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	st2, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	orch2 := NewOrchestrator(cfg, st2, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+	if err := orch2.RecoverRuns(ctx); err != nil {
+		t.Fatalf("RecoverRuns: %v", err)
+	}
+	if err := orch2.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch2.Stop()
+
+	waitUntil(t, 10*time.Second, func() bool {
+		cur, err := orch2.GetRunState(ctx, runID)
+		return err == nil && cur.Status == RunCompleted
+	}, "StatusVerifying recovered node completion")
+}
+
+func TestCompletePausedNodeByHandPreservesWorktreeOnFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("no file")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("hand.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="make ok", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := orch.StartRun(ctx, initRepoForEngine(t), g, StartOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Nodes["s1"].Status == StatusPausedFailed
+	}, "node pauses")
+
+	wtDir, err := orch.PreparePausedNodeWorktree(ctx, runID, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First hand-complete fails oracle (no a/ok.txt yet) -> worktree MUST still exist!
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "s1", wtDir); err == nil {
+		t.Fatal("expected hand completion without a/ok.txt to fail oracle")
+	}
+	if _, err := os.Stat(wtDir); err != nil {
+		t.Fatalf("failed CompletePausedNodeByHand must preserve human worktree, stat err=%v", err)
+	}
+	// Human fixes the file and re-submits -> passes and cleans up worktree!
+	if err := os.WriteFile(filepath.Join(wtDir, "a", "ok.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "s1", wtDir); err != nil {
+		t.Fatalf("second hand completion failed: %v", err)
+	}
+	if _, err := os.Stat(wtDir); !os.IsNotExist(err) {
+		t.Fatalf("accepted CompletePausedNodeByHand should clean up worktree")
+	}
+}
+
+func TestOrchestratorMergeReplayKeyTracksCandidates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+	var mergeCalls atomic.Int32
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			goal := req.Command[2]
+			switch {
+			case strings.HasPrefix(goal, "candA"):
+				_ = os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte(goal+"\n"), 0o644)
+			case strings.HasPrefix(goal, "candB"):
+				_ = os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte(goal+"\n"), 0o644)
+			default:
+				mergeCalls.Add(1)
+				_ = os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte("merged\n"), 0o644)
+			}
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	repo := initRepoForEngine(t)
+	makePlan := func(aGoal string) *plan.GraphIR {
+		g, err := plan.Eval("m.star", []byte(`
+def plan(root):
+    ca = node(id="ca", base=root, goal="`+aGoal+`", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    cb = node(id="cb", base=root, goal="candB", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return merge(id="m1", base=root, candidates=[ca, cb], goal="pick best", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+
+	r1, err := orch.StartRun(ctx, repo, makePlan("candA-v1"), StartOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, r1)
+		return err == nil && rs.Status == RunCompleted
+	}, "merge run 1")
+
+	r2, err := orch.StartRun(ctx, repo, makePlan("candA-v2"), StartOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, r2)
+		return err == nil && rs.Status == RunCompleted
+	}, "merge run 2")
+
+	if mergeCalls.Load() != 2 {
+		t.Fatalf("expected merge node to re-run when candidate changed, got %d calls", mergeCalls.Load())
+	}
+}
+
 type customMockAdapter struct {
 	name string
 }

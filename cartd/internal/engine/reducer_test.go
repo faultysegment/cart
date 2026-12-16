@@ -94,3 +94,22 @@ func TestReducePlanFrozenSchedulesRootsAndHandlesRetriesPauseAndGate(t *testing.
 		t.Fatalf("expected RunCompleted with final branch, got status=%s branch=%q cmds=%+v", state.Status, state.FinalBranch, cmds)
 	}
 }
+
+func TestReduceDoesNotResurrectStoppedRun(t *testing.T) {
+	g := sampleTestGraph(t)
+	state := NewRunState("run-stop", "/tmp/repo", g, "root-commit", "root-tree")
+	state, _ = Reduce(state, Event{Type: EventPlanFrozen})
+	state, _ = Reduce(state, Event{Type: EventHumanActed, Action: ActionRejectToReplan})
+	if state.Status != RunStopped {
+		t.Fatalf("expected RunStopped, got %s", state.Status)
+	}
+	// An in-flight sibling finishing after RejectToReplan must NOT resurrect the run or schedule join.
+	state, cmds := Reduce(state, Event{Type: EventNodeAccepted, NodeID: "a", SnapshotSHA: "ta", CommitSHA: "ca", Branch: "cart/run-stop/a"})
+	if state.Status != RunStopped || len(cmds) != 0 {
+		t.Fatalf("stopped run must stay stopped and emit 0 commands, got status=%s cmds=%+v", state.Status, cmds)
+	}
+	state, cmds = Reduce(state, Event{Type: EventBoundaryChecked, NodeID: "b", Attempt: 1, Passed: false, Summary: "fail"})
+	if state.Status != RunStopped || len(cmds) != 0 {
+		t.Fatalf("failure on stopped run must not schedule retries, got status=%s cmds=%+v", state.Status, cmds)
+	}
+}

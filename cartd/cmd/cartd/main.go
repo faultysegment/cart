@@ -64,14 +64,13 @@ func main() {
 
 	reg := runner.DefaultRegistry()
 	orch := engine.NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), reg)
+	if err := orch.RecoverRuns(ctx); err != nil {
+		log.Printf("recover runs warning: %v", err)
+	}
 	if err := orch.StartWorkers(ctx); err != nil {
 		log.Fatalf("start workers: %v", err)
 	}
 	defer orch.Stop()
-
-	if err := orch.RecoverRuns(ctx); err != nil {
-		log.Printf("recover runs warning: %v", err)
-	}
 
 	ptyMgr := ptymgr.NewManager(ptymgr.DefaultReplayBytes)
 	defer ptyMgr.CloseAll()

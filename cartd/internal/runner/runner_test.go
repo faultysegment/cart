@@ -152,3 +152,56 @@ func TestHarnessAdaptersCommandShapes(t *testing.T) {
 		t.Fatalf("unexpected LocalSubprocessRunner result: res=%+v streamed=%q err=%v", res, streamed.String(), err)
 	}
 }
+
+func TestOracleCanceledHermeticDoesNotPoisonCache(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	workDir := t.TempDir()
+	spec := plan.OracleSpec{
+		Kind:     plan.OracleCmd,
+		Command:  "sleep 2 && echo ok",
+		Hermetic: true,
+	}
+	oe := NewOracleExecutor(NewLocalSubprocessRunner(), st)
+
+	cctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if _, err := oe.Evaluate(cctx, workDir, "tree-cancel", spec, false); err == nil {
+		t.Fatal("expected canceled oracle to return context error")
+	}
+
+	// Next non-canceled run on same tree must NOT see a cached failure!
+	fastSpec := plan.OracleSpec{
+		Kind:     plan.OracleCmd,
+		Command:  "sleep 2 && echo ok",
+		Hermetic: true,
+	}
+	okCtx, okCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer okCancel()
+	out, err := oe.Evaluate(okCtx, workDir, "tree-cancel", fastSpec, false)
+	if err != nil || !out.Passed || out.CacheHit {
+		t.Fatalf("expected fresh passing run after canceled run, got out=%+v err=%v", out, err)
+	}
+}
+
+func TestScrubbedEnvStripsDaemonSecretsAndHonorsAllowlist(t *testing.T) {
+	t.Setenv("CART_BEARER_TOKEN", "top-secret-daemon-token")
+	t.Setenv("CUSTOM_ALLOWED_KEY", "allowed-value")
+	t.Setenv("UNRELATED_SECRET_KEY", "do-not-leak")
+
+	env := BuildScrubbedEnv([]string{"CUSTOM_ALLOWED_KEY"})
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "top-secret-daemon-token") {
+		t.Fatal("daemon CART_BEARER_TOKEN leaked into scrubbed env")
+	}
+	if strings.Contains(joined, "do-not-leak") {
+		t.Fatal("unrelated secret env var leaked into scrubbed env")
+	}
+	if !strings.Contains(joined, "CUSTOM_ALLOWED_KEY=allowed-value") {
+		t.Fatal("explicitly allowlisted env var missing from scrubbed env")
+	}
+}

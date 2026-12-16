@@ -58,6 +58,14 @@ func (s *Store) BareDir() string { return s.bareDir }
 func (s *Store) UserRepoDir() string { return s.userRepoDir }
 
 func (s *Store) runGit(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
+	out, err := s.runGitRaw(ctx, dir, extraEnv, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (s *Store) runGitRaw(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
 	fullArgs := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	if dir != "" {
@@ -70,9 +78,9 @@ func (s *Store) runGit(ctx context.Context, dir string, extraEnv []string, args 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return stdout.Bytes(), nil
 }
 
 // CaptureRoot imports the user's HEAD (or dirty working tree if includeDirty) into the private bare store.
@@ -87,14 +95,14 @@ func (s *Store) CaptureRoot(ctx context.Context, includeDirty bool) (commitSHA, 
 	if err != nil {
 		return "", "", fmt.Errorf("resolve FETCH_HEAD: %w", err)
 	}
-	if !includeDirty {
-		tree, err := s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "rev-parse", headCommit+"^{tree}")
-		if err != nil {
-			return "", "", fmt.Errorf("resolve HEAD tree: %w", err)
-		}
-		return headCommit, tree, nil
+	headTree, err := s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "rev-parse", headCommit+"^{tree}")
+	if err != nil {
+		return "", "", fmt.Errorf("resolve HEAD tree: %w", err)
 	}
-	tree, err := s.captureDirLocked(ctx, s.userRepoDir)
+	if !includeDirty {
+		return headCommit, headTree, nil
+	}
+	tree, err := s.captureDirLocked(ctx, s.userRepoDir, headTree)
 	if err != nil {
 		return "", "", fmt.Errorf("capture dirty workspace: %w", err)
 	}
@@ -137,13 +145,15 @@ func (s *Store) RemoveWorktree(ctx context.Context, attemptDir string) error {
 
 // CaptureWorkspace snapshots attemptDir directly into the private bare store as a Git tree,
 // completely ignoring any .git directory or hooks planted inside attemptDir.
-func (s *Store) CaptureWorkspace(ctx context.Context, attemptDir string) (string, error) {
+// When baseTreeSHA is non-empty, the temporary index is seeded from baseTreeSHA first so
+// already-tracked files matching .gitignore are preserved without false deletions.
+func (s *Store) CaptureWorkspace(ctx context.Context, attemptDir string, baseTreeSHA string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.captureDirLocked(ctx, attemptDir)
+	return s.captureDirLocked(ctx, attemptDir, baseTreeSHA)
 }
 
-func (s *Store) captureDirLocked(ctx context.Context, workDir string) (string, error) {
+func (s *Store) captureDirLocked(ctx context.Context, workDir string, baseTreeSHA string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "cart-idx-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp index dir: %w", err)
@@ -153,10 +163,26 @@ func (s *Store) captureDirLocked(ctx context.Context, workDir string) (string, e
 	idxFile := filepath.Join(tmpDir, "index")
 	env := []string{"GIT_INDEX_FILE=" + idxFile}
 
+	if baseTreeSHA != "" {
+		if _, err := s.runGit(ctx, workDir, env, "--git-dir", s.bareDir, "read-tree", baseTreeSHA); err != nil {
+			return "", fmt.Errorf("capture workspace read-tree: %w", err)
+		}
+	}
+
 	addArgs := []string{"--git-dir", s.bareDir, "--work-tree", workDir}
-	cartIgnore := filepath.Join(workDir, ".cartignore")
-	if _, err := os.Stat(cartIgnore); err == nil {
-		addArgs = append([]string{"-c", "core.excludesFile=" + cartIgnore}, addArgs...)
+	if baseTreeSHA != "" {
+		// Read .cartignore from the trusted base tree (never an untrusted Executor edit or symlink).
+		if rawIgnore, err := s.runGitRaw(ctx, "", nil, "--git-dir", s.bareDir, "cat-file", "blob", baseTreeSHA+":.cartignore"); err == nil {
+			ignoreFile := filepath.Join(tmpDir, ".cartignore")
+			if wErr := os.WriteFile(ignoreFile, rawIgnore, 0o600); wErr == nil {
+				addArgs = append([]string{"-c", "core.excludesFile=" + ignoreFile}, addArgs...)
+			}
+		}
+	} else {
+		cartIgnore := filepath.Join(workDir, ".cartignore")
+		if info, err := os.Lstat(cartIgnore); err == nil && info.Mode().IsRegular() {
+			addArgs = append([]string{"-c", "core.excludesFile=" + cartIgnore}, addArgs...)
+		}
 	}
 	addArgs = append(addArgs, "add", "-A", "--", ".")
 	if _, err := s.runGit(ctx, workDir, env, addArgs...); err != nil {

@@ -125,12 +125,16 @@ func (o *OracleExecutor) evalCmd(
 	res, err := o.runner.Run(ctx, ProcessRequest{
 		Command: []string{"sh", "-c", spec.Command},
 		Dir:     workDir,
+		Env:     BuildScrubbedEnv(spec.EnvVars),
 		Timeout: o.timeout,
 	})
-	if err != nil && res == nil {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
 		return nil, fmt.Errorf("run oracle %q: %w", spec.Command, err)
 	}
-	passed := err == nil && res.ExitCode == 0
+	passed := res.ExitCode == 0
 
 	var blobSHA string
 	if o.store != nil {
@@ -154,8 +158,8 @@ func (o *OracleExecutor) evalCmd(
 		outcome.Summary = FormatOracleFailure(spec.Command, res.ExitCode, res.Output, "", o.summaryMaxByte)
 	}
 
-	// Only write to CART_EFFECT_CACHE when explicitly opted into hermetic().
-	if spec.Hermetic && effectKey != "" && o.store != nil {
+	// Only write to CART_EFFECT_CACHE when explicitly opted into hermetic() and not canceled/errored.
+	if spec.Hermetic && effectKey != "" && o.store != nil && ctx.Err() == nil {
 		if raw, mErr := json.Marshal(outcome); mErr == nil {
 			_ = o.store.PutEffectCache(ctx, effectKey, raw)
 		}
@@ -192,6 +196,7 @@ func (o *OracleExecutor) computeEffectKey(ctx context.Context, workDir, snapshot
 			res, err := o.runner.Run(ctx, ProcessRequest{
 				Command: []string{"sh", "-c", probe},
 				Dir:     workDir,
+				Env:     BuildScrubbedEnv(spec.EnvVars),
 				Timeout: 10 * time.Second,
 			})
 			if err != nil {

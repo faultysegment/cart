@@ -61,3 +61,22 @@ func TestSaveLoadRoundTripAndAtomicWrite(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", loaded)
 	}
 }
+
+func TestConfigConcurrentAckAndReadRaceFree(t *testing.T) {
+	cfg := Default()
+	path := filepath.Join(t.TempDir(), "race-config.json")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 50; i++ {
+			_ = cfg.AckRisk("agy", time.Now().UTC())
+			_ = Save(path, cfg)
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		_ = cfg.RequireAcked("agy")
+		_ = cfg.ConcurrencyFor("agy")
+		_ = cfg.SnapshotHarnesses()
+	}
+	<-done
+}

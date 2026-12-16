@@ -53,6 +53,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		cmds = append(cmds, scheduleReady(&next)...)
 
 	case EventAttemptStarted:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		if ns, ok := next.Nodes[ev.NodeID]; ok {
 			ns.Attempt = ev.Attempt
 			if ns.Status == StatusPending {
@@ -62,6 +65,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		}
 
 	case EventCandidateCaptured:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		if ns, ok := next.Nodes[ev.NodeID]; ok {
 			ns.Status = StatusVerifying
 			if ev.LogBlob != "" {
@@ -71,6 +77,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		}
 
 	case EventAttemptBlocked:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		if ns, ok := next.Nodes[ev.NodeID]; ok {
 			ns.Status = StatusPausedBlocked
 			ns.LastError = ev.Summary
@@ -82,6 +91,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		}
 
 	case EventBoundaryChecked:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		ns, ok := next.Nodes[ev.NodeID]
 		if !ok {
 			return next, nil
@@ -94,6 +106,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		cmds = append(cmds, handleAttemptFailure(&next, ev.NodeID, ev.Summary, ev.LogBlob)...)
 
 	case EventOracleChecked:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		ns, ok := next.Nodes[ev.NodeID]
 		if !ok {
 			return next, nil
@@ -109,6 +124,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		cmds = append(cmds, handleAttemptFailure(&next, ev.NodeID, ev.Summary, ev.LogBlob)...)
 
 	case EventNodeAccepted:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		ns, ok := next.Nodes[ev.NodeID]
 		if !ok {
 			return next, nil
@@ -130,6 +148,9 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 		updateRunPauseStatus(&next)
 
 	case EventHumanActed:
+		if next.Status == RunStopped || next.Status == RunCompleted {
+			return next, nil
+		}
 		ns, ok := next.Nodes[ev.NodeID]
 		if !ok && ev.Action != ActionRejectToReplan {
 			return next, nil

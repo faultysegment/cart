@@ -165,6 +165,19 @@ def plan(root):
 def plan(root):
     return node(id="n1", base=root, goal="A", inputs=[], allow_write=["../outside/**"], executor="mock", oracle=cmd("true"), retries=0)
 `,
+		"traversal node id": `
+def plan(root):
+    return node(id="../escape", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`,
+		"lock suffix node id": `
+def plan(root):
+    return node(id="bad.lock", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`,
+		"ref prefix collision": `
+def plan(root):
+    a = node(id="pkg", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="pkg/sub", base=a, goal="B", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+`,
 	}
 	for name, src := range cases {
 		if _, err := Eval(name+".star", []byte(src), DefaultEvalOptions()); err == nil {
