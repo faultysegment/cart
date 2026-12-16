@@ -228,6 +228,8 @@ message StartPTYRequest {
   string repo_dir = 5;
   uint32 rows = 6;
   uint32 cols = 7;
+  string prompt = 8;
+  string plan_path = 9;
 }
 
 message StartPTYResponse {

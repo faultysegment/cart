@@ -586,7 +586,8 @@ func (c *customMockAdapter) Name() string { return c.name }
 func (c *customMockAdapter) CheckReady(_ context.Context, bin string) runner.ReadinessStatus {
 	return runner.ReadinessStatus{Name: c.name, Binary: bin, Installed: true, Ready: true}
 }
-func (c *customMockAdapter) LoginCommand(bin string) []string { return []string{"true"} }
+func (c *customMockAdapter) LoginCommand(bin string) []string       { return []string{"true"} }
+func (c *customMockAdapter) PlanCommand(bin, _ string) []string     { return []string{"true"} }
 func (c *customMockAdapter) BuildExecCommand(_, prompt, _ string) []string {
 	// Extract goal line for deterministic test dispatch.
 	goal := prompt

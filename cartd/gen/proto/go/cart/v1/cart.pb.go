@@ -1867,6 +1867,8 @@ type StartPTYRequest struct {
 	RepoDir       string                 `protobuf:"bytes,5,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
 	Rows          uint32                 `protobuf:"varint,6,opt,name=rows,proto3" json:"rows,omitempty"`
 	Cols          uint32                 `protobuf:"varint,7,opt,name=cols,proto3" json:"cols,omitempty"`
+	Prompt        string                 `protobuf:"bytes,8,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	PlanPath      string                 `protobuf:"bytes,9,opt,name=plan_path,json=planPath,proto3" json:"plan_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1948,6 +1950,20 @@ func (x *StartPTYRequest) GetCols() uint32 {
 		return x.Cols
 	}
 	return 0
+}
+
+func (x *StartPTYRequest) GetPrompt() string {
+	if x != nil {
+		return x.Prompt
+	}
+	return ""
+}
+
+func (x *StartPTYRequest) GetPlanPath() string {
+	if x != nil {
+		return x.PlanPath
+	}
+	return ""
 }
 
 type StartPTYResponse struct {
@@ -2344,7 +2360,7 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x16\n" +
-	"\x06detail\x18\x03 \x01(\tR\x06detail\"\xc4\x01\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\"\xf9\x01\n" +
 	"\x0fStartPTYRequest\x12$\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x10.cart.v1.PTYKindR\x04kind\x12\x18\n" +
 	"\aharness\x18\x02 \x01(\tR\aharness\x12\x15\n" +
@@ -2352,7 +2368,9 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\brepo_dir\x18\x05 \x01(\tR\arepoDir\x12\x12\n" +
 	"\x04rows\x18\x06 \x01(\rR\x04rows\x12\x12\n" +
-	"\x04cols\x18\a \x01(\rR\x04cols\"1\n" +
+	"\x04cols\x18\a \x01(\rR\x04cols\x12\x16\n" +
+	"\x06prompt\x18\b \x01(\tR\x06prompt\x12\x1b\n" +
+	"\tplan_path\x18\t \x01(\tR\bplanPath\"1\n" +
 	"\x10StartPTYResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"3\n" +

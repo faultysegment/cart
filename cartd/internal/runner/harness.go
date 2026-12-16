@@ -27,6 +27,7 @@ type HarnessAdapter interface {
 	Name() string
 	CheckReady(ctx context.Context, bin string) ReadinessStatus
 	LoginCommand(bin string) []string
+	PlanCommand(bin string, initialPrompt string) []string
 	BuildExecCommand(bin string, prompt string, workDir string) []string
 }
 
@@ -107,6 +108,15 @@ func (agyAdapter) LoginCommand(bin string) []string {
 	// agy has no `login` subcommand; launching interactive `agy` triggers first-run auth / `/login`.
 	return []string{bin}
 }
+func (agyAdapter) PlanCommand(bin, initialPrompt string) []string {
+	if bin == "" {
+		bin = "agy"
+	}
+	if initialPrompt == "" {
+		return []string{bin}
+	}
+	return []string{bin, "-i", initialPrompt}
+}
 func (agyAdapter) BuildExecCommand(bin, prompt, _ string) []string {
 	if bin == "" {
 		bin = "agy"
@@ -129,6 +139,15 @@ func (claudeAdapter) LoginCommand(bin string) []string {
 		bin = "claude"
 	}
 	return []string{bin, "auth", "login"}
+}
+func (claudeAdapter) PlanCommand(bin, initialPrompt string) []string {
+	if bin == "" {
+		bin = "claude"
+	}
+	if initialPrompt == "" {
+		return []string{bin}
+	}
+	return []string{bin, initialPrompt}
 }
 func (claudeAdapter) BuildExecCommand(bin, prompt, _ string) []string {
 	if bin == "" {
@@ -154,6 +173,12 @@ func (*MockAdapter) CheckReady(_ context.Context, bin string) ReadinessStatus {
 }
 func (*MockAdapter) LoginCommand(_ string) []string {
 	return []string{"sh", "-c", "echo 'mock harness requires no login'"}
+}
+func (*MockAdapter) PlanCommand(_ string, initialPrompt string) []string {
+	if script := os.Getenv("CART_MOCK_PLAN_CMD"); script != "" {
+		return []string{"sh", "-c", script, "cart-mock-plan", initialPrompt}
+	}
+	return []string{"sh", "-c", "printf 'mock planner session\\n'"}
 }
 func (*MockAdapter) BuildExecCommand(bin, prompt, workDir string) []string {
 	if bin != "" && bin != "mock" {

@@ -127,6 +127,12 @@ func TestHarnessAdaptersCommandShapes(t *testing.T) {
 	if cmd := agy.BuildExecCommand("agy", "do x", "/tmp/w"); len(cmd) < 5 || cmd[0] != "agy" || cmd[1] != "-p" || cmd[3] != "--sandbox" || cmd[4] != "--dangerously-skip-permissions" {
 		t.Fatalf("unexpected agy exec cmd: %v", cmd)
 	}
+	if cmd := agy.PlanCommand("agy", "make plan"); len(cmd) != 3 || cmd[0] != "agy" || cmd[1] != "-i" || cmd[2] != "make plan" {
+		t.Fatalf("unexpected agy plan cmd: %v", cmd)
+	}
+	if cmd := agy.PlanCommand("agy", ""); len(cmd) != 1 || cmd[0] != "agy" {
+		t.Fatalf("unexpected agy empty plan cmd: %v", cmd)
+	}
 
 	claude, err := reg.Get("claude")
 	if err != nil {
@@ -137,6 +143,12 @@ func TestHarnessAdaptersCommandShapes(t *testing.T) {
 	}
 	if cmd := claude.BuildExecCommand("claude", "do y", "/tmp/w"); len(cmd) < 5 || cmd[0] != "claude" || cmd[1] != "-p" || cmd[3] != "--permission-mode" || cmd[4] != "acceptEdits" {
 		t.Fatalf("unexpected claude exec cmd: %v", cmd)
+	}
+	if cmd := claude.PlanCommand("claude", "make plan"); len(cmd) != 2 || cmd[0] != "claude" || cmd[1] != "make plan" {
+		t.Fatalf("unexpected claude plan cmd: %v", cmd)
+	}
+	if cmd := claude.PlanCommand("claude", ""); len(cmd) != 1 || cmd[0] != "claude" {
+		t.Fatalf("unexpected claude empty plan cmd: %v", cmd)
 	}
 
 	// Verify LocalSubprocessRunner streams output and enforces timeout.

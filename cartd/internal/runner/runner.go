@@ -35,6 +35,7 @@ var safeBaselineEnvKeys = []string{
 	"GOPROXY",
 	"CGO_ENABLED",
 	"CART_MOCK_CMD",
+	"CART_MOCK_PLAN_CMD",
 }
 
 // BuildScrubbedEnv constructs a minimal subprocess environment containing only safe baseline
