@@ -36,7 +36,8 @@ Rather than running an open-ended, self-steering agent loop where exploration, p
    cart CLI & Dogfooding TUI (Go)          Deferred GUI (Rust)
    - Headless CLI: eval/run/status/        cart-gui (GPUI + libghostty-vt)
      logs/blob/doctor/ack/login/           [deferred post-prototype]
-     approve/retry/intervene/apply/clean
+     approve/retry/intervene/complete/
+     reject/attach/apply/clean
    - Interactive TUI: cart tui
      (Bubble Tea / Bubbles / Lip Gloss)
      with full-screen PTY handoff
@@ -45,9 +46,9 @@ Rather than running an open-ended, self-steering agent loop where exploration, p
 ### Core Components
 
 - **`cartd` (Pure-Go Daemon, `CGO_ENABLED=0`):** Owns all execution state and long-lived lifecycles so runs survive client disconnects.
-  - **Embedded Starlark (`go.starlark.net`) & Planner Prompting:** Compiles `.star` Plans into a canonical `GraphIR`, enforcing termination ceilings, unique IDs, complete node contracts, reachability, and static write-scope disjointness on `join`. For interactive planning sessions (`PTY_KIND_PLANNING`), `plan.BuildPlannerPrompt` (`cartd/internal/plan/planner_prompt.go`) constructs a deterministic prompt teaching `cart`'s exact Plan DSL and configured executors, passed into `StartPTYRequest` (`prompt` / `plan_path`) and injected via each harness adapter's `PlanCommand`.
+  - **Embedded Starlark (`go.starlark.net`) & Planner Prompting:** Compiles `.star` Plans into a canonical `GraphIR`, enforcing termination ceilings, unique IDs, complete node contracts, reachability, and static write-scope disjointness on `join`. For interactive planning sessions (`PTY_KIND_PLANNING`), `cartd` accepts an optional user goal (`prompt`) and target file (`plan_path`) via `StartPTYRequest`, constructs a deterministic planner prompt with `plan.BuildPlannerPrompt` (`cartd/internal/plan/planner_prompt.go`) teaching `cart`'s exact Plan DSL and configured executors, and injects it via each harness adapter's `PlanCommand`.
   - **Embedded NATS JetStream (`InProcessServer`):** Runs strictly in-process (no external NATS port) with file-backed persistence for the append-only Run Log (`CART_EVENTS`), concurrency-bounded WorkQueues (`CART_WORK`), hermetic Oracle cache (`CART_EFFECT_CACHE`), and prefix-replay index (`CART_REPLAY_INDEX`). Large logs, diffs, and Oracle outputs are stored on disk as content-addressed `blobs/<sha256>` (readable via `GetBlob` / `cart blob <sha256>`).
-  - **Git Worktree Snapshots (SHA-1 & SHA-256):** Uses a two-layer Git model (`cartd/internal/snapshot/store.go`). `cartd` detects the target repository's Git object format (`--show-object-format`) so both SHA-1 and SHA-256 Git repositories are supported, initializes a private internal bare Git store (`core.hooksPath=/dev/null`, zero `origin` remotes), and provisions detached per-attempt `git worktree` checkouts from orphan 1-commit `base` Snapshots. Accepted steps are exported as local branches (`cart/<run-id>/<node-id>`) in the target repository without modifying the user's checked-out branch or working tree; failed attempts are never exported. Local integration (`cartd/internal/snapshot/apply.go`) creates a new branch by default or fast-forwards an existing branch only with explicit `--ff-only`.
+  - **Git Worktree Snapshots (SHA-1 & SHA-256):** Uses a two-layer Git model (`cartd/internal/snapshot/store.go`). `cartd` detects the target repository's Git object format (`--show-object-format`) so both SHA-1 and SHA-256 Git repositories are supported, initializes a private internal bare Git store (`core.hooksPath=/dev/null`, zero `origin` remotes), and provisions detached per-attempt `git worktree` checkouts from orphan 1-commit `base` Snapshots. Accepted steps are exported as local branches (`cart/<run-id>/<node-id>`) in the target repository without modifying the user's checked-out branch or working tree; failed attempts are never exported. Local integration (`snapshot.ApplyBranch` in `cartd/internal/snapshot/apply.go`) creates a new branch by default without modifying the checked-out branch or working tree, and fast-forwards an existing branch only with explicit `--ff-only` (never performing non-fast-forward merges).
   - **Executors & Zero Auth Ownership:** Invokes unmodified vendor CLIs (via a pluggable `Runner` interface and `HarnessAdapter` implementations in `cartd/internal/runner/harness.go`, including `PlanCommand`, `LoginCommand`, and `BuildExecCommand`) using the user's own local authentication, with configurable per-harness `max_concurrency` and explicit per-harness legal/ToS risk acknowledgment (`cart ack`). `cart` never implements OAuth or extracts/proxies vendor tokens.
   - **Workflow-Scoped PTYs & Preserved Intervention Worktree Reuse:** Manages interactive PTY sessions exclusively for interactive planning (`PTY_KIND_PLANNING`), native vendor CLI login (`PTY_KIND_VENDOR_LOGIN`), and paused-Node intervention shells (`PTY_KIND_PAUSED_NODE_SHELL`). When a manual intervention verification (`COMPLETE_PTY_INTERVENTION`) fails boundary or Oracle checks, passing the previous `session_id` back to `HumanAction(START_PTY_INTERVENTION)` reopens a shell directly inside the preserved intervention worktree rather than discarding edits and provisioning a fresh checkout. Both CLI and TUI share the raw-TTY / `SIGWINCH` client attach logic in `cartd/internal/rpc/pty_client.go`.
 - **Headless `cart` CLI & Dogfooding TUI (`cart tui`, Pure Go):** Shipped in a single static `CGO_ENABLED=0` binary talking to `cartd` over gRPC, auto-starting a local `cartd` process on the configured Unix socket when needed, or connecting remotely over TLS + bearer token (`CART_REMOTE`).
@@ -144,11 +145,11 @@ Launch the full workflow from a single terminal UI:
 - `--plan <path>`: default plan file path for Plan/Run modals (defaults to `plan.star`).
 
 Inside `cart tui` you can drive the entire deterministic lifecycle without dropping back to manual CLI commands:
-- **Interactive Planning (`p`):** Opens a full-screen PTY handoff to an installed LLM harness (`agy`, `claude`, or `$SHELL`) seeded with `BuildPlannerPrompt`, then automatically evaluates the resulting `plan.star` on exit.
+- **Interactive Planning (`p`):** Opens a full-screen PTY handoff to a configured harness (`agy`, `claude`, `mock`, or `$SHELL`) seeded via `StartPTYRequest` (`prompt` / `plan_path`) and `BuildPlannerPrompt`, then automatically evaluates the resulting `plan.star` on exit.
 - **Evaluate, Edit, Approve & Run (`n` / Plan Review modal):** Inspect the compiled `GraphIR` digest and preview, edit `plan.star` in `$VISUAL`/`$EDITOR` (`e`), toggle `--include-dirty` (`d`) or `--revalidate` (`v`), and freeze/start the run (`Enter`).
 - **Live Monitoring & Inspector (`1`/`2`/`3`):** Watch runs and topological node states update live via `SubscribeRunEvents`, and inspect chronological Events (`[1]`), content-addressed executor/oracle Log blobs (`[2]`), and exported branch Diffs / `plan.star` contents (`[3]`).
 - **Gate & Pause Actions:** Approve manual gates (`a`), retry paused nodes with a hint (`t`), launch a full-screen paused-node intervention shell (`i`) and verify/complete or reopen the preserved worktree on failure, or reject a run to replan (`x`).
-- **Harnesses & Run Integration:** Check harness readiness, acknowledge legal/ToS risk, or launch native vendor login PTYs in the Doctor modal (`d`); integrate completed runs safely (`m` → `ApplyBranch` with optional `--ff-only` toggle) and clean exported `cart/<run-id>/*` branches (`c`).
+- **Harnesses & Run Integration:** Check harness readiness, acknowledge legal/ToS risk (`k`), or launch native vendor login PTYs (`l`) in the Doctor modal (`d`); integrate completed runs safely (`m` → `ApplyBranch` with `Ctrl+F` `--ff-only` toggle) and clean exported `cart/<run-id>/*` branches (`c`).
 - **Remote Mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, `clean`, and `doctor`/`ack`/`login` work over gRPC; local-filesystem-only actions (`p`, `e`, local diff, `m`) are cleanly disabled with a remote-mode notice.
 
 ### 3. Check Harnesses & Acknowledge Risk (CLI)
@@ -249,7 +250,7 @@ For paused Nodes (`paused:failed` / `paused:blocked`), `cart` provides non-mutat
 ./bin/cart attach <session-id>            # Re-attaches to an active PTY session
 ```
 
-Integrate a completed run's final exported branch safely into a local Git branch:
+Integrate a completed run's final exported branch safely into a local Git branch—by default creating a new branch without modifying your checked-out branch or working tree, and only fast-forwarding an existing branch when `--ff-only` is explicit:
 
 ```bash
 # Default: creates a new branch without modifying your checked-out branch or working tree
