@@ -1,0 +1,4 @@
+.worktrees/
+.superpowers/
+*.sock
+cartd/bin/
