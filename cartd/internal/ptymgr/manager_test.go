@@ -119,3 +119,58 @@ func TestPTYAttachConcurrentWithExitNoDeadlock(t *testing.T) {
 		_, _ = mgr.Wait(sessID)
 	}
 }
+
+func TestPTYKindAnalysisAllowed(t *testing.T) {
+	mgr := NewManager(16 * 1024)
+	defer mgr.CloseAll()
+
+	sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    KindAnalysis,
+		Command: []string{"sh", "-c", "printf 'analysis-ready\\n'"},
+		Dir:     t.TempDir(),
+		Harness: "mock",
+	})
+	if err != nil {
+		t.Fatalf("StartSession(KindAnalysis): %v", err)
+	}
+
+	info, err := mgr.GetInfo(sessID)
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if info.Kind != KindAnalysis {
+		t.Fatalf("expected session kind %q, got %q", KindAnalysis, info.Kind)
+	}
+	if info.Harness != "mock" {
+		t.Fatalf("expected harness %q, got %q", "mock", info.Harness)
+	}
+
+	replay, live, detach, err := mgr.Attach(sessID)
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer detach()
+
+	var out strings.Builder
+	out.Write(replay)
+	deadline := time.After(3 * time.Second)
+	for !strings.Contains(out.String(), "analysis-ready") {
+		select {
+		case chunk, ok := <-live:
+			if !ok {
+				goto done
+			}
+			out.Write(chunk)
+		case <-deadline:
+			t.Fatalf("timed out waiting for analysis-ready, got %q", out.String())
+		}
+	}
+done:
+	if !strings.Contains(out.String(), "analysis-ready") {
+		t.Fatalf("expected analysis-ready output, got %q", out.String())
+	}
+	code, err := mgr.Wait(sessID)
+	if err != nil || code != 0 {
+		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
+	}
+}

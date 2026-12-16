@@ -392,6 +392,42 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 		}
 		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
 
+	case cartv1.PTYKind_PTY_KIND_ANALYSIS:
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		cmd := []string{shell}
+		var envAllow []string
+		if req.GetHarness() != "" {
+			adapter, err := s.deps.Registry.Get(req.GetHarness())
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+			}
+			bin := req.GetHarness()
+			if hcfg, ok := s.deps.Config.HarnessSnapshot(req.GetHarness()); ok {
+				if hcfg.Binary != "" {
+					bin = hcfg.Binary
+				}
+				envAllow = hcfg.EnvAllowlist
+			}
+			analysisPrompt := plan.BuildAnalysisPrompt(req.GetSpecPath(), req.GetPrompt())
+			cmd = adapter.PlanCommand(bin, analysisPrompt)
+		}
+		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
+			Kind:    ptymgr.KindAnalysis,
+			Command: cmd,
+			Dir:     req.GetRepoDir(),
+			Env:     append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color"),
+			Rows:    rows,
+			Cols:    cols,
+			Harness: req.GetHarness(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
+
 	case cartv1.PTYKind_PTY_KIND_PLANNING:
 		shell := os.Getenv("SHELL")
 		if shell == "" {
@@ -416,7 +452,7 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			for _, h := range harnesses {
 				names = append(names, h.Name)
 			}
-			plannerPrompt := plan.BuildPlannerPrompt(req.GetPlanPath(), req.GetPrompt(), names)
+			plannerPrompt := plan.BuildPlannerPromptWithSpec(req.GetPlanPath(), req.GetPrompt(), req.GetSpecPath(), names)
 			cmd = adapter.PlanCommand(bin, plannerPrompt)
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
