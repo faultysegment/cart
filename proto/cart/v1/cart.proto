@@ -1,0 +1,257 @@
+syntax = "proto3";
+
+package cart.v1;
+
+option go_package = "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1;cartv1";
+
+service CartService {
+  rpc EvalPlan(EvalPlanRequest) returns (EvalPlanResponse);
+  rpc ApproveAndStartRun(ApproveAndStartRunRequest) returns (ApproveAndStartRunResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  rpc SubscribeRunEvents(SubscribeRunEventsRequest) returns (stream RunEvent);
+  rpc GetBlob(GetBlobRequest) returns (GetBlobResponse);
+  rpc Doctor(DoctorRequest) returns (DoctorResponse);
+  rpc AckHarnessRisk(AckHarnessRiskRequest) returns (AckHarnessRiskResponse);
+  rpc HumanAction(HumanActionRequest) returns (HumanActionResponse);
+  rpc StartPTY(StartPTYRequest) returns (StartPTYResponse);
+  rpc AttachPTY(stream PTYFrame) returns (stream PTYFrame);
+  rpc CleanRun(CleanRunRequest) returns (CleanRunResponse);
+}
+
+enum NodeKind {
+  NODE_KIND_UNSPECIFIED = 0;
+  NODE_KIND_NODE = 1;
+  NODE_KIND_JOIN = 2;
+  NODE_KIND_MERGE = 3;
+  NODE_KIND_GATE = 4;
+}
+
+enum NodeStatus {
+  NODE_STATUS_UNSPECIFIED = 0;
+  NODE_STATUS_PENDING = 1;
+  NODE_STATUS_RUNNING = 2;
+  NODE_STATUS_VERIFYING = 3;
+  NODE_STATUS_RETRYING = 4;
+  NODE_STATUS_PASSED = 5;
+  NODE_STATUS_AWAITING_HUMAN = 6;
+  NODE_STATUS_PAUSED_FAILED = 7;
+  NODE_STATUS_PAUSED_BLOCKED = 8;
+  NODE_STATUS_FAILED = 9;
+}
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_RUNNING = 1;
+  RUN_STATUS_PAUSED = 2;
+  RUN_STATUS_COMPLETED = 3;
+  RUN_STATUS_STOPPED = 4;
+  RUN_STATUS_FAILED = 5;
+}
+
+enum HumanActionKind {
+  HUMAN_ACTION_KIND_UNSPECIFIED = 0;
+  HUMAN_ACTION_KIND_APPROVE_GATE = 1;
+  HUMAN_ACTION_KIND_RETRY_WITH_HINT = 2;
+  HUMAN_ACTION_KIND_START_PTY_INTERVENTION = 3;
+  HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION = 4;
+  HUMAN_ACTION_KIND_REJECT_TO_REPLAN = 5;
+}
+
+enum PTYKind {
+  PTY_KIND_UNSPECIFIED = 0;
+  PTY_KIND_PLANNING = 1;
+  PTY_KIND_VENDOR_LOGIN = 2;
+  PTY_KIND_PAUSED_NODE_SHELL = 3;
+}
+
+message OracleSpec {
+  string kind = 1;
+  string command = 2;
+  bool hermetic = 3;
+  repeated string env_vars = 4;
+  repeated string toolchain = 5;
+  repeated OracleSpec children = 6;
+}
+
+message NodeSpec {
+  string id = 1;
+  NodeKind kind = 2;
+  string base_id = 3;
+  repeated string parent_ids = 4;
+  repeated string candidate_ids = 5;
+  string goal = 6;
+  string prompt = 7;
+  repeated string inputs = 8;
+  repeated string inspect = 9;
+  repeated string allow_write = 10;
+  string executor = 11;
+  OracleSpec oracle = 12;
+  int32 retries = 13;
+}
+
+message GraphIR {
+  string digest = 1;
+  string root_id = 2;
+  string target_id = 3;
+  repeated string order = 4;
+  repeated NodeSpec nodes = 5;
+}
+
+message EvalPlanRequest {
+  string filename = 1;
+  bytes source = 2;
+}
+
+message EvalPlanResponse {
+  GraphIR graph = 1;
+  string preview = 2;
+}
+
+message ApproveAndStartRunRequest {
+  string repo_dir = 1;
+  string filename = 2;
+  bytes source = 3;
+  string expected_digest = 4;
+  bool include_dirty = 5;
+  bool revalidate = 6;
+}
+
+message ApproveAndStartRunResponse {
+  string run_id = 1;
+  string graph_digest = 2;
+}
+
+message NodeState {
+  string id = 1;
+  NodeKind kind = 2;
+  NodeStatus status = 3;
+  int32 attempt = 4;
+  int32 retries_left = 5;
+  string accepted_snapshot_sha = 6;
+  string exported_branch = 7;
+  string last_error = 8;
+  string last_log_blob = 9;
+  string executor = 10;
+}
+
+message RunSummary {
+  string run_id = 1;
+  string repo_dir = 2;
+  string graph_digest = 3;
+  RunStatus status = 4;
+  string final_branch = 5;
+  string created_at = 6;
+}
+
+message GetRunRequest {
+  string run_id = 1;
+}
+
+message GetRunResponse {
+  RunSummary summary = 1;
+  GraphIR graph = 2;
+  repeated NodeState nodes = 3;
+}
+
+message ListRunsRequest {}
+
+message ListRunsResponse {
+  repeated RunSummary runs = 1;
+}
+
+message SubscribeRunEventsRequest {
+  string run_id = 1;
+  uint64 from_seq = 2;
+}
+
+message RunEvent {
+  uint64 seq = 1;
+  string run_id = 2;
+  string type = 3;
+  string timestamp = 4;
+  bytes payload_json = 5;
+}
+
+message GetBlobRequest {
+  string sha256 = 1;
+}
+
+message GetBlobResponse {
+  bytes data = 1;
+}
+
+message DoctorRequest {}
+
+message HarnessStatus {
+  string name = 1;
+  string binary = 2;
+  bool installed = 3;
+  bool ready = 4;
+  bool risk_acked = 5;
+  int32 max_concurrency = 6;
+  string detail = 7;
+}
+
+message DoctorResponse {
+  repeated HarnessStatus harnesses = 1;
+}
+
+message AckHarnessRiskRequest {
+  string harness = 1;
+}
+
+message AckHarnessRiskResponse {
+  string harness = 1;
+  string acked_at = 2;
+}
+
+message HumanActionRequest {
+  string run_id = 1;
+  string node_id = 2;
+  HumanActionKind action = 3;
+  string hint = 4;
+  string session_id = 5;
+}
+
+message HumanActionResponse {
+  bool accepted = 1;
+  string session_id = 2;
+  string detail = 3;
+}
+
+message StartPTYRequest {
+  PTYKind kind = 1;
+  string harness = 2;
+  string run_id = 3;
+  string node_id = 4;
+  string repo_dir = 5;
+  uint32 rows = 6;
+  uint32 cols = 7;
+}
+
+message StartPTYResponse {
+  string session_id = 1;
+}
+
+message PTYResize {
+  uint32 rows = 1;
+  uint32 cols = 2;
+}
+
+message PTYFrame {
+  string session_id = 1;
+  bytes data = 2;
+  PTYResize resize = 3;
+  bool exited = 4;
+  int32 exit_code = 5;
+}
+
+message CleanRunRequest {
+  string run_id = 1;
+  string repo_dir = 2;
+}
+
+message CleanRunResponse {
+  bool cleaned = 1;
+}
