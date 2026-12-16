@@ -104,13 +104,14 @@ func (agyAdapter) LoginCommand(bin string) []string {
 	if bin == "" {
 		bin = "agy"
 	}
-	return []string{bin, "login"}
+	// agy has no `login` subcommand; launching interactive `agy` triggers first-run auth / `/login`.
+	return []string{bin}
 }
 func (agyAdapter) BuildExecCommand(bin, prompt, _ string) []string {
 	if bin == "" {
 		bin = "agy"
 	}
-	return []string{bin, "-p", prompt}
+	return []string{bin, "-p", prompt, "--sandbox", "--dangerously-skip-permissions"}
 }
 
 // claudeAdapter drives the unmodified Anthropic Claude Code CLI (`claude`).
@@ -127,13 +128,13 @@ func (claudeAdapter) LoginCommand(bin string) []string {
 	if bin == "" {
 		bin = "claude"
 	}
-	return []string{bin, "login"}
+	return []string{bin, "auth", "login"}
 }
 func (claudeAdapter) BuildExecCommand(bin, prompt, _ string) []string {
 	if bin == "" {
 		bin = "claude"
 	}
-	return []string{bin, "-p", prompt, "--output-format", "stream-json"}
+	return []string{bin, "-p", prompt, "--permission-mode", "acceptEdits", "--output-format", "stream-json"}
 }
 
 // MockAdapter is a deterministic harness for automated tests and local smoke runs.

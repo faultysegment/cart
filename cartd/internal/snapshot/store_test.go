@@ -377,3 +377,56 @@ func TestCapturePreservesTrackedIgnoredFileAndHandlesUTF8Paths(t *testing.T) {
 		t.Fatalf("expected UTF-8 edit & tracked ignored file to pass boundaries, violations=%v", rep.Violations)
 	}
 }
+
+func TestOpenAndCaptureSupportsSHA256UserRepo(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "sha256-repo")
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(dir, "README.md"), "sha256 init\n")
+	runGit(t, dir, "init", "--object-format=sha256", "-b", "main")
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init sha256")
+
+	// Pre-create a mismatched empty sha1 bare repo to verify automatic self-healing.
+	bareDir := filepath.Join(t.TempDir(), "bare.git")
+	runGit(t, "", "init", "--bare", "--object-format=sha1", bareDir)
+
+	st, err := Open(bareDir, dir)
+	if err != nil {
+		t.Fatalf("Open sha256 repo: %v", err)
+	}
+	rootCommit, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot sha256: %v", err)
+	}
+	if len(rootCommit) != 64 || len(rootTree) != 64 {
+		t.Fatalf("expected 64-char sha256 hashes, got commit=%q tree=%q", rootCommit, rootTree)
+	}
+	orphan, err := st.CreateOrphanBase(ctx, rootTree)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+	wt := filepath.Join(t.TempDir(), "wt-sha256")
+	if err := st.ProvisionWorktree(ctx, wt, orphan); err != nil {
+		t.Fatalf("ProvisionWorktree: %v", err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wt) }()
+	mustWrite(t, filepath.Join(wt, "README.md"), "sha256 updated\n")
+	candTree, err := st.CaptureWorkspace(ctx, wt, rootTree)
+	if err != nil {
+		t.Fatalf("CaptureWorkspace: %v", err)
+	}
+	rep, err := st.VerifyBoundaries(ctx, rootTree, candTree, []string{"README.md"})
+	if err != nil || !rep.Passed {
+		t.Fatalf("VerifyBoundaries sha256 failed: rep=%+v err=%v", rep, err)
+	}
+	_, branch, err := st.RecordAcceptedStep(ctx, "run-sha256", "s1", []string{rootCommit}, candTree, "executor:agy", "update readme")
+	if err != nil {
+		t.Fatalf("RecordAcceptedStep sha256: %v", err)
+	}
+	if got := runGit(t, dir, "show", branch+":README.md"); !strings.Contains(got, "sha256 updated") {
+		t.Fatalf("exported sha256 branch missing update: %q", got)
+	}
+}

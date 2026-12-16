@@ -36,11 +36,37 @@ func Open(bareDir string, userRepoDir string) (*Store, error) {
 		bareDir:     absBare,
 		userRepoDir: absUser,
 	}
+	userFmt, err := s.runGit(context.Background(), absUser, nil, "rev-parse", "--show-object-format")
+	if err != nil {
+		return nil, fmt.Errorf("detect user repo git object format: %w", err)
+	}
+	if userFmt == "" {
+		userFmt = "sha1"
+	}
+
+	needInit := false
 	if _, err := os.Stat(filepath.Join(absBare, "HEAD")); os.IsNotExist(err) {
+		needInit = true
+	} else if err == nil {
+		bareFmt, fmtErr := s.runGit(context.Background(), "", nil, "--git-dir", absBare, "rev-parse", "--show-object-format")
+		if fmtErr == nil && bareFmt != "" && bareFmt != userFmt {
+			refs, refErr := s.runGit(context.Background(), "", nil, "--git-dir", absBare, "for-each-ref")
+			if refErr == nil && strings.TrimSpace(refs) == "" {
+				if rmErr := os.RemoveAll(absBare); rmErr != nil {
+					return nil, fmt.Errorf("remove mismatched empty bare dir: %w", rmErr)
+				}
+				needInit = true
+			} else {
+				return nil, fmt.Errorf("bare store object format %q mismatches user repo %q", bareFmt, userFmt)
+			}
+		}
+	}
+
+	if needInit {
 		if err := os.MkdirAll(absBare, 0o700); err != nil {
 			return nil, fmt.Errorf("mkdir bare dir: %w", err)
 		}
-		if _, err := s.runGit(context.Background(), "", nil, "init", "--bare", absBare); err != nil {
+		if _, err := s.runGit(context.Background(), "", nil, "init", "--bare", "--object-format="+userFmt, absBare); err != nil {
 			return nil, fmt.Errorf("git init --bare: %w", err)
 		}
 		// Disable hooks permanently inside the private bare store.

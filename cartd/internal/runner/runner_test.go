@@ -121,10 +121,10 @@ func TestHarnessAdaptersCommandShapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cmd := agy.LoginCommand("agy"); len(cmd) != 2 || cmd[0] != "agy" || cmd[1] != "login" {
+	if cmd := agy.LoginCommand("agy"); len(cmd) != 1 || cmd[0] != "agy" {
 		t.Fatalf("unexpected agy login cmd: %v", cmd)
 	}
-	if cmd := agy.BuildExecCommand("agy", "do x", "/tmp/w"); len(cmd) < 3 || cmd[0] != "agy" || cmd[1] != "-p" {
+	if cmd := agy.BuildExecCommand("agy", "do x", "/tmp/w"); len(cmd) < 5 || cmd[0] != "agy" || cmd[1] != "-p" || cmd[3] != "--sandbox" || cmd[4] != "--dangerously-skip-permissions" {
 		t.Fatalf("unexpected agy exec cmd: %v", cmd)
 	}
 
@@ -132,10 +132,10 @@ func TestHarnessAdaptersCommandShapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cmd := claude.LoginCommand("claude"); len(cmd) != 2 || cmd[0] != "claude" || cmd[1] != "login" {
+	if cmd := claude.LoginCommand("claude"); len(cmd) != 3 || cmd[0] != "claude" || cmd[1] != "auth" || cmd[2] != "login" {
 		t.Fatalf("unexpected claude login cmd: %v", cmd)
 	}
-	if cmd := claude.BuildExecCommand("claude", "do y", "/tmp/w"); len(cmd) < 3 || cmd[0] != "claude" || cmd[1] != "-p" {
+	if cmd := claude.BuildExecCommand("claude", "do y", "/tmp/w"); len(cmd) < 5 || cmd[0] != "claude" || cmd[1] != "-p" || cmd[3] != "--permission-mode" || cmd[4] != "acceptEdits" {
 		t.Fatalf("unexpected claude exec cmd: %v", cmd)
 	}
 

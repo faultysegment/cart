@@ -20,6 +20,7 @@ import (
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
+	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 )
@@ -55,6 +56,8 @@ func main() {
 		cmdStatus(ctx, client, args)
 	case "logs":
 		cmdLogs(client, args)
+	case "blob":
+		cmdBlob(ctx, client, args)
 	case "doctor":
 		cmdDoctor(ctx, client)
 	case "ack":
@@ -73,6 +76,8 @@ func main() {
 		cmdReject(ctx, client, args)
 	case "attach":
 		cmdAttach(client, args)
+	case "apply":
+		cmdApply(ctx, client, args)
 	case "clean":
 		cmdClean(ctx, client, args)
 	default:
@@ -88,6 +93,7 @@ Usage:
   cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
   cart status [run-id]
   cart logs [--jsonl] [--follow] <run-id>
+  cart blob <sha256>
   cart doctor
   cart ack <harness>
   cart login <harness>
@@ -97,6 +103,7 @@ Usage:
   cart complete <session-id>
   cart reject <run-id> [node-id]
   cart attach <session-id>
+  cart apply [--ff-only] [--repo <dir>] <run-id> <branch>
   cart clean [--repo <dir>] <run-id>`)
 }
 
@@ -259,6 +266,12 @@ func cmdStatus(ctx context.Context, client cartv1.CartServiceClient, args []stri
 		if n.GetLastError() != "" {
 			fmt.Printf("    last_error: %s\n", strings.ReplaceAll(n.GetLastError(), "\n", " | "))
 		}
+		if n.GetStatus() == cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN {
+			fmt.Printf("    next: cart approve %s %s\n", s.GetRunId(), n.GetId())
+		}
+	}
+	if s.GetStatus() == cartv1.RunStatus_RUN_STATUS_COMPLETED && s.GetFinalBranch() != "" {
+		fmt.Printf("Apply result with: cart apply %s <new-branch>  (or: cart apply --ff-only %s <existing-branch>)\n", s.GetRunId(), s.GetRunId())
 	}
 }
 
@@ -350,6 +363,17 @@ func printEvent(ev *cartv1.RunEvent, jsonl bool) {
 	fmt.Printf("[%d] %s %s %s\n", ev.GetSeq(), ev.GetTimestamp(), ev.GetType(), string(ev.GetPayloadJson()))
 }
 
+func cmdBlob(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart blob <sha256>")
+	}
+	resp, err := client.GetBlob(ctx, &cartv1.GetBlobRequest{Sha256: args[0]})
+	if err != nil {
+		fatalf("get blob: %v", err)
+	}
+	_, _ = os.Stdout.Write(resp.GetData())
+}
+
 func cmdDoctor(ctx context.Context, client cartv1.CartServiceClient) {
 	resp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
 	if err != nil {
@@ -376,12 +400,18 @@ func cmdLogin(client cartv1.CartServiceClient, args []string) {
 	if len(args) < 1 {
 		fatalf("usage: cart login <harness>")
 	}
+	rows, cols := uint32(24), uint32(80)
+	if r, c, err := pty.Getsize(os.Stdin); err == nil && r > 0 && c > 0 {
+		rows, cols = uint32(r), uint32(c)
+	}
+	wd, _ := os.Getwd()
 	ctx := context.Background()
 	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
 		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
 		Harness: args[0],
-		Rows:    24,
-		Cols:    80,
+		RepoDir: wd,
+		Rows:    rows,
+		Cols:    cols,
 	})
 	if err != nil {
 		fatalf("start login PTY: %v", err)
@@ -585,6 +615,57 @@ func attachSession(ctx context.Context, client cartv1.CartServiceClient, session
 		if frame.GetExited() {
 			restore()
 			os.Exit(int(frame.GetExitCode()))
+		}
+	}
+}
+
+func cmdApply(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	fs := flag.NewFlagSet("apply", flag.ExitOnError)
+	ffOnly := fs.Bool("ff-only", false, "fast-forward an already-existing branch (default requires a new branch)")
+	repoDir := fs.String("repo", "", "target repository directory (default: run's repo_dir)")
+	_ = fs.Parse(args)
+	if fs.NArg() < 2 {
+		fatalf("usage: cart apply [--ff-only] [--repo <dir>] <run-id> <branch>")
+	}
+	runID := fs.Arg(0)
+	targetBranch := fs.Arg(1)
+
+	resp, err := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: runID})
+	if err != nil {
+		fatalf("get run: %v", err)
+	}
+	s := resp.GetSummary()
+	if s.GetStatus() != cartv1.RunStatus_RUN_STATUS_COMPLETED || s.GetFinalBranch() == "" {
+		fatalf("run %q is not completed yet (status=%s, final_branch=%q)", runID, s.GetStatus().String(), s.GetFinalBranch())
+	}
+	dir := *repoDir
+	if dir == "" {
+		dir = s.GetRepoDir()
+	}
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fatalf("getwd: %v", err)
+		}
+		dir = wd
+	}
+
+	res, err := snapshot.ApplyBranch(ctx, dir, s.GetFinalBranch(), targetBranch, snapshot.ApplyOptions{
+		FFOnly: *ffOnly,
+	})
+	if err != nil {
+		fatalf("apply run %q to %q: %v", runID, targetBranch, err)
+	}
+	switch res.Action {
+	case "created":
+		fmt.Printf("Created branch %s from %s (%s)\nSwitch with: git checkout %s\n", res.TargetBranch, res.SourceBranch, res.CommitSHA, res.TargetBranch)
+	case "up-to-date":
+		fmt.Printf("Branch %s is already up to date with %s (%s)\n", res.TargetBranch, res.SourceBranch, res.CommitSHA)
+	default:
+		if res.WorkingTreeUpdated {
+			fmt.Printf("Fast-forwarded checked-out branch %s to %s (%s)\n", res.TargetBranch, res.SourceBranch, res.CommitSHA)
+		} else {
+			fmt.Printf("Fast-forwarded branch %s to %s (%s)\n", res.TargetBranch, res.SourceBranch, res.CommitSHA)
 		}
 	}
 }
