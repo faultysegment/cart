@@ -295,9 +295,29 @@ func (s *Server) HumanAction(ctx context.Context, req *cartv1.HumanActionRequest
 		return &cartv1.HumanActionResponse{Accepted: true, Detail: "retry scheduled"}, nil
 
 	case cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION:
-		wtDir, err := s.deps.Orchestrator.PreparePausedNodeWorktree(ctx, req.GetRunId(), req.GetNodeId())
-		if err != nil {
-			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		var wtDir string
+		if prevSess := req.GetSessionId(); prevSess != "" {
+			info, err := s.deps.PTYManager.GetInfo(prevSess)
+			if err != nil {
+				return nil, status.Errorf(codes.NotFound, "%v", err)
+			}
+			if info.Kind != ptymgr.KindPausedNodeShell {
+				return nil, status.Errorf(codes.InvalidArgument, "PTY session %q has kind %q (expected %q)", prevSess, info.Kind, ptymgr.KindPausedNodeShell)
+			}
+			if info.RunID != req.GetRunId() || info.NodeID != req.GetNodeId() {
+				return nil, status.Errorf(codes.InvalidArgument, "PTY session %q belongs to run=%q node=%q, not run=%q node=%q", prevSess, info.RunID, info.NodeID, req.GetRunId(), req.GetNodeId())
+			}
+			fi, statErr := os.Stat(info.Dir)
+			if statErr != nil || !fi.IsDir() {
+				return nil, status.Errorf(codes.FailedPrecondition, "preserved worktree %q for session %q is no longer available", info.Dir, prevSess)
+			}
+			wtDir = info.Dir
+		} else {
+			var err error
+			wtDir, err = s.deps.Orchestrator.PreparePausedNodeWorktree(ctx, req.GetRunId(), req.GetNodeId())
+			if err != nil {
+				return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+			}
 		}
 		shell := os.Getenv("SHELL")
 		if shell == "" {
@@ -380,12 +400,24 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 		cmd := []string{shell}
 		var envAllow []string
 		if req.GetHarness() != "" {
+			adapter, err := s.deps.Registry.Get(req.GetHarness())
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+			}
+			bin := req.GetHarness()
 			if hcfg, ok := s.deps.Config.HarnessSnapshot(req.GetHarness()); ok {
 				if hcfg.Binary != "" {
-					cmd = []string{hcfg.Binary}
+					bin = hcfg.Binary
 				}
 				envAllow = hcfg.EnvAllowlist
 			}
+			harnesses := s.deps.Config.SnapshotHarnesses()
+			names := make([]string, 0, len(harnesses))
+			for _, h := range harnesses {
+				names = append(names, h.Name)
+			}
+			plannerPrompt := plan.BuildPlannerPrompt(req.GetPlanPath(), req.GetPrompt(), names)
+			cmd = adapter.PlanCommand(bin, plannerPrompt)
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
 			Kind:    ptymgr.KindPlanning,

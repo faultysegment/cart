@@ -312,3 +312,167 @@ func TestAttachPTYBidirectionalStream(t *testing.T) {
 		t.Fatalf("unexpected PTY stream output: exited=%v out=%q", exited, out.String())
 	}
 }
+
+func TestStartPTYPlanningUsesAdapterPlanCommandAndPrompt(t *testing.T) {
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'PLAN_PROMPT=%s\n' "$1"`)
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "plan-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:     cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness:  "mock",
+		RepoDir:  t.TempDir(),
+		Rows:     24,
+		Cols:     80,
+		Prompt:   "add auth package",
+		PlanPath: "custom.star",
+	})
+	if err != nil || startResp.SessionId == "" {
+		t.Fatalf("StartPTY(PLANNING) failed: resp=%+v err=%v", startResp, err)
+	}
+
+	stream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&cartv1.PTYFrame{SessionId: startResp.SessionId}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for {
+		frame, rerr := stream.Recv()
+		if rerr != nil {
+			break
+		}
+		out.Write(frame.Data)
+		if frame.Exited {
+			break
+		}
+	}
+	got := out.String()
+	for _, want := range []string{"PLAN_PROMPT=", "custom.star", "add auth package", "def plan(root):"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("planning PTY output missing %q, got:\n%s", want, got)
+		}
+	}
+}
+
+func TestStartPTYInterventionReusesPreservedWorktreeAndRejectsMismatchedSession(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "int-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	repo := initTestRepo(t)
+	planSrc := []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="create ok.txt", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0)
+`)
+	startRunResp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+		RepoDir:  repo,
+		Filename: "plan.star",
+		Source:   planSrc,
+	})
+	if err != nil {
+		t.Fatalf("ApproveAndStartRun: %v", err)
+	}
+	runID := startRunResp.RunId
+
+	// Wait until s1 pauses (failed oracle).
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		r, gerr := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: runID})
+		if gerr == nil && len(r.Nodes) == 1 && r.Nodes[0].Status == cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 1) Start initial intervention -> provisions worktree wt1.
+	int1, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:  runID,
+		NodeId: "s1",
+		Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	})
+	if err != nil || int1.SessionId == "" || int1.Detail == "" {
+		t.Fatalf("START_PTY_INTERVENTION 1 failed: resp=%+v err=%v", int1, err)
+	}
+	wt1 := int1.Detail
+
+	// Write a partial edit (still missing a/ok.txt) and attempt complete -> fails & preserves wt1.
+	marker := filepath.Join(wt1, "a", "wip.txt")
+	if err := os.WriteFile(marker, []byte("wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		SessionId: int1.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION,
+	}); err == nil {
+		t.Fatal("expected COMPLETE_PTY_INTERVENTION to fail without a/ok.txt")
+	}
+
+	// 2) Re-open shell passing previous session_id -> MUST reuse wt1 with wip.txt preserved!
+	int2, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:     runID,
+		NodeId:    "s1",
+		SessionId: int1.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	})
+	if err != nil {
+		t.Fatalf("START_PTY_INTERVENTION reuse failed: %v", err)
+	}
+	if int2.Detail != wt1 {
+		t.Fatalf("expected reused worktree %q, got %q", wt1, int2.Detail)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected marker file %q to survive reuse: %v", marker, err)
+	}
+
+	// 3) Review Focus #3: mismatched RunId/NodeId or wrong-kind session_id MUST be rejected.
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:     "other-run",
+		NodeId:    "s1",
+		SessionId: int1.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for mismatched run_id, got %v", err)
+	}
+	planSess, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness: "mock",
+		RepoDir: repo,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:     runID,
+		NodeId:    "s1",
+		SessionId: planSess.SessionId,
+		Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for wrong-kind session_id, got %v", err)
+	}
+}
