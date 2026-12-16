@@ -202,7 +202,7 @@ func (m *Model) renderHeader(w int) string {
 
 func (m *Model) renderStatusBanner(w int) string {
 	if m.statusMsg == "" {
-		msg := truncate("Ready. Press 'p' to plan, 'n' to run, 'd' for doctor.", w)
+		msg := truncate("Ready. Press 's' to analyze/spec, 'p' to plan, 'n' to run, 'd' for doctor.", w)
 		return styleMuted.Width(w).MaxHeight(1).Render(msg)
 	}
 	text := truncate(sanitizeSingleLine(m.statusMsg), w-2)
@@ -224,7 +224,7 @@ func (m *Model) renderRunsPane(innerW, outerH int) string {
 	var lines []string
 	lines = append(lines, styleTitle.Render(truncate("Runs", contentW)))
 	if len(m.runs) == 0 {
-		lines = append(lines, styleMuted.Render(truncate("(no runs yet — press 'p' or 'n')", contentW)))
+		lines = append(lines, styleMuted.Render(truncate("(no runs yet — press 's', 'p', or 'n')", contentW)))
 	} else {
 		maxRows := outerH - 3 // 2 borders + 1 title
 		if maxRows < 1 {
@@ -365,6 +365,7 @@ func (m *Model) renderInspectorPane(innerW, outerH, vpW, vpH int) string {
 func (m *Model) renderFooter(w int) string {
 	hints := []string{
 		"Tab:Pane",
+		"s:Spec",
 		"p:Plan",
 		"n:Run",
 		"a:Approve",
@@ -389,25 +390,82 @@ func (m *Model) renderModal(lay uiLayout) string {
 
 	var b strings.Builder
 	switch m.modal {
-	case ModalPlan:
-		b.WriteString(styleTitle.Render("Plan with LLM (StartPTY PLANNING)") + "\n\n")
-		label0 := "  Task goal (optional): "
-		label1 := "  Plan file path:       "
-		label2 := "  Planner harness:      "
-		if m.planFocusField == 0 {
-			label0 = "▸ Task goal (optional): "
-		} else if m.planFocusField == 1 {
-			label1 = "▸ Plan file path:       "
-		} else {
-			label2 = "▸ Planner harness:      "
+	case ModalAnalyze:
+		b.WriteString(styleTitle.Render(truncate("Analyze & Write Spec (StartPTY ANALYSIS)", innerW)) + "\n\n")
+		label0 := "  Topic / goal (optional):"
+		label1 := "  Spec file path:         "
+		label2 := "  Analysis harness:       "
+		switch m.analyzeFocusField {
+		case 0:
+			label0 = "▸ Topic / goal (optional):"
+		case 1:
+			label1 = "▸ Spec file path:         "
+		default:
+			label2 = "▸ Analysis harness:       "
 		}
 		harness := "shell"
 		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
 			harness = m.planHarnesses[m.planHarnessIdx]
 		}
 		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n\n")
-		b.WriteString(label1 + "\n  " + m.planPathInput.View() + "\n\n")
+		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n\n")
 		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label2, harness))
+		m.appendModalError(&b, innerW)
+		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch analysis PTY  •  Esc: cancel"))
+
+	case ModalSpecReview:
+		b.WriteString(styleTitle.Render(truncate("Spec Review: "+m.specReviewPath, innerW)) + "\n\n")
+		if m.specReviewErr != "" {
+			b.WriteString(styleStatusErr.Render("Failed to load spec:\n"+m.specReviewErr) + "\n\n")
+			m.appendModalError(&b, innerW)
+			b.WriteString(styleMuted.Render("s: Re-open Analysis  •  e: Edit in $EDITOR  •  Esc: close"))
+		} else if strings.TrimSpace(m.specReviewContent) == "" {
+			b.WriteString(styleStatusErr.Render("Spec file is empty.") + "\n\n")
+			m.appendModalError(&b, innerW)
+			b.WriteString(styleMuted.Render("s: Re-open Analysis  •  e: Edit in $EDITOR  •  Esc: close"))
+		} else {
+			maxPreviewLines := lay.h - 12
+			if maxPreviewLines < 3 {
+				maxPreviewLines = 3
+			}
+			rawLines := strings.Split(strings.TrimRight(m.specReviewContent, "\r\n"), "\n")
+			clamped := make([]string, 0, maxPreviewLines+1)
+			for i := 0; i < len(rawLines) && i < maxPreviewLines; i++ {
+				line := strings.TrimRight(rawLines[i], "\r")
+				clamped = append(clamped, truncate(line, innerW))
+			}
+			if len(rawLines) > maxPreviewLines {
+				clamped = append(clamped, styleMuted.Render(fmt.Sprintf("... (%d more lines)", len(rawLines)-maxPreviewLines)))
+			}
+			b.WriteString(strings.Join(clamped, "\n") + "\n\n")
+			m.appendModalError(&b, innerW)
+			b.WriteString(styleMuted.Render("Enter: Proceed to Plan  •  e: Edit in $EDITOR  •  s: Re-open Analysis  •  Esc: close"))
+		}
+
+	case ModalPlan:
+		b.WriteString(styleTitle.Render(truncate("Plan with LLM (StartPTY PLANNING)", innerW)) + "\n\n")
+		label0 := "  Task goal (optional): "
+		label1 := "  Spec file (optional): "
+		label2 := "  Plan file path:       "
+		label3 := "  Planner harness:      "
+		switch m.planFocusField {
+		case 0:
+			label0 = "▸ Task goal (optional): "
+		case 1:
+			label1 = "▸ Spec file (optional): "
+		case 2:
+			label2 = "▸ Plan file path:       "
+		default:
+			label3 = "▸ Planner harness:      "
+		}
+		harness := "shell"
+		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
+			harness = m.planHarnesses[m.planHarnessIdx]
+		}
+		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
+		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n")
+		b.WriteString(label2 + "\n  " + m.planPathInput.View() + "\n")
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label3, harness))
 		m.appendModalError(&b, innerW)
 		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch planner PTY  •  Esc: cancel"))
 
