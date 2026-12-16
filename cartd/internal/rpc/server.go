@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -411,7 +412,11 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 				}
 				envAllow = hcfg.EnvAllowlist
 			}
-			analysisPrompt := plan.BuildAnalysisPrompt(req.GetSpecPath(), req.GetPrompt())
+			specPath := strings.TrimSpace(req.GetSpecPath())
+			if specPath == "" {
+				specPath = plan.GenerateSpecPath(req.GetRepoDir(), req.GetPrompt(), time.Now())
+			}
+			analysisPrompt := plan.BuildAnalysisPrompt(specPath, req.GetPrompt())
 			cmd = adapter.PlanCommand(bin, analysisPrompt)
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{

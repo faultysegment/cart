@@ -20,6 +20,7 @@ import (
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/engine"
+	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/ptymgr"
 	"github.com/faultysegment/cart/cartd/internal/runner"
 	"github.com/faultysegment/cart/cartd/internal/store"
@@ -805,4 +806,192 @@ func TestStartPTYScrubbedEnvAllowlistUnsetShellFallbackAndPlanningInvalidHarness
 	if strings.Contains(gotShell, "top-secret-daemon-token") {
 		t.Fatalf("/bin/sh fallback leaked CART_BEARER_TOKEN: %q", gotShell)
 	}
+}
+
+func readPTYOutput(t *testing.T, ctx context.Context, client cartv1.CartServiceClient, sessionID string) string {
+	t.Helper()
+	stream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatalf("AttachPTY(%s): %v", sessionID, err)
+	}
+	if err := stream.Send(&cartv1.PTYFrame{SessionId: sessionID}); err != nil {
+		t.Fatalf("AttachPTY send(%s): %v", sessionID, err)
+	}
+	var out strings.Builder
+	for {
+		frame, rerr := stream.Recv()
+		if rerr != nil {
+			break
+		}
+		out.Write(frame.Data)
+		if frame.Exited {
+			break
+		}
+	}
+	return out.String()
+}
+
+func TestStartPTYAnalysisSpecPathFallbackAndNoEagerMkdir(t *testing.T) {
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'ANALYSIS_PROMPT=%s\n' "$1"`)
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "analysis-spec-fallback.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	t.Run("empty spec path generates dated slug without creating docs/cart", func(t *testing.T) {
+		repoDir := t.TempDir()
+		prompt := "Add OAuth Login Flow"
+		before := time.Now()
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			Harness:  "mock",
+			RepoDir:  repoDir,
+			Rows:     24,
+			Cols:     80,
+			Prompt:   prompt,
+			SpecPath: "",
+		})
+		after := time.Now()
+		if err != nil || resp.SessionId == "" {
+			t.Fatalf("StartPTY(ANALYSIS, empty SpecPath) failed: resp=%+v err=%v", resp, err)
+		}
+
+		got := readPTYOutput(t, ctx, client, resp.SessionId)
+		wantBefore := plan.GenerateSpecPath(repoDir, prompt, before)
+		wantAfter := plan.GenerateSpecPath(repoDir, prompt, after)
+		if !strings.HasSuffix(wantBefore, "-add-oauth-login-flow-spec.md") || !strings.HasPrefix(wantBefore, "docs/cart/") {
+			t.Fatalf("unexpected generated spec path format: %q", wantBefore)
+		}
+		if !strings.Contains(got, "`"+wantBefore+"`") && !strings.Contains(got, "`"+wantAfter+"`") {
+			t.Fatalf("analysis PTY output missing generated spec path %q (or %q), got:\n%s", wantBefore, wantAfter, got)
+		}
+		if strings.Contains(got, "`"+plan.DefaultSpecFallback+"`") {
+			t.Fatalf("analysis PTY output unexpectedly fell back to %q:\n%s", plan.DefaultSpecFallback, got)
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, "docs", "cart")); !os.IsNotExist(err) {
+			t.Fatalf("expected docs/cart NOT to be eagerly created, stat err=%v", err)
+		}
+	})
+
+	t.Run("whitespace spec path generates dated slug without creating docs/cart", func(t *testing.T) {
+		repoDir := t.TempDir()
+		prompt := "Cache Eviction Policy"
+		before := time.Now()
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			Harness:  "mock",
+			RepoDir:  repoDir,
+			Rows:     24,
+			Cols:     80,
+			Prompt:   prompt,
+			SpecPath: "   \t\n  ",
+		})
+		after := time.Now()
+		if err != nil || resp.SessionId == "" {
+			t.Fatalf("StartPTY(ANALYSIS, whitespace SpecPath) failed: resp=%+v err=%v", resp, err)
+		}
+
+		got := readPTYOutput(t, ctx, client, resp.SessionId)
+		wantBefore := plan.GenerateSpecPath(repoDir, prompt, before)
+		wantAfter := plan.GenerateSpecPath(repoDir, prompt, after)
+		if !strings.HasSuffix(wantBefore, "-cache-eviction-policy-spec.md") || !strings.HasPrefix(wantBefore, "docs/cart/") {
+			t.Fatalf("unexpected generated spec path format: %q", wantBefore)
+		}
+		if !strings.Contains(got, "`"+wantBefore+"`") && !strings.Contains(got, "`"+wantAfter+"`") {
+			t.Fatalf("analysis PTY output missing generated spec path %q (or %q), got:\n%s", wantBefore, wantAfter, got)
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, "docs", "cart")); !os.IsNotExist(err) {
+			t.Fatalf("expected docs/cart NOT to be eagerly created, stat err=%v", err)
+		}
+	})
+
+	t.Run("collision numbering appends -2-spec.md when base file exists", func(t *testing.T) {
+		repoDir := t.TempDir()
+		prompt := "Add OAuth Login Flow"
+		before := time.Now()
+		baseBefore := plan.GenerateSpecPath(repoDir, prompt, before)
+		baseFull := filepath.Join(repoDir, filepath.FromSlash(baseBefore))
+		if err := os.MkdirAll(filepath.Dir(baseFull), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(baseFull, []byte("# existing spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Guard against a midnight rollover during the test by pre-creating tomorrow's base file if needed.
+		if nextDay := before.Add(2 * time.Minute); nextDay.Format("2006-01-02") != before.Format("2006-01-02") {
+			nextBase := plan.GenerateSpecPath(repoDir, prompt, nextDay)
+			nextFull := filepath.Join(repoDir, filepath.FromSlash(nextBase))
+			if err := os.WriteFile(nextFull, []byte("# existing next-day spec\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			Harness:  "mock",
+			RepoDir:  repoDir,
+			Rows:     24,
+			Cols:     80,
+			Prompt:   prompt,
+			SpecPath: "",
+		})
+		after := time.Now()
+		if err != nil || resp.SessionId == "" {
+			t.Fatalf("StartPTY(ANALYSIS, collision) failed: resp=%+v err=%v", resp, err)
+		}
+
+		got := readPTYOutput(t, ctx, client, resp.SessionId)
+		wantBefore := plan.GenerateSpecPath(repoDir, prompt, before)
+		wantAfter := plan.GenerateSpecPath(repoDir, prompt, after)
+		if !strings.HasSuffix(wantBefore, "-add-oauth-login-flow-2-spec.md") {
+			t.Fatalf("expected collided spec path suffix -2-spec.md, got %q", wantBefore)
+		}
+		if !strings.Contains(got, "`"+wantBefore+"`") && !strings.Contains(got, "`"+wantAfter+"`") {
+			t.Fatalf("analysis PTY output missing collided spec path %q (or %q), got:\n%s", wantBefore, wantAfter, got)
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, filepath.FromSlash(wantBefore))); !os.IsNotExist(err) {
+			t.Fatalf("expected collided spec file %q NOT to be created on disk, stat err=%v", wantBefore, err)
+		}
+	})
+
+	t.Run("explicit spec path passes through verbatim without creating directories", func(t *testing.T) {
+		repoDir := t.TempDir()
+		explicitPath := "specs/custom/my-design.md"
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			Harness:  "mock",
+			RepoDir:  repoDir,
+			Rows:     24,
+			Cols:     80,
+			Prompt:   "Add OAuth Login Flow",
+			SpecPath: explicitPath,
+		})
+		if err != nil || resp.SessionId == "" {
+			t.Fatalf("StartPTY(ANALYSIS, explicit SpecPath) failed: resp=%+v err=%v", resp, err)
+		}
+
+		got := readPTYOutput(t, ctx, client, resp.SessionId)
+		if !strings.Contains(got, "`"+explicitPath+"`") {
+			t.Fatalf("analysis PTY output missing explicit spec path %q, got:\n%s", explicitPath, got)
+		}
+		if strings.Contains(got, "add-oauth-login-flow-spec.md") {
+			t.Fatalf("analysis PTY output unexpectedly generated fallback path alongside explicit SpecPath:\n%s", got)
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, "docs", "cart")); !os.IsNotExist(err) {
+			t.Fatalf("expected docs/cart NOT to be eagerly created, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, "specs")); !os.IsNotExist(err) {
+			t.Fatalf("expected specs/ NOT to be eagerly created, stat err=%v", err)
+		}
+	})
 }
