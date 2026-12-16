@@ -1,0 +1,578 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/snapshot"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type fakeCartClient struct {
+	cartv1.CartServiceClient
+
+	mu                 sync.Mutex
+	runs               []*cartv1.RunSummary
+	runDetails         map[string]*cartv1.GetRunResponse
+	harnesses          []*cartv1.HarnessStatus
+	blobs              map[string][]byte
+	evalResp           *cartv1.EvalPlanResponse
+	evalErr            error
+	startRunResp       *cartv1.ApproveAndStartRunResponse
+	startRunErr        error
+	startPTYResp       *cartv1.StartPTYResponse
+	startPTYErr        error
+	humanActionFn      func(*cartv1.HumanActionRequest) (*cartv1.HumanActionResponse, error)
+	ackCalls           []string
+	cleanCalls         []string
+	humanCalls         []*cartv1.HumanActionRequest
+	startPTYCalls      []*cartv1.StartPTYRequest
+	approveStartCalls  []*cartv1.ApproveAndStartRunRequest
+	subscribeStreamErr error
+}
+
+func newFakeCartClient() *fakeCartClient {
+	return &fakeCartClient{
+		runDetails: map[string]*cartv1.GetRunResponse{},
+		blobs:      map[string][]byte{},
+		harnesses: []*cartv1.HarnessStatus{
+			{Name: "agy", Binary: "agy", Installed: true, Ready: true, RiskAcked: true, MaxConcurrency: 1, Detail: "1.4.12"},
+			{Name: "claude", Binary: "claude", Installed: true, Ready: true, RiskAcked: false, MaxConcurrency: 2, Detail: "1.0.0"},
+			{Name: "mock", Binary: "mock", Installed: true, Ready: true, RiskAcked: true, MaxConcurrency: 4, Detail: "mock"},
+		},
+		startPTYResp: &cartv1.StartPTYResponse{SessionId: "pty-test-1"},
+		startRunResp: &cartv1.ApproveAndStartRunResponse{RunId: "run-new-1", GraphDigest: "digest-new"},
+		evalResp: &cartv1.EvalPlanResponse{
+			Graph:   &cartv1.GraphIR{Digest: "digest-new", RootId: "root", TargetId: "s1", Order: []string{"s1"}},
+			Preview: "Graph Digest: digest-new\nTarget: s1 (1 nodes)\n",
+		},
+	}
+}
+
+func (f *fakeCartClient) ListRuns(_ context.Context, _ *cartv1.ListRunsRequest, _ ...grpc.CallOption) (*cartv1.ListRunsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &cartv1.ListRunsResponse{Runs: append([]*cartv1.RunSummary(nil), f.runs...)}, nil
+}
+
+func (f *fakeCartClient) GetRun(_ context.Context, req *cartv1.GetRunRequest, _ ...grpc.CallOption) (*cartv1.GetRunResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r, ok := f.runDetails[req.GetRunId()]; ok {
+		return r, nil
+	}
+	return nil, status.Errorf(codes.NotFound, "run %q not found", req.GetRunId())
+}
+
+func (f *fakeCartClient) Doctor(_ context.Context, _ *cartv1.DoctorRequest, _ ...grpc.CallOption) (*cartv1.DoctorResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &cartv1.DoctorResponse{Harnesses: append([]*cartv1.HarnessStatus(nil), f.harnesses...)}, nil
+}
+
+func (f *fakeCartClient) AckHarnessRisk(_ context.Context, req *cartv1.AckHarnessRiskRequest, _ ...grpc.CallOption) (*cartv1.AckHarnessRiskResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ackCalls = append(f.ackCalls, req.GetHarness())
+	for _, h := range f.harnesses {
+		if h.Name == req.GetHarness() {
+			h.RiskAcked = true
+		}
+	}
+	return &cartv1.AckHarnessRiskResponse{Harness: req.GetHarness(), AckedAt: "2026-12-16T20:00:00Z"}, nil
+}
+
+func (f *fakeCartClient) EvalPlan(_ context.Context, _ *cartv1.EvalPlanRequest, _ ...grpc.CallOption) (*cartv1.EvalPlanResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.evalErr != nil {
+		return nil, f.evalErr
+	}
+	return f.evalResp, nil
+}
+
+func (f *fakeCartClient) ApproveAndStartRun(_ context.Context, req *cartv1.ApproveAndStartRunRequest, _ ...grpc.CallOption) (*cartv1.ApproveAndStartRunResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.approveStartCalls = append(f.approveStartCalls, req)
+	if f.startRunErr != nil {
+		return nil, f.startRunErr
+	}
+	return f.startRunResp, nil
+}
+
+func (f *fakeCartClient) GetBlob(_ context.Context, req *cartv1.GetBlobRequest, _ ...grpc.CallOption) (*cartv1.GetBlobResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if b, ok := f.blobs[req.GetSha256()]; ok {
+		return &cartv1.GetBlobResponse{Data: b}, nil
+	}
+	return nil, status.Errorf(codes.NotFound, "blob not found")
+}
+
+func (f *fakeCartClient) HumanAction(_ context.Context, req *cartv1.HumanActionRequest, _ ...grpc.CallOption) (*cartv1.HumanActionResponse, error) {
+	f.mu.Lock()
+	f.humanCalls = append(f.humanCalls, req)
+	fn := f.humanActionFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return &cartv1.HumanActionResponse{Accepted: true, Detail: "ok"}, nil
+}
+
+func (f *fakeCartClient) StartPTY(_ context.Context, req *cartv1.StartPTYRequest, _ ...grpc.CallOption) (*cartv1.StartPTYResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startPTYCalls = append(f.startPTYCalls, req)
+	if f.startPTYErr != nil {
+		return nil, f.startPTYErr
+	}
+	return f.startPTYResp, nil
+}
+
+func (f *fakeCartClient) CleanRun(_ context.Context, req *cartv1.CleanRunRequest, _ ...grpc.CallOption) (*cartv1.CleanRunResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cleanCalls = append(f.cleanCalls, req.GetRunId())
+	return &cartv1.CleanRunResponse{Cleaned: true}, nil
+}
+
+func (f *fakeCartClient) SubscribeRunEvents(_ context.Context, _ *cartv1.SubscribeRunEventsRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[cartv1.RunEvent], error) {
+	if f.subscribeStreamErr != nil {
+		return nil, f.subscribeStreamErr
+	}
+	return nil, errors.New("stream disabled in unit test")
+}
+
+type fakeExecFactory struct {
+	mu           sync.Mutex
+	ptySessions  []string
+	editedFiles  []string
+	onAttachHook func(sessionID string)
+}
+
+func (e *fakeExecFactory) AttachPTY(sessionID string, onDone func(int, error) tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		e.mu.Lock()
+		e.ptySessions = append(e.ptySessions, sessionID)
+		hook := e.onAttachHook
+		e.mu.Unlock()
+		if hook != nil {
+			hook(sessionID)
+		}
+		return onDone(0, nil)
+	}
+}
+
+func (e *fakeExecFactory) EditFile(path string, onDone func(error) tea.Msg) tea.Cmd {
+	return func() tea.Msg {
+		e.mu.Lock()
+		e.editedFiles = append(e.editedFiles, path)
+		e.mu.Unlock()
+		return onDone(nil)
+	}
+}
+
+// drainCmd executes returned tea.Cmds breadth-first (skipping nil/infinite subscription pumps).
+func drainCmd(m *Model, cmd tea.Cmd) {
+	queue := []tea.Cmd{cmd}
+	for steps := 0; len(queue) > 0 && steps < 32; steps++ {
+		c := queue[0]
+		queue = queue[1:]
+		if c == nil {
+			continue
+		}
+		msg := c()
+		if msg == nil {
+			continue
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			queue = append(queue, batch...)
+			continue
+		}
+		_, next := m.Update(msg)
+		if next != nil {
+			queue = append(queue, next)
+		}
+	}
+}
+
+func keyMsg(s string) tea.KeyMsg {
+	switch s {
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "tab":
+		return tea.KeyMsg{Type: tea.KeyTab}
+	case "down":
+		return tea.KeyMsg{Type: tea.KeyDown}
+	case "up":
+		return tea.KeyMsg{Type: tea.KeyUp}
+	default:
+		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
+	}
+}
+
+func TestModelInitLoadsRunsDoctorAndSelectsFirstRun(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{
+		{RunId: "run-1", Status: cartv1.RunStatus_RUN_STATUS_PAUSED, RepoDir: "/tmp/repo"},
+	}
+	fc.runDetails["run-1"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Graph: &cartv1.GraphIR{
+			Digest: "d1", RootId: "root", TargetId: "g1", Order: []string{"n1", "g1"},
+			Nodes: []*cartv1.NodeSpec{
+				{Id: "n1", Kind: cartv1.NodeKind_NODE_KIND_NODE, BaseId: "root", Executor: "agy"},
+				{Id: "g1", Kind: cartv1.NodeKind_NODE_KIND_GATE, BaseId: "n1", Prompt: "Check README"},
+			},
+		},
+		Nodes: []*cartv1.NodeState{
+			{Id: "n1", Kind: cartv1.NodeKind_NODE_KIND_NODE, Status: cartv1.NodeStatus_NODE_STATUS_PASSED, ExportedBranch: "cart/run-1/n1"},
+			{Id: "g1", Kind: cartv1.NodeKind_NODE_KIND_GATE, Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN},
+		},
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	if m.selectedRunID() != "run-1" {
+		t.Fatalf("expected run-1 selected, got %q", m.selectedRunID())
+	}
+	if len(m.harnesses) != 3 {
+		t.Fatalf("expected 3 harnesses loaded from Doctor, got %d", len(m.harnesses))
+	}
+	if m.currentRun == nil || len(m.currentRun.GetNodes()) != 2 {
+		t.Fatalf("expected GetRun populated with 2 nodes, got %+v", m.currentRun)
+	}
+}
+
+func TestModelLiveEventsUpdateInspectorAndDropStaleRunEvents(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{
+		{RunId: "run-a", Status: cartv1.RunStatus_RUN_STATUS_RUNNING},
+		{RunId: "run-b", Status: cartv1.RunStatus_RUN_STATUS_RUNNING},
+	}
+	fc.runDetails["run-a"] = &cartv1.GetRunResponse{Summary: fc.runs[0]}
+	fc.runDetails["run-b"] = &cartv1.GetRunResponse{Summary: fc.runs[1]}
+
+	m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Switch to run-b.
+	_, cmd := m.Update(keyMsg("down"))
+	drainCmd(m, cmd)
+	if m.selectedRunID() != "run-b" {
+		t.Fatalf("expected run-b selected, got %q", m.selectedRunID())
+	}
+
+	// Review Focus #1: Stale event from run-a must be dropped!
+	m.Update(runEventMsg{
+		runID: "run-a",
+		event: &cartv1.RunEvent{Seq: 1, RunId: "run-a", Type: "NodeAccepted"},
+	})
+	if len(m.events) != 0 {
+		t.Fatalf("stale event from run-a polluted run-b events: %+v", m.events)
+	}
+
+	// Event for run-b is recorded.
+	m.Update(runEventMsg{
+		runID: "run-b",
+		event: &cartv1.RunEvent{Seq: 2, RunId: "run-b", Type: "OracleChecked"},
+	})
+	if len(m.events) != 1 || m.events[0].GetType() != "OracleChecked" {
+		t.Fatalf("expected run-b event recorded, got %+v", m.events)
+	}
+}
+
+func TestModelPlanFlowEvalSuccessAndMissingOrInvalidPlan(t *testing.T) {
+	repo := t.TempDir()
+	planFile := filepath.Join(repo, "plan.star")
+
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+
+	// Review Focus #2: Plan exits without creating plan.star -> opens Plan Review modal with error cleanly.
+	_, cmd := m.Update(keyMsg("p"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan, got %v", m.modal)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlanReview || m.planReviewErr == "" {
+		t.Fatalf("expected ModalPlanReview with missing file error, got modal=%v err=%q", m.modal, m.planReviewErr)
+	}
+
+	// Now simulate planner writing valid plan.star when re-opened from review modal (`p` -> Enter).
+	fe.onAttachHook = func(_ string) {
+		_ = os.WriteFile(planFile, []byte("def plan(root):\n    return root\n"), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("p"))
+	drainCmd(m, cmd)
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlanReview || m.planReviewErr != "" || m.planEval == nil {
+		t.Fatalf("expected ModalPlanReview with valid EvalPlan, got modal=%v err=%q eval=%+v", m.modal, m.planReviewErr, m.planEval)
+	}
+
+	// Toggle include-dirty (`d`) and approve & run (`enter`).
+	_, _ = m.Update(keyMsg("d"))
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalNone {
+		t.Fatalf("expected modal closed after ApproveAndStartRun, got %v", m.modal)
+	}
+	if len(fc.approveStartCalls) != 1 || !fc.approveStartCalls[0].IncludeDirty || fc.approveStartCalls[0].ExpectedDigest != "digest-new" {
+		t.Fatalf("unexpected ApproveAndStartRun call: %+v", fc.approveStartCalls)
+	}
+}
+
+func TestModelGateApproveRetryHintAndReject(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-1", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	fc.runDetails["run-1"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Nodes: []*cartv1.NodeState{
+			{Id: "g1", Kind: cartv1.NodeKind_NODE_KIND_GATE, Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN},
+			{Id: "n2", Kind: cartv1.NodeKind_NODE_KIND_NODE, Status: cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED},
+		},
+	}
+
+	m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Approve gate on g1.
+	_, cmd := m.Update(keyMsg("a"))
+	drainCmd(m, cmd)
+	if len(fc.humanCalls) != 1 || fc.humanCalls[0].Action != cartv1.HumanActionKind_HUMAN_ACTION_KIND_APPROVE_GATE || fc.humanCalls[0].NodeId != "g1" {
+		t.Fatalf("expected APPROVE_GATE on g1, got %+v", fc.humanCalls)
+	}
+
+	// Focus nodes pane, move to n2, retry with hint.
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("down"))
+	_, _ = m.Update(keyMsg("t"))
+	if m.modal != ModalRetryHint {
+		t.Fatalf("expected ModalRetryHint, got %v", m.modal)
+	}
+	m.textInput.SetValue("fix import")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.humanCalls) != 2 || fc.humanCalls[1].Action != cartv1.HumanActionKind_HUMAN_ACTION_KIND_RETRY_WITH_HINT || fc.humanCalls[1].Hint != "fix import" {
+		t.Fatalf("expected RETRY_WITH_HINT with hint, got %+v", fc.humanCalls)
+	}
+
+	// Reject run with confirmation (`x` -> `y`).
+	_, _ = m.Update(keyMsg("x"))
+	if m.modal != ModalConfirmReject {
+		t.Fatalf("expected ModalConfirmReject, got %v", m.modal)
+	}
+	_, cmd = m.Update(keyMsg("y"))
+	drainCmd(m, cmd)
+	if len(fc.humanCalls) != 3 || fc.humanCalls[2].Action != cartv1.HumanActionKind_HUMAN_ACTION_KIND_REJECT_TO_REPLAN {
+		t.Fatalf("expected REJECT_TO_REPLAN, got %+v", fc.humanCalls)
+	}
+}
+
+func TestModelInterventionCompleteFailureReusesSessionID(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-1", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	fc.runDetails["run-1"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Nodes: []*cartv1.NodeState{
+			{Id: "n1", Kind: cartv1.NodeKind_NODE_KIND_NODE, Status: cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED},
+		},
+	}
+	sessCount := 0
+	fc.humanActionFn = func(req *cartv1.HumanActionRequest) (*cartv1.HumanActionResponse, error) {
+		switch req.Action {
+		case cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION:
+			sessCount++
+			return &cartv1.HumanActionResponse{Accepted: true, SessionId: "pty-int-" + string(rune('0'+sessCount)), Detail: "/tmp/wt"}, nil
+		case cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION:
+			return nil, status.Error(codes.FailedPrecondition, "oracle failed: test -f ok")
+		}
+		return &cartv1.HumanActionResponse{Accepted: true}, nil
+	}
+
+	m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Press `i` -> starts intervention session pty-int-1 -> exits shell -> ModalCompleteIntervention.
+	_, cmd := m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if m.modal != ModalCompleteIntervention || m.interventionSessionID != "pty-int-1" {
+		t.Fatalf("expected ModalCompleteIntervention for pty-int-1, got modal=%v sess=%q", m.modal, m.interventionSessionID)
+	}
+
+	// Press Enter -> COMPLETE fails -> modal stays open with error.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalCompleteIntervention || !strings.Contains(m.interventionErr, "oracle failed") {
+		t.Fatalf("expected intervention modal to stay open with oracle error, got modal=%v err=%q", m.modal, m.interventionErr)
+	}
+
+	// Press `i` inside modal -> re-opens shell passing previous session_id "pty-int-1"!
+	_, cmd = m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if len(fc.humanCalls) != 3 {
+		t.Fatalf("expected 3 humanAction calls, got %d", len(fc.humanCalls))
+	}
+	reopenReq := fc.humanCalls[2]
+	if reopenReq.Action != cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION || reopenReq.SessionId != "pty-int-1" {
+		t.Fatalf("expected START_PTY_INTERVENTION reusing session_id pty-int-1, got %+v", reopenReq)
+	}
+}
+
+func TestModelApplyBranchDefaultNewAndFFOnlyAndClean(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{
+		RunId:       "run-done",
+		Status:      cartv1.RunStatus_RUN_STATUS_COMPLETED,
+		FinalBranch: "cart/run-done/final",
+		RepoDir:     "/tmp/repo",
+	}}
+	fc.runDetails["run-done"] = &cartv1.GetRunResponse{Summary: fc.runs[0]}
+
+	var appliedBranch string
+	var appliedOpts snapshot.ApplyOptions
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	m.applyFn = func(_ context.Context, _, _, target string, opts snapshot.ApplyOptions) (*snapshot.ApplyResult, error) {
+		appliedBranch = target
+		appliedOpts = opts
+		return &snapshot.ApplyResult{Action: "fast-forwarded", TargetBranch: target, SourceBranch: "cart/run-done/final", CommitSHA: "abc"}, nil
+	}
+	drainCmd(m, m.Init())
+
+	// Open Apply modal (`m`), verify default FFOnly == false, toggle `f`, enter branch name, press Enter.
+	_, _ = m.Update(keyMsg("m"))
+	if m.modal != ModalApply || m.applyFFOnly {
+		t.Fatalf("expected ModalApply with applyFFOnly=false by default, got modal=%v ffOnly=%v", m.modal, m.applyFFOnly)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlF})
+	if !m.applyFFOnly {
+		t.Fatalf("expected Ctrl+F to toggle applyFFOnly=true")
+	}
+	m.textInput.SetValue("main")
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if appliedBranch != "main" || !appliedOpts.FFOnly {
+		t.Fatalf("unexpected apply invocation: branch=%q opts=%+v", appliedBranch, appliedOpts)
+	}
+
+	// Clean run (`c` -> `y`).
+	_, _ = m.Update(keyMsg("c"))
+	if m.modal != ModalConfirmClean {
+		t.Fatalf("expected ModalConfirmClean, got %v", m.modal)
+	}
+	_, cmd = m.Update(keyMsg("y"))
+	drainCmd(m, cmd)
+	if len(fc.cleanCalls) != 1 || fc.cleanCalls[0] != "run-done" {
+		t.Fatalf("expected CleanRun(run-done), got %+v", fc.cleanCalls)
+	}
+}
+
+func TestModelDoctorAckAndLogin(t *testing.T) {
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+
+	_, cmd := m.Update(keyMsg("d"))
+	drainCmd(m, cmd)
+	if m.modal != ModalDoctor {
+		t.Fatalf("expected ModalDoctor, got %v", m.modal)
+	}
+	// Move down to `claude`, press `k` (Ack), press `l` (Login).
+	_, _ = m.Update(keyMsg("down"))
+	_, cmd = m.Update(keyMsg("k"))
+	drainCmd(m, cmd)
+	if len(fc.ackCalls) != 1 || fc.ackCalls[0] != "claude" {
+		t.Fatalf("expected AckHarnessRisk(claude), got %+v", fc.ackCalls)
+	}
+	_, cmd = m.Update(keyMsg("l"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 || fc.startPTYCalls[0].Kind != cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN || fc.startPTYCalls[0].Harness != "claude" {
+		t.Fatalf("expected StartPTY(VENDOR_LOGIN, claude), got %+v", fc.startPTYCalls)
+	}
+}
+
+func TestModelRemoteModeGuardsLocalActions(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{
+		RunId:       "run-done",
+		Status:      cartv1.RunStatus_RUN_STATUS_COMPLETED,
+		FinalBranch: "cart/run-done/final",
+	}}
+	fc.runDetails["run-done"] = &cartv1.GetRunResponse{Summary: fc.runs[0]}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star", IsRemote: true})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Review Focus #4: `p` and `m` blocked cleanly with remote mode notice; tab 3 shows remote notice.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalNone || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote mode guard for Plan, got modal=%v status=%q", m.modal, m.statusMsg)
+	}
+	_, _ = m.Update(keyMsg("m"))
+	if m.modal != ModalNone || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote mode guard for Apply, got modal=%v status=%q", m.modal, m.statusMsg)
+	}
+	_, cmd := m.Update(keyMsg("3"))
+	drainCmd(m, cmd)
+	if !strings.Contains(strings.ToLower(m.diffContent), "remote") {
+		t.Fatalf("expected remote notice in diff tab, got %q", m.diffContent)
+	}
+	// `n` (Run existing local plan) and `d` (Doctor) still work in remote mode.
+	_, _ = m.Update(keyMsg("n"))
+	if m.modal != ModalRunPlan {
+		t.Fatalf("expected ModalRunPlan allowed in remote mode, got %v", m.modal)
+	}
+}
+
+func TestModelViewSafeBeforeResizeAndOnNarrowTerminal(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-1", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	fc.runDetails["run-1"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Nodes: []*cartv1.NodeState{
+			{Id: "write-readme", Kind: cartv1.NodeKind_NODE_KIND_NODE, Status: cartv1.NodeStatus_NODE_STATUS_PASSED},
+		},
+	}
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Review Focus #5: View before first WindowSizeMsg (0x0) and on narrow (60x18) + normal (140x40).
+	if v := m.View(); v == "" {
+		t.Fatal("expected non-empty View before WindowSizeMsg")
+	}
+	for _, sz := range [][2]int{{60, 18}, {80, 24}, {140, 40}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		if v := m.View(); v == "" {
+			t.Fatalf("expected non-empty View for size %dx%d", sz[0], sz[1])
+		}
+	}
+}

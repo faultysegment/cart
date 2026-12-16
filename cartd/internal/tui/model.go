@@ -1,0 +1,1068 @@
+package tui
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/snapshot"
+)
+
+// Model implements tea.Model for the interactive cart dogfooding TUI.
+type Model struct {
+	ctx     context.Context
+	client  cartv1.CartServiceClient
+	cfg     Config
+	exec    ExecFactory
+	applyFn applyBranchFunc
+
+	width  int
+	height int
+
+	focus        FocusPane
+	inspectorTab InspectorTab
+	viewport     viewport.Model
+
+	runs         []*cartv1.RunSummary
+	runCursor    int
+	currentRun   *cartv1.GetRunResponse
+	nodeCursor   int
+	pendingRunID string
+
+	harnesses []*cartv1.HarnessStatus
+
+	events      []*cartv1.RunEvent
+	eventSeqSet map[uint64]bool
+	subRunID    string
+	subCancel   context.CancelFunc
+
+	blobSHA     string
+	blobContent string
+	diffKey     string
+	diffContent string
+
+	statusMsg string
+	statusErr bool
+
+	// Modal state
+	modal     ModalKind
+	textInput textinput.Model
+
+	// Plan modal fields
+	planPathInput    textinput.Model
+	planFocusField   int // 0=goal, 1=path, 2=harness
+	planHarnesses    []string
+	planHarnessIdx   int
+	planReviewPath   string
+	planReviewSource []byte
+	planEval         *cartv1.EvalPlanResponse
+	planReviewErr    string
+	planIncludeDirty bool
+	planRevalidate   bool
+
+	// Intervention modal fields
+	interventionRunID     string
+	interventionNodeID    string
+	interventionSessionID string
+	interventionWorktree  string
+	interventionErr       string
+
+	// Apply modal fields
+	applyFFOnly bool
+
+	// Doctor modal cursor
+	doctorCursor int
+}
+
+// NewModel constructs a Bubble Tea Model wired to client and cfg.
+func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
+	if cfg.PlanPath == "" {
+		cfg.PlanPath = "plan.star"
+	}
+	ctx := context.Background()
+
+	ti := textinput.New()
+	ti.CharLimit = 512
+	ti.Width = 56
+
+	pi := textinput.New()
+	pi.CharLimit = 256
+	pi.Width = 56
+	pi.SetValue(cfg.PlanPath)
+
+	vp := viewport.New(76, 10)
+
+	return &Model{
+		ctx:           ctx,
+		client:        client,
+		cfg:           cfg,
+		exec:          &defaultExecFactory{ctx: ctx, client: client},
+		applyFn:       snapshot.ApplyBranch,
+		viewport:      vp,
+		eventSeqSet:   make(map[uint64]bool),
+		textInput:     ti,
+		planPathInput: pi,
+		planHarnesses: []string{"agy", "claude", "mock", "shell"},
+	}
+}
+
+// Run launches the full-screen Bubble Tea TUI until the user quits or ctx is canceled.
+func Run(ctx context.Context, client cartv1.CartServiceClient, cfg Config) error {
+	m := NewModel(client, cfg)
+	m.ctx = ctx
+	m.exec = &defaultExecFactory{ctx: ctx, client: client}
+	defer m.stopSubscription()
+
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx))
+	_, err := p.Run()
+	return err
+}
+
+func (m *Model) Init() tea.Cmd {
+	return tea.Batch(
+		listRunsCmd(m.client),
+		doctorCmd(m.client),
+	)
+}
+
+func (m *Model) stopSubscription() {
+	if m.subCancel != nil {
+		m.subCancel()
+		m.subCancel = nil
+	}
+	m.subRunID = ""
+}
+
+func (m *Model) selectedRunID() string {
+	if m.runCursor >= 0 && m.runCursor < len(m.runs) {
+		return m.runs[m.runCursor].GetRunId()
+	}
+	return ""
+}
+
+func (m *Model) selectedNode() *cartv1.NodeState {
+	if m.currentRun == nil {
+		return nil
+	}
+	nodes := m.currentRun.GetNodes()
+	if m.nodeCursor >= 0 && m.nodeCursor < len(nodes) {
+		return nodes[m.nodeCursor]
+	}
+	return nil
+}
+
+func (m *Model) setStatus(msg string, isErr bool) {
+	m.statusMsg = msg
+	m.statusErr = isErr
+}
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.resizeViewport()
+		return m, nil
+
+	case runsLoadedMsg:
+		if msg.err != nil {
+			m.setStatus("ListRuns failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		prevID := m.selectedRunID()
+		if m.pendingRunID != "" {
+			prevID = m.pendingRunID
+			m.pendingRunID = ""
+		}
+		m.runs = msg.runs
+		m.runCursor = 0
+		if prevID != "" {
+			for i, r := range m.runs {
+				if r.GetRunId() == prevID {
+					m.runCursor = i
+					break
+				}
+			}
+		}
+		return m, m.onRunSelectionChanged()
+
+	case runDetailMsg:
+		if msg.err != nil {
+			if msg.runID == m.selectedRunID() {
+				m.setStatus("GetRun failed: "+msg.err.Error(), true)
+			}
+			return m, nil
+		}
+		if msg.runID != m.selectedRunID() {
+			return m, nil
+		}
+		m.currentRun = msg.resp
+		if n := len(m.currentRun.GetNodes()); n == 0 {
+			m.nodeCursor = 0
+		} else if m.nodeCursor >= n {
+			m.nodeCursor = n - 1
+		}
+		return m, m.refreshInspectorContent()
+
+	case doctorLoadedMsg:
+		if msg.err != nil {
+			m.setStatus("Doctor failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.harnesses = msg.harnesses
+		m.refreshPlannerHarnessChoices()
+		return m, nil
+
+	case runEventMsg:
+		// Review Focus #1: drop stale events from any previously selected run.
+		if msg.runID != m.selectedRunID() {
+			return m, nil
+		}
+		if msg.event != nil && !m.eventSeqSet[msg.event.GetSeq()] {
+			m.eventSeqSet[msg.event.GetSeq()] = true
+			m.events = append(m.events, msg.event)
+			if m.inspectorTab == TabEvents {
+				m.syncEventsViewport()
+			}
+		}
+		var cmds []tea.Cmd
+		if msg.subCh != nil {
+			cmds = append(cmds, waitForNextEventCmd(msg.subCh))
+		}
+		cmds = append(cmds, getRunCmd(m.client, msg.runID), listRunsCmd(m.client))
+		return m, tea.Batch(cmds...)
+
+	case runStreamEndedMsg:
+		// Silently ignore expected stream closes or test stubs unless still focused and unexpected.
+		return m, nil
+
+	case blobLoadedMsg:
+		if msg.err != nil {
+			m.blobSHA = msg.sha
+			m.blobContent = fmt.Sprintf("Failed to load blob %s: %v", msg.sha, msg.err)
+		} else {
+			m.blobSHA = msg.sha
+			m.blobContent = msg.data
+		}
+		if m.inspectorTab == TabLog {
+			m.viewport.SetContent(m.blobContent)
+			m.viewport.GotoTop()
+		}
+		return m, nil
+
+	case diffLoadedMsg:
+		m.diffKey = msg.key
+		m.diffContent = msg.text
+		if m.inspectorTab == TabDiffPlan {
+			m.viewport.SetContent(m.diffContent)
+			m.viewport.GotoTop()
+		}
+		return m, nil
+
+	case planPTYStartedMsg:
+		if msg.err != nil {
+			m.setStatus("Start planning PTY failed: "+msg.err.Error(), true)
+			m.modal = ModalNone
+			return m, nil
+		}
+		m.modal = ModalNone
+		planPath := msg.planPath
+		return m, m.exec.AttachPTY(msg.sessionID, func(code int, err error) tea.Msg {
+			return planPTYExitedMsg{planPath: planPath, exitCode: code, err: err}
+		})
+
+	case planPTYExitedMsg:
+		if msg.err != nil {
+			m.setStatus("Planning PTY error: "+msg.err.Error(), true)
+		}
+		m.planReviewPath = msg.planPath
+		return m, evalPlanFileCmd(m.client, m.cfg.RepoDir, msg.planPath)
+
+	case editorExitedMsg:
+		if msg.err != nil {
+			m.setStatus("Editor error: "+msg.err.Error(), true)
+		}
+		m.planReviewPath = msg.planPath
+		return m, evalPlanFileCmd(m.client, m.cfg.RepoDir, msg.planPath)
+
+	case planEvaluatedMsg:
+		m.modal = ModalPlanReview
+		m.planReviewPath = msg.planPath
+		m.planReviewSource = msg.source
+		if msg.err != nil {
+			m.planEval = nil
+			m.planReviewErr = msg.err.Error()
+		} else {
+			m.planEval = msg.resp
+			m.planReviewErr = ""
+		}
+		return m, nil
+
+	case runStartedMsg:
+		if msg.err != nil {
+			m.setStatus("Start run failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.modal = ModalNone
+		m.pendingRunID = msg.runID
+		m.setStatus("Started run "+msg.runID, false)
+		return m, listRunsCmd(m.client)
+
+	case humanActionResultMsg:
+		if msg.err != nil {
+			if msg.action == cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION {
+				// Keep Complete Intervention modal open so the user sees the exact boundary/Oracle error and can press [i] to re-open shell!
+				m.modal = ModalCompleteIntervention
+				m.interventionErr = msg.err.Error()
+				return m, nil
+			}
+			m.setStatus("Human action failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		switch msg.action {
+		case cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION:
+			m.modal = ModalNone
+			m.interventionRunID = msg.runID
+			m.interventionNodeID = msg.nodeID
+			m.interventionSessionID = msg.sessionID
+			m.interventionWorktree = msg.detail
+			m.interventionErr = ""
+			return m, m.exec.AttachPTY(msg.sessionID, func(code int, err error) tea.Msg {
+				return interventionPTYExitedMsg{
+					runID:     msg.runID,
+					nodeID:    msg.nodeID,
+					sessionID: msg.sessionID,
+					worktree:  msg.detail,
+					exitCode:  code,
+					err:       err,
+				}
+			})
+		case cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION:
+			m.modal = ModalNone
+			m.interventionSessionID = ""
+			m.interventionWorktree = ""
+			m.interventionErr = ""
+			m.setStatus("Human snapshot verified and accepted", false)
+		default:
+			m.modal = ModalNone
+			m.setStatus(msg.detail, false)
+		}
+		return m, tea.Batch(listRunsCmd(m.client), getRunCmd(m.client, m.selectedRunID()))
+
+	case interventionPTYExitedMsg:
+		m.modal = ModalCompleteIntervention
+		m.interventionRunID = msg.runID
+		m.interventionNodeID = msg.nodeID
+		m.interventionSessionID = msg.sessionID
+		m.interventionWorktree = msg.worktree
+		if msg.err != nil {
+			m.interventionErr = msg.err.Error()
+		}
+		return m, nil
+
+	case applyResultMsg:
+		if msg.err != nil {
+			m.setStatus("Apply failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.modal = ModalNone
+		switch msg.res.Action {
+		case "created":
+			m.setStatus(fmt.Sprintf("Created branch %s (git checkout %s)", msg.res.TargetBranch, msg.res.TargetBranch), false)
+		case "up-to-date":
+			m.setStatus(fmt.Sprintf("Branch %s is already up to date", msg.res.TargetBranch), false)
+		default:
+			m.setStatus(fmt.Sprintf("Fast-forwarded %s to %s", msg.res.TargetBranch, msg.res.SourceBranch), false)
+		}
+		return m, nil
+
+	case cleanResultMsg:
+		m.modal = ModalNone
+		if msg.err != nil {
+			m.setStatus("Clean failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.setStatus("Cleaned exported branches for "+msg.runID, false)
+		return m, listRunsCmd(m.client)
+
+	case ackResultMsg:
+		if msg.err != nil {
+			m.setStatus("Ack failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.setStatus("Acknowledged legal/ToS risk for "+msg.harness, false)
+		return m, doctorCmd(m.client)
+
+	case loginPTYStartedMsg:
+		if msg.err != nil {
+			m.setStatus("Start login PTY failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		harness := msg.harness
+		return m, m.exec.AttachPTY(msg.sessionID, func(_ int, err error) tea.Msg {
+			return loginPTYExitedMsg{harness: harness, err: err}
+		})
+
+	case loginPTYExitedMsg:
+		if msg.err != nil {
+			m.setStatus("Login PTY error: "+msg.err.Error(), true)
+		} else {
+			m.setStatus("Finished login session for "+msg.harness, false)
+		}
+		return m, doctorCmd(m.client)
+
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			m.stopSubscription()
+			return m, tea.Quit
+		}
+		if m.modal != ModalNone {
+			return m.handleModalKey(msg)
+		}
+		return m.handleMainKey(msg)
+	}
+
+	if m.modal == ModalPlan || m.modal == ModalRunPlan || m.modal == ModalRetryHint || m.modal == ModalApply {
+		var cmd tea.Cmd
+		if m.modal == ModalPlan && m.planFocusField == 1 {
+			m.planPathInput, cmd = m.planPathInput.Update(msg)
+		} else {
+			m.textInput, cmd = m.textInput.Update(msg)
+		}
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "q":
+		m.stopSubscription()
+		return m, tea.Quit
+
+	case "tab":
+		m.focus = (m.focus + 1) % 3
+		return m, nil
+	case "shift+tab":
+		m.focus = (m.focus + 2) % 3
+		return m, nil
+
+	case "1":
+		m.inspectorTab = TabEvents
+		m.syncEventsViewport()
+		return m, nil
+	case "2":
+		m.inspectorTab = TabLog
+		return m, m.refreshInspectorContent()
+	case "3":
+		m.inspectorTab = TabDiffPlan
+		return m, m.refreshInspectorContent()
+
+	case "up", "k":
+		switch m.focus {
+		case PaneRuns:
+			if m.runCursor > 0 {
+				m.runCursor--
+				return m, m.onRunSelectionChanged()
+			}
+		case PaneNodes:
+			if m.nodeCursor > 0 {
+				m.nodeCursor--
+				return m, m.refreshInspectorContent()
+			}
+		case PaneInspector:
+			m.viewport.LineUp(1)
+		}
+		return m, nil
+
+	case "down", "j":
+		switch m.focus {
+		case PaneRuns:
+			if m.runCursor+1 < len(m.runs) {
+				m.runCursor++
+				return m, m.onRunSelectionChanged()
+			}
+		case PaneNodes:
+			if m.currentRun != nil && m.nodeCursor+1 < len(m.currentRun.GetNodes()) {
+				m.nodeCursor++
+				return m, m.refreshInspectorContent()
+			}
+		case PaneInspector:
+			m.viewport.LineDown(1)
+		}
+		return m, nil
+
+	case "pgup":
+		m.viewport.HalfViewUp()
+		return m, nil
+	case "pgdown":
+		m.viewport.HalfViewDown()
+		return m, nil
+
+	case "r":
+		m.setStatus("Refreshing...", false)
+		cmds := []tea.Cmd{listRunsCmd(m.client), doctorCmd(m.client)}
+		if id := m.selectedRunID(); id != "" {
+			cmds = append(cmds, getRunCmd(m.client, id))
+		}
+		return m, tea.Batch(cmds...)
+
+	case "p":
+		if m.cfg.IsRemote {
+			m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled; use 'n' to submit a local plan.", true)
+			return m, nil
+		}
+		m.openPlanModal()
+		return m, nil
+
+	case "n":
+		m.modal = ModalRunPlan
+		m.textInput.Placeholder = "plan.star"
+		m.textInput.SetValue(m.cfg.PlanPath)
+		m.textInput.Focus()
+		return m, nil
+
+	case "a":
+		runID := m.selectedRunID()
+		node := m.selectedNode()
+		if runID == "" || node == nil {
+			m.setStatus("No node selected", true)
+			return m, nil
+		}
+		if node.GetKind() != cartv1.NodeKind_NODE_KIND_GATE || node.GetStatus() != cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN {
+			m.setStatus(fmt.Sprintf("Node %q is not an awaiting_human gate", node.GetId()), true)
+			return m, nil
+		}
+		return m, humanActionCmd(m.client, &cartv1.HumanActionRequest{
+			RunId:  runID,
+			NodeId: node.GetId(),
+			Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_APPROVE_GATE,
+		})
+
+	case "t":
+		runID := m.selectedRunID()
+		node := m.selectedNode()
+		if runID == "" || node == nil {
+			m.setStatus("No node selected", true)
+			return m, nil
+		}
+		if node.GetStatus() != cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED && node.GetStatus() != cartv1.NodeStatus_NODE_STATUS_PAUSED_BLOCKED {
+			m.setStatus(fmt.Sprintf("Node %q is not paused (status=%s)", node.GetId(), node.GetStatus().String()), true)
+			return m, nil
+		}
+		m.modal = ModalRetryHint
+		m.textInput.Placeholder = "Optional human hint for retry..."
+		m.textInput.SetValue("")
+		m.textInput.Focus()
+		return m, nil
+
+	case "i":
+		runID := m.selectedRunID()
+		node := m.selectedNode()
+		if runID == "" || node == nil {
+			m.setStatus("No node selected", true)
+			return m, nil
+		}
+		st := node.GetStatus()
+		if st != cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED && st != cartv1.NodeStatus_NODE_STATUS_PAUSED_BLOCKED && st != cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN {
+			m.setStatus(fmt.Sprintf("Node %q cannot be intervened in status %s", node.GetId(), st.String()), true)
+			return m, nil
+		}
+		return m, humanActionCmd(m.client, &cartv1.HumanActionRequest{
+			RunId:  runID,
+			NodeId: node.GetId(),
+			Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+		})
+
+	case "x":
+		if m.selectedRunID() == "" {
+			m.setStatus("No run selected", true)
+			return m, nil
+		}
+		m.modal = ModalConfirmReject
+		return m, nil
+
+	case "m":
+		if m.cfg.IsRemote {
+			m.setStatus("Remote mode (CART_REMOTE): local git apply is disabled.", true)
+			return m, nil
+		}
+		if m.currentRun == nil || m.currentRun.GetSummary().GetStatus() != cartv1.RunStatus_RUN_STATUS_COMPLETED || m.currentRun.GetSummary().GetFinalBranch() == "" {
+			m.setStatus("Only completed runs with a final branch can be applied", true)
+			return m, nil
+		}
+		m.modal = ModalApply
+		m.applyFFOnly = false
+		m.textInput.Placeholder = "target branch name (e.g. feat/my-change)"
+		m.textInput.SetValue("")
+		m.textInput.Focus()
+		return m, nil
+
+	case "c":
+		if m.selectedRunID() == "" {
+			m.setStatus("No run selected", true)
+			return m, nil
+		}
+		m.modal = ModalConfirmClean
+		return m, nil
+
+	case "d":
+		m.modal = ModalDoctor
+		if m.doctorCursor >= len(m.harnesses) {
+			m.doctorCursor = 0
+		}
+		return m, doctorCmd(m.client)
+	}
+	return m, nil
+}
+
+func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+
+	switch m.modal {
+	case ModalPlan:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "tab":
+			m.planFocusField = (m.planFocusField + 1) % 3
+			m.syncPlanModalFocus()
+			return m, nil
+		case "left":
+			if m.planFocusField == 2 && len(m.planHarnesses) > 0 {
+				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
+				return m, nil
+			}
+		case "right":
+			if m.planFocusField == 2 && len(m.planHarnesses) > 0 {
+				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
+				return m, nil
+			}
+		case "enter":
+			goal := strings.TrimSpace(m.textInput.Value())
+			planPath := strings.TrimSpace(m.planPathInput.Value())
+			if planPath == "" {
+				planPath = m.cfg.PlanPath
+			}
+			harness := ""
+			if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
+				if h := m.planHarnesses[m.planHarnessIdx]; h != "shell" {
+					harness = h
+				}
+			}
+			m.cfg.PlanPath = planPath
+			return m, startPlanningPTYCmd(m.client, harness, m.cfg.RepoDir, goal, planPath)
+		}
+		var cmd tea.Cmd
+		if m.planFocusField == 0 {
+			m.textInput, cmd = m.textInput.Update(msg)
+		} else if m.planFocusField == 1 {
+			m.planPathInput, cmd = m.planPathInput.Update(msg)
+		}
+		return m, cmd
+
+	case ModalRunPlan:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "enter":
+			planPath := strings.TrimSpace(m.textInput.Value())
+			if planPath == "" {
+				planPath = m.cfg.PlanPath
+			}
+			m.cfg.PlanPath = planPath
+			return m, evalPlanFileCmd(m.client, m.cfg.RepoDir, planPath)
+		}
+		var cmd tea.Cmd
+		m.textInput, cmd = m.textInput.Update(msg)
+		return m, cmd
+
+	case ModalPlanReview:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "d":
+			m.planIncludeDirty = !m.planIncludeDirty
+			return m, nil
+		case "v":
+			m.planRevalidate = !m.planRevalidate
+			return m, nil
+		case "p":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
+				return m, nil
+			}
+			m.openPlanModal()
+			return m, nil
+		case "e":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
+				return m, nil
+			}
+			fullPath := resolvePlanPath(m.cfg.RepoDir, m.planReviewPath)
+			planPath := m.planReviewPath
+			return m, m.exec.EditFile(fullPath, func(err error) tea.Msg {
+				return editorExitedMsg{planPath: planPath, err: err}
+			})
+		case "enter":
+			if m.planReviewErr != "" || m.planEval == nil {
+				return m, nil
+			}
+			return m, approveAndStartRunCmd(
+				m.client,
+				m.cfg.RepoDir,
+				m.planReviewPath,
+				m.planReviewSource,
+				m.planEval.GetGraph().GetDigest(),
+				m.planIncludeDirty,
+				m.planRevalidate,
+			)
+		}
+		return m, nil
+
+	case ModalRetryHint:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "enter":
+			runID := m.selectedRunID()
+			node := m.selectedNode()
+			hint := strings.TrimSpace(m.textInput.Value())
+			m.modal = ModalNone
+			if runID == "" || node == nil {
+				return m, nil
+			}
+			return m, humanActionCmd(m.client, &cartv1.HumanActionRequest{
+				RunId:  runID,
+				NodeId: node.GetId(),
+				Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_RETRY_WITH_HINT,
+				Hint:   hint,
+			})
+		}
+		var cmd tea.Cmd
+		m.textInput, cmd = m.textInput.Update(msg)
+		return m, cmd
+
+	case ModalCompleteIntervention:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			m.interventionSessionID = ""
+			m.interventionWorktree = ""
+			m.interventionErr = ""
+			return m, nil
+		case "enter":
+			return m, humanActionCmd(m.client, &cartv1.HumanActionRequest{
+				RunId:     m.interventionRunID,
+				NodeId:    m.interventionNodeID,
+				SessionId: m.interventionSessionID,
+				Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION,
+			})
+		case "i":
+			return m, humanActionCmd(m.client, &cartv1.HumanActionRequest{
+				RunId:     m.interventionRunID,
+				NodeId:    m.interventionNodeID,
+				SessionId: m.interventionSessionID,
+				Action:    cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION,
+			})
+		}
+		return m, nil
+
+	case ModalConfirmReject:
+		switch k {
+		case "y", "Y", "enter":
+			runID := m.selectedRunID()
+			nodeID := ""
+			if n := m.selectedNode(); n != nil {
+				nodeID = n.GetId()
+			}
+			m.modal = ModalNone
+			return m, humanActionCmd(m.client, &cartv1.HumanActionRequest{
+				RunId:  runID,
+				NodeId: nodeID,
+				Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_REJECT_TO_REPLAN,
+			})
+		case "n", "N", "esc":
+			m.modal = ModalNone
+		}
+		return m, nil
+
+	case ModalApply:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "ctrl+f":
+			m.applyFFOnly = !m.applyFFOnly
+			return m, nil
+		case "enter":
+			target := strings.TrimSpace(m.textInput.Value())
+			if target == "" {
+				m.setStatus("Target branch name is required", true)
+				return m, nil
+			}
+			if m.currentRun == nil {
+				m.modal = ModalNone
+				return m, nil
+			}
+			repoDir := m.cfg.RepoDir
+			if m.currentRun.GetSummary().GetRepoDir() != "" {
+				repoDir = m.currentRun.GetSummary().GetRepoDir()
+			}
+			return m, applyBranchCmd(
+				m.applyFn,
+				repoDir,
+				m.currentRun.GetSummary().GetFinalBranch(),
+				target,
+				snapshot.ApplyOptions{FFOnly: m.applyFFOnly},
+			)
+		}
+		var cmd tea.Cmd
+		m.textInput, cmd = m.textInput.Update(msg)
+		return m, cmd
+
+	case ModalConfirmClean:
+		switch k {
+		case "y", "Y", "enter":
+			runID := m.selectedRunID()
+			repoDir := m.cfg.RepoDir
+			if m.currentRun != nil && m.currentRun.GetSummary().GetRepoDir() != "" {
+				repoDir = m.currentRun.GetSummary().GetRepoDir()
+			}
+			m.modal = ModalNone
+			return m, cleanRunCmd(m.client, runID, repoDir)
+		case "n", "N", "esc":
+			m.modal = ModalNone
+		}
+		return m, nil
+
+	case ModalDoctor:
+		switch k {
+		case "esc", "q":
+			m.modal = ModalNone
+			return m, nil
+		case "up":
+			if m.doctorCursor > 0 {
+				m.doctorCursor--
+			}
+			return m, nil
+		case "down":
+			if m.doctorCursor+1 < len(m.harnesses) {
+				m.doctorCursor++
+			}
+			return m, nil
+		case "k":
+			if m.doctorCursor >= 0 && m.doctorCursor < len(m.harnesses) {
+				return m, ackHarnessCmd(m.client, m.harnesses[m.doctorCursor].GetName())
+			}
+		case "l":
+			if m.doctorCursor >= 0 && m.doctorCursor < len(m.harnesses) {
+				return m, startLoginPTYCmd(m.client, m.harnesses[m.doctorCursor].GetName(), m.cfg.RepoDir)
+			}
+		case "r":
+			return m, doctorCmd(m.client)
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m *Model) openPlanModal() {
+	m.modal = ModalPlan
+	m.planFocusField = 0
+	m.textInput.Placeholder = "Optional task description (e.g. Add README.md)..."
+	m.textInput.SetValue("")
+	m.planPathInput.SetValue(m.cfg.PlanPath)
+	m.refreshPlannerHarnessChoices()
+	m.syncPlanModalFocus()
+}
+
+func (m *Model) syncPlanModalFocus() {
+	if m.planFocusField == 0 {
+		m.textInput.Focus()
+		m.planPathInput.Blur()
+	} else if m.planFocusField == 1 {
+		m.textInput.Blur()
+		m.planPathInput.Focus()
+	} else {
+		m.textInput.Blur()
+		m.planPathInput.Blur()
+	}
+}
+
+func (m *Model) refreshPlannerHarnessChoices() {
+	var choices []string
+	defaultIdx := -1
+	for _, h := range m.harnesses {
+		choices = append(choices, h.GetName())
+		if defaultIdx == -1 && h.GetReady() && h.GetName() != "mock" {
+			defaultIdx = len(choices) - 1
+		}
+	}
+	if len(choices) == 0 {
+		choices = []string{"agy", "claude", "mock"}
+	}
+	choices = append(choices, "shell")
+	if defaultIdx == -1 {
+		defaultIdx = 0
+	}
+	m.planHarnesses = choices
+	if m.planHarnessIdx < 0 || m.planHarnessIdx >= len(m.planHarnesses) {
+		m.planHarnessIdx = defaultIdx
+	} else if m.modal != ModalPlan {
+		m.planHarnessIdx = defaultIdx
+	}
+}
+
+func (m *Model) onRunSelectionChanged() tea.Cmd {
+	runID := m.selectedRunID()
+	if runID == "" {
+		m.stopSubscription()
+		m.currentRun = nil
+		m.events = nil
+		m.eventSeqSet = make(map[uint64]bool)
+		return m.refreshInspectorContent()
+	}
+	if runID == m.subRunID && m.currentRun != nil {
+		return getRunCmd(m.client, runID)
+	}
+	m.stopSubscription()
+	m.nodeCursor = 0
+	m.events = nil
+	m.eventSeqSet = make(map[uint64]bool)
+	m.blobSHA = ""
+	m.blobContent = ""
+	m.diffKey = ""
+	m.diffContent = ""
+	m.subRunID = runID
+
+	cancel, subCh := startEventSubscription(m.ctx, m.client, runID)
+	m.subCancel = cancel
+	return tea.Batch(
+		getRunCmd(m.client, runID),
+		waitForNextEventCmd(subCh),
+		m.refreshInspectorContent(),
+	)
+}
+
+func (m *Model) refreshInspectorContent() tea.Cmd {
+	switch m.inspectorTab {
+	case TabEvents:
+		m.syncEventsViewport()
+		return nil
+
+	case TabLog:
+		node := m.selectedNode()
+		if node == nil || node.GetLastLogBlob() == "" {
+			m.blobSHA = ""
+			m.blobContent = "(no executor or oracle log blob for selected node)"
+			m.viewport.SetContent(m.blobContent)
+			return nil
+		}
+		if node.GetLastLogBlob() == m.blobSHA {
+			m.viewport.SetContent(m.blobContent)
+			return nil
+		}
+		return getBlobCmd(m.client, node.GetLastLogBlob())
+
+	case TabDiffPlan:
+		node := m.selectedNode()
+		key := fmt.Sprintf("%s:%v", m.selectedRunID(), node)
+		if node != nil {
+			key = fmt.Sprintf("%s:%s:%s:%s", m.selectedRunID(), node.GetId(), node.GetStatus().String(), node.GetExportedBranch())
+		}
+		if key == m.diffKey && m.diffContent != "" {
+			m.viewport.SetContent(m.diffContent)
+			return nil
+		}
+		return loadDiffOrPlanCmd(m.cfg.IsRemote, m.cfg.RepoDir, m.cfg.PlanPath, m.currentRun, node, key)
+	}
+	return nil
+}
+
+func (m *Model) syncEventsViewport() {
+	if len(m.events) == 0 {
+		m.viewport.SetContent("(waiting for run events...)")
+		return
+	}
+	wasAtBottom := m.viewport.AtBottom()
+	var b strings.Builder
+	for _, ev := range m.events {
+		fmt.Fprintf(&b, "[%d] %-18s %s\n", ev.GetSeq(), ev.GetType(), summarizeEventPayload(ev.GetPayloadJson()))
+	}
+	m.viewport.SetContent(b.String())
+	if wasAtBottom {
+		m.viewport.GotoBottom()
+	}
+}
+
+func summarizeEventPayload(raw []byte) string {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return string(raw)
+	}
+	var parts []string
+	if v, ok := fields["node_id"].(string); ok && v != "" {
+		parts = append(parts, "node="+v)
+	}
+	if v, ok := fields["attempt"].(float64); ok && v > 0 {
+		parts = append(parts, fmt.Sprintf("att=%.0f", v))
+	}
+	if v, ok := fields["passed"].(bool); ok {
+		parts = append(parts, fmt.Sprintf("passed=%v", v))
+	}
+	if v, ok := fields["cache_hit"].(bool); ok && v {
+		parts = append(parts, "cache_hit=true")
+	}
+	if v, ok := fields["branch"].(string); ok && v != "" {
+		parts = append(parts, "branch="+v)
+	}
+	if v, ok := fields["action"].(string); ok && v != "" {
+		parts = append(parts, "action="+v)
+	}
+	if v, ok := fields["summary"].(string); ok && v != "" {
+		firstLine := strings.SplitN(v, "\n", 2)[0]
+		if len(firstLine) > 72 {
+			firstLine = firstLine[:72] + "..."
+		}
+		parts = append(parts, firstLine)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "  ")
+}
+
+func (m *Model) resizeViewport() {
+	w := m.width
+	h := m.height
+	if w < 40 {
+		w = 40
+	}
+	if h < 16 {
+		h = 16
+	}
+	vpWidth := w - 4
+	if vpWidth < 20 {
+		vpWidth = 20
+	}
+	topHeight := (h - 5) / 2
+	if topHeight < 6 {
+		topHeight = 6
+	}
+	vpHeight := h - topHeight - 7
+	if vpHeight < 4 {
+		vpHeight = 4
+	}
+	m.viewport.Width = vpWidth
+	m.viewport.Height = vpHeight
+}
