@@ -1,13 +1,22 @@
 package cartd_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/rpc"
+	"github.com/faultysegment/cart/cartd/internal/snapshot"
+	"github.com/faultysegment/cart/cartd/internal/tui"
 )
 
 func runBin(t *testing.T, dir string, env []string, bin string, args ...string) string {
@@ -272,5 +281,210 @@ def plan(root):
 	runBin(t, repoDir, cliEnv, cartBin, "clean", runID)
 	if rem := runBin(t, repoDir, nil, "git", "branch", "--list", "cart/"+runID+"/*"); rem != "" {
 		t.Fatalf("expected run 1 branches removed, still found: %q", rem)
+	}
+}
+
+func TestEndToEndTUIPlanningAndGateApproval(t *testing.T) {
+	binDir := t.TempDir()
+	cartdBin := filepath.Join(binDir, "cartd")
+	cartBin := filepath.Join(binDir, "cart")
+
+	buildCartd := exec.Command("go", "build", "-o", cartdBin, "./cmd/cartd")
+	buildCartd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCartd.CombinedOutput(); err != nil {
+		t.Fatalf("build cartd: %v\n%s", err, string(out))
+	}
+	buildCart := exec.Command("go", "build", "-o", cartBin, "./cmd/cart")
+	buildCart.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCart.CombinedOutput(); err != nil {
+		t.Fatalf("build cart: %v\n%s", err, string(out))
+	}
+
+	// Verify `cart help` exposes `cart tui`.
+	helpOut := runBin(t, binDir, nil, cartBin, "help")
+	if !strings.Contains(helpOut, "cart tui") {
+		t.Fatalf("expected `cart help` to list `cart tui`, got:\n%s", helpOut)
+	}
+
+	// Prepare test Git repo.
+	repoDir := filepath.Join(t.TempDir(), "tui-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runBin(t, repoDir, nil, "git", "init", "-b", "main")
+	runBin(t, repoDir, nil, "git", "add", "-A")
+	runBin(t, repoDir, nil, "git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+	stateDir := filepath.Join(t.TempDir(), "state")
+	sockPath := filepath.Join(t.TempDir(), "cartd.sock")
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+
+	planScript := `cat <<'EOF' > plan.star
+def plan(root):
+    step = node(
+        id="draft-doc",
+        base=root,
+        goal="write tui doc",
+        inputs=["README.md"],
+        allow_write=["README.md"],
+        executor="mock",
+        oracle=hermetic(cmd("grep -q 'tui-generated' README.md")),
+        retries=0,
+    )
+    return gate(id="review-doc", base=step, prompt="Review README.md", inspect=["README.md"])
+EOF
+printf 'planned ok\n'
+`
+	execScript := `echo "tui-generated" >> README.md`
+
+	daemonCmd := exec.Command(cartdBin, "--socket", sockPath, "--state-dir", stateDir, "--config", cfgPath)
+	daemonCmd.Env = append(os.Environ(),
+		"CART_MOCK_PLAN_CMD="+planScript,
+		"CART_MOCK_CMD="+execScript,
+	)
+	if err := daemonCmd.Start(); err != nil {
+		t.Fatalf("start cartd: %v", err)
+	}
+	defer func() {
+		_ = daemonCmd.Process.Kill()
+		_, _ = daemonCmd.Process.Wait()
+	}()
+
+	sockDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(sockDeadline) {
+		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	client, conn, err := rpc.DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	// 1. Run planning PTY through cartd (writes plan.star into repoDir).
+	planSess, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:     cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness:  "mock",
+		RepoDir:  repoDir,
+		Rows:     24,
+		Cols:     80,
+		Prompt:   "write tui doc",
+		PlanPath: "plan.star",
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(PLANNING): %v", err)
+	}
+	rPipe, wPipe, _ := os.Pipe()
+	_ = wPipe.Close()
+	defer rPipe.Close()
+	var planOut bytes.Buffer
+	code, err := rpc.AttachPTYInteractive(ctx, client, planSess.SessionId, rPipe, &planOut)
+	if err != nil || code != 0 || !strings.Contains(planOut.String(), "planned ok") {
+		t.Fatalf("AttachPTYInteractive(PLANNING): code=%d err=%v out=%q", code, err, planOut.String())
+	}
+
+	// 2. Drive tui.Model against live cartd: evaluate & approve plan.star -> wait for gate -> approve gate.
+	planBytes, err := os.ReadFile(filepath.Join(repoDir, "plan.star"))
+	if err != nil {
+		t.Fatalf("planner did not write plan.star: %v", err)
+	}
+	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{Filename: "plan.star", Source: planBytes})
+	if err != nil {
+		t.Fatalf("EvalPlan: %v", err)
+	}
+	startResp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+		RepoDir:        repoDir,
+		Filename:       "plan.star",
+		Source:         planBytes,
+		ExpectedDigest: evalResp.GetGraph().GetDigest(),
+	})
+	if err != nil {
+		t.Fatalf("ApproveAndStartRun: %v", err)
+	}
+	runID := startResp.GetRunId()
+
+	// Wait for gate review-doc to reach AWAITING_HUMAN.
+	gateDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(gateDeadline) {
+		r, gerr := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: runID})
+		if gerr == nil && len(r.GetNodes()) == 2 && r.GetNodes()[1].GetStatus() == cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Instantiate live TUI Model, load run, move to gate node, press 'a' to approve!
+	m := tui.NewModel(client, tui.Config{RepoDir: repoDir, PlanPath: "plan.star"})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// Execute Init commands (ListRuns + Doctor) synchronously until currentRun loads.
+	drain := func(cmd tea.Cmd) {
+		q := []tea.Cmd{cmd}
+		for steps := 0; len(q) > 0 && steps < 16; steps++ {
+			c := q[0]
+			q = q[1:]
+			if c == nil {
+				continue
+			}
+			// Run with a short timeout guard so blocking event stream wait doesn't stall test.
+			ch := make(chan tea.Msg, 1)
+			go func(fn tea.Cmd) { ch <- fn() }(c)
+			select {
+			case msg := <-ch:
+				if msg == nil {
+					continue
+				}
+				if batch, ok := msg.(tea.BatchMsg); ok {
+					q = append(q, batch...)
+					continue
+				}
+				_, next := m.Update(msg)
+				if next != nil {
+					q = append(q, next)
+				}
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+	drain(m.Init())
+
+	// Focus Nodes pane, move to review-doc (2nd node), press 'a' to approve gate.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	_, approveCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
+	drain(approveCmd)
+	if v := m.View(); !strings.Contains(v, "draft-doc") {
+		t.Fatalf("expected TUI View to render draft-doc node, got:\n%s", v)
+	}
+
+	// Wait for run completion and apply to new branch feat/tui-e2e.
+	var finalBranch string
+	doneDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(doneDeadline) {
+		r, gerr := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: runID})
+		if gerr == nil && r.GetSummary().GetStatus() == cartv1.RunStatus_RUN_STATUS_COMPLETED {
+			finalBranch = r.GetSummary().GetFinalBranch()
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if finalBranch == "" {
+		t.Fatalf("run %q did not complete after TUI gate approval", runID)
+	}
+	res, err := snapshot.ApplyBranch(ctx, repoDir, finalBranch, "feat/tui-e2e", snapshot.ApplyOptions{})
+	if err != nil || res.Action != "created" {
+		t.Fatalf("ApplyBranch(feat/tui-e2e): res=%+v err=%v", res, err)
+	}
+	if got := runBin(t, repoDir, nil, "git", "show", "feat/tui-e2e:README.md"); !strings.Contains(got, "tui-generated") {
+		t.Fatalf("applied branch missing tui-generated content: %q", got)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
+	"github.com/faultysegment/cart/cartd/internal/tui"
 	"google.golang.org/grpc"
 )
 
@@ -44,6 +45,8 @@ func main() {
 	defer conn.Close()
 
 	switch sub {
+	case "tui":
+		cmdTUI(client, args)
 	case "eval":
 		cmdEval(ctx, client, args)
 	case "run":
@@ -85,6 +88,7 @@ func usage() {
 	fmt.Println(`cart - deterministic execution harness CLI
 
 Usage:
+  cart tui [--repo <dir>] [--plan <path>]
   cart eval <plan.star>
   cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
   cart status [run-id]
@@ -168,6 +172,30 @@ func autoStartDaemon(sockPath, stateDir, cfgPath string) error {
 		time.Sleep(25 * time.Millisecond)
 	}
 	return fmt.Errorf("timed out waiting for cartd socket %q", sockPath)
+}
+
+func cmdTUI(client cartv1.CartServiceClient, args []string) {
+	fs := flag.NewFlagSet("tui", flag.ExitOnError)
+	repoDir := fs.String("repo", "", "target Git repository directory (default: current directory)")
+	planPath := fs.String("plan", "plan.star", "default plan file path for Plan/Run actions")
+	_ = fs.Parse(args)
+
+	targetRepo := *repoDir
+	if targetRepo == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fatalf("getwd: %v", err)
+		}
+		targetRepo = wd
+	}
+	isRemote := os.Getenv("CART_REMOTE") != ""
+	if err := tui.Run(context.Background(), client, tui.Config{
+		RepoDir:  targetRepo,
+		PlanPath: *planPath,
+		IsRemote: isRemote,
+	}); err != nil {
+		fatalf("tui error: %v", err)
+	}
 }
 
 func cmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string) {
