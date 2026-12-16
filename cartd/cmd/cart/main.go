@@ -1,0 +1,475 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/config"
+	"github.com/faultysegment/cart/cartd/internal/rpc"
+	"google.golang.org/grpc"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		usage()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
+	}
+	defer conn.Close()
+
+	switch sub {
+	case "eval":
+		cmdEval(ctx, client, args)
+	case "run":
+		cmdRun(ctx, client, args)
+	case "status":
+		cmdStatus(ctx, client, args)
+	case "logs":
+		cmdLogs(client, args)
+	case "doctor":
+		cmdDoctor(ctx, client)
+	case "ack":
+		cmdAck(ctx, client, args)
+	case "login":
+		cmdLogin(client, args)
+	case "approve":
+		cmdApprove(ctx, client, args)
+	case "retry":
+		cmdRetry(ctx, client, args)
+	case "attach":
+		cmdAttach(client, args)
+	case "clean":
+		cmdClean(ctx, client, args)
+	default:
+		fatalf("unknown subcommand %q", sub)
+	}
+}
+
+func usage() {
+	fmt.Println(`cart - deterministic execution harness CLI
+
+Usage:
+  cart eval <plan.star>
+  cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
+  cart status [run-id]
+  cart logs [--jsonl] [--follow] <run-id>
+  cart doctor
+  cart ack <harness>
+  cart login <harness>
+  cart approve <run-id> <gate-id>
+  cart retry [--hint <text>] <run-id> <node-id>
+  cart attach <session-id>
+  cart clean [--repo <dir>] <run-id>`)
+}
+
+func connect(ctx context.Context) (cartv1.CartServiceClient, *grpc.ClientConn, error) {
+	if remote := os.Getenv("CART_REMOTE"); remote != "" {
+		return rpc.DialTLS(ctx, remote, os.Getenv("CART_TLS_CA"), os.Getenv("CART_BEARER_TOKEN"))
+	}
+	cfgPath := envOr("CART_CONFIG", config.DefaultPath())
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	sockPath := cfg.SocketPath
+	if s := os.Getenv("CART_SOCKET"); s != "" {
+		sockPath = s
+	}
+	stateDir := cfg.StateDir
+	if s := os.Getenv("CART_STATE_DIR"); s != "" {
+		stateDir = s
+	}
+
+	if _, err := os.Stat(sockPath); os.IsNotExist(err) {
+		if err := autoStartDaemon(sockPath, stateDir, cfgPath); err != nil {
+			return nil, nil, err
+		}
+	}
+	return rpc.DialUnix(ctx, sockPath)
+}
+
+func autoStartDaemon(sockPath, stateDir, cfgPath string) error {
+	bin := os.Getenv("CART_DAEMON_BIN")
+	if bin == "" {
+		if self, err := os.Executable(); err == nil {
+			cand := filepath.Join(filepath.Dir(self), "cartd")
+			if _, err := os.Stat(cand); err == nil {
+				bin = cand
+			}
+		}
+	}
+	if bin == "" {
+		resolved, err := exec.LookPath("cartd")
+		if err != nil {
+			return fmt.Errorf("cartd is not running at %q and cartd binary not found in PATH", sockPath)
+		}
+		bin = resolved
+	}
+	cmd := exec.Command(bin, "--socket", sockPath, "--state-dir", stateDir, "--config", cfgPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("auto-start cartd: %w", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return fmt.Errorf("timed out waiting for cartd socket %q", sockPath)
+}
+
+func cmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart eval <plan.star>")
+	}
+	src, err := os.ReadFile(args[0])
+	if err != nil {
+		fatalf("read plan: %v", err)
+	}
+	resp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+		Filename: filepath.Base(args[0]),
+		Source:   src,
+	})
+	if err != nil {
+		fatalf("eval failed: %v", err)
+	}
+	fmt.Print(resp.GetPreview())
+}
+
+func cmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	approve := fs.Bool("approve", false, "approve and freeze the evaluated plan immediately")
+	revalidate := fs.Bool("revalidate", false, "bypass prefix replay and hermetic cache")
+	includeDirty := fs.Bool("include-dirty", false, "include uncommitted working tree edits in root snapshot")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	_ = fs.Parse(args)
+
+	if fs.NArg() < 1 {
+		fatalf("usage: cart run [--approve] [--revalidate] <plan.star>")
+	}
+	planPath := fs.Arg(0)
+	src, err := os.ReadFile(planPath)
+	if err != nil {
+		fatalf("read plan: %v", err)
+	}
+	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+		Filename: filepath.Base(planPath),
+		Source:   src,
+	})
+	if err != nil {
+		fatalf("eval failed: %v", err)
+	}
+	fmt.Print(evalResp.GetPreview())
+	if !*approve {
+		fmt.Println("Plan evaluated. Re-run with --approve to freeze and execute.")
+		return
+	}
+	targetRepo := *repoDir
+	if targetRepo == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fatalf("getwd: %v", err)
+		}
+		targetRepo = wd
+	}
+	resp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+		RepoDir:        targetRepo,
+		Filename:       filepath.Base(planPath),
+		Source:         src,
+		ExpectedDigest: evalResp.GetGraph().GetDigest(),
+		IncludeDirty:   *includeDirty,
+		Revalidate:     *revalidate,
+	})
+	if err != nil {
+		fatalf("start run: %v", err)
+	}
+	fmt.Printf("run_id=%s\ndigest=%s\n", resp.GetRunId(), resp.GetGraphDigest())
+}
+
+func cmdStatus(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) == 0 {
+		resp, err := client.ListRuns(ctx, &cartv1.ListRunsRequest{})
+		if err != nil {
+			fatalf("list runs: %v", err)
+		}
+		for _, r := range resp.GetRuns() {
+			fmt.Printf("%s\t%s\t%s\t%s\n", r.GetRunId(), r.GetStatus().String(), r.GetFinalBranch(), r.GetRepoDir())
+		}
+		return
+	}
+	resp, err := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: args[0]})
+	if err != nil {
+		fatalf("get run: %v", err)
+	}
+	s := resp.GetSummary()
+	fmt.Printf("Run: %s  Status: %s  Digest: %s  FinalBranch: %s\n",
+		s.GetRunId(), s.GetStatus().String(), s.GetGraphDigest(), s.GetFinalBranch())
+	for _, n := range resp.GetNodes() {
+		fmt.Printf("  %-20s %-10s %-26s attempt=%d retries_left=%d branch=%s\n",
+			n.GetId(), n.GetKind().String(), n.GetStatus().String(), n.GetAttempt(), n.GetRetriesLeft(), n.GetExportedBranch())
+		if n.GetLastError() != "" {
+			fmt.Printf("    last_error: %s\n", strings.ReplaceAll(n.GetLastError(), "\n", " | "))
+		}
+	}
+}
+
+func cmdLogs(client cartv1.CartServiceClient, args []string) {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	jsonl := fs.Bool("jsonl", false, "output raw JSONL event records")
+	follow := fs.Bool("follow", false, "keep streaming live events")
+	_ = fs.Parse(args)
+
+	if fs.NArg() < 1 {
+		fatalf("usage: cart logs [--jsonl] [--follow] <run-id>")
+	}
+	runID := fs.Arg(0)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := client.SubscribeRunEvents(ctx, &cartv1.SubscribeRunEventsRequest{
+		RunId:   runID,
+		FromSeq: 1,
+	})
+	if err != nil {
+		fatalf("subscribe events: %v", err)
+	}
+
+	evCh := make(chan *cartv1.RunEvent, 32)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			ev, rerr := stream.Recv()
+			if rerr != nil {
+				errCh <- rerr
+				return
+			}
+			evCh <- ev
+		}
+	}()
+
+	idleTimer := time.NewTimer(250 * time.Millisecond)
+	defer idleTimer.Stop()
+
+	for {
+		if *follow {
+			select {
+			case ev := <-evCh:
+				printEvent(ev, *jsonl)
+			case rerr := <-errCh:
+				if rerr == io.EOF {
+					return
+				}
+				fatalf("stream error: %v", rerr)
+			}
+			continue
+		}
+		select {
+		case ev := <-evCh:
+			printEvent(ev, *jsonl)
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(150 * time.Millisecond)
+		case rerr := <-errCh:
+			if rerr == io.EOF {
+				return
+			}
+			fatalf("stream error: %v", rerr)
+		case <-idleTimer.C:
+			cancel()
+			return
+		}
+	}
+}
+
+func printEvent(ev *cartv1.RunEvent, jsonl bool) {
+	if jsonl {
+		rec := map[string]any{
+			"seq":       ev.GetSeq(),
+			"run_id":    ev.GetRunId(),
+			"type":      ev.GetType(),
+			"timestamp": ev.GetTimestamp(),
+			"payload":   json.RawMessage(ev.GetPayloadJson()),
+		}
+		raw, _ := json.Marshal(rec)
+		fmt.Println(string(raw))
+		return
+	}
+	fmt.Printf("[%d] %s %s %s\n", ev.GetSeq(), ev.GetTimestamp(), ev.GetType(), string(ev.GetPayloadJson()))
+}
+
+func cmdDoctor(ctx context.Context, client cartv1.CartServiceClient) {
+	resp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
+	if err != nil {
+		fatalf("doctor: %v", err)
+	}
+	for _, h := range resp.GetHarnesses() {
+		fmt.Printf("%-10s installed=%-5v ready=%-5v risk_acked=%-5v max_concurrency=%d  (%s)\n",
+			h.GetName(), h.GetInstalled(), h.GetReady(), h.GetRiskAcked(), h.GetMaxConcurrency(), h.GetDetail())
+	}
+}
+
+func cmdAck(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart ack <harness>")
+	}
+	resp, err := client.AckHarnessRisk(ctx, &cartv1.AckHarnessRiskRequest{Harness: args[0]})
+	if err != nil {
+		fatalf("ack failed: %v", err)
+	}
+	fmt.Printf("Acknowledged legal/ToS risk responsibility for harness %q at %s\n", resp.GetHarness(), resp.GetAckedAt())
+}
+
+func cmdLogin(client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart login <harness>")
+	}
+	ctx := context.Background()
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: args[0],
+		Rows:    24,
+		Cols:    80,
+	})
+	if err != nil {
+		fatalf("start login PTY: %v", err)
+	}
+	attachSession(ctx, client, startResp.GetSessionId())
+}
+
+func cmdApprove(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if len(args) < 2 {
+		fatalf("usage: cart approve <run-id> <gate-id>")
+	}
+	resp, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:  args[0],
+		NodeId: args[1],
+		Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_APPROVE_GATE,
+	})
+	if err != nil {
+		fatalf("approve gate: %v", err)
+	}
+	fmt.Println(resp.GetDetail())
+}
+
+func cmdRetry(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	fs := flag.NewFlagSet("retry", flag.ExitOnError)
+	hint := fs.String("hint", "", "optional human hint appended to failure summary")
+	_ = fs.Parse(args)
+	if fs.NArg() < 2 {
+		fatalf("usage: cart retry [--hint <text>] <run-id> <node-id>")
+	}
+	resp, err := client.HumanAction(ctx, &cartv1.HumanActionRequest{
+		RunId:  fs.Arg(0),
+		NodeId: fs.Arg(1),
+		Action: cartv1.HumanActionKind_HUMAN_ACTION_KIND_RETRY_WITH_HINT,
+		Hint:   *hint,
+	})
+	if err != nil {
+		fatalf("retry: %v", err)
+	}
+	fmt.Println(resp.GetDetail())
+}
+
+func cmdAttach(client cartv1.CartServiceClient, args []string) {
+	if len(args) < 1 {
+		fatalf("usage: cart attach <session-id>")
+	}
+	attachSession(context.Background(), client, args[0])
+}
+
+func attachSession(ctx context.Context, client cartv1.CartServiceClient, sessionID string) {
+	stream, err := client.AttachPTY(ctx)
+	if err != nil {
+		fatalf("attach PTY: %v", err)
+	}
+	if err := stream.Send(&cartv1.PTYFrame{SessionId: sessionID}); err != nil {
+		fatalf("send attach header: %v", err)
+	}
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			n, rerr := os.Stdin.Read(buf)
+			if n > 0 {
+				if serr := stream.Send(&cartv1.PTYFrame{SessionId: sessionID, Data: append([]byte(nil), buf[:n]...)}); serr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	for {
+		frame, err := stream.Recv()
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			fatalf("pty stream error: %v", err)
+		}
+		if len(frame.GetData()) > 0 {
+			_, _ = os.Stdout.Write(frame.GetData())
+		}
+		if frame.GetExited() {
+			os.Exit(int(frame.GetExitCode()))
+		}
+	}
+}
+
+func cmdClean(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	fs := flag.NewFlagSet("clean", flag.ExitOnError)
+	repoDir := fs.String("repo", "", "target repository directory")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fatalf("usage: cart clean [--repo <dir>] <run-id>")
+	}
+	if _, err := client.CleanRun(ctx, &cartv1.CleanRunRequest{
+		RunId:   fs.Arg(0),
+		RepoDir: *repoDir,
+	}); err != nil {
+		fatalf("clean run: %v", err)
+	}
+	fmt.Printf("Cleaned exported branches for %s\n", fs.Arg(0))
+}
+
+func envOr(k, fallback string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "error: "+format+"\n", args...)
+	os.Exit(1)
+}
