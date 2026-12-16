@@ -148,9 +148,10 @@ type diffLoadedMsg struct {
 }
 
 type runEventMsg struct {
-	runID string
-	event *cartv1.RunEvent
-	subCh <-chan tea.Msg
+	runID  string
+	subGen uint64
+	event  *cartv1.RunEvent
+	subCh  <-chan tea.Msg
 }
 
 type runStreamEndedMsg struct {

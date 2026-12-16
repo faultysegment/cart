@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -290,8 +291,9 @@ func TestModelLiveEventsUpdateInspectorAndDropStaleRunEvents(t *testing.T) {
 
 	// Event for run-b is recorded.
 	m.Update(runEventMsg{
-		runID: "run-b",
-		event: &cartv1.RunEvent{Seq: 2, RunId: "run-b", Type: "OracleChecked"},
+		runID:  "run-b",
+		subGen: m.subGen,
+		event:  &cartv1.RunEvent{Seq: 2, RunId: "run-b", Type: "OracleChecked"},
 	})
 	if len(m.events) != 1 || m.events[0].GetType() != "OracleChecked" {
 		t.Fatalf("expected run-b event recorded, got %+v", m.events)
@@ -574,5 +576,214 @@ func TestModelViewSafeBeforeResizeAndOnNarrowTerminal(t *testing.T) {
 		if v := m.View(); v == "" {
 			t.Fatalf("expected non-empty View for size %dx%d", sz[0], sz[1])
 		}
+	}
+}
+
+func TestModelNodesPaneScrollsToFollowCursor(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-1", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	fc.runDetails["run-1"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Nodes: []*cartv1.NodeState{
+			{Id: "step-1", Kind: cartv1.NodeKind_NODE_KIND_NODE, Status: cartv1.NodeStatus_NODE_STATUS_PASSED},
+			{Id: "step-2", Kind: cartv1.NodeKind_NODE_KIND_NODE, Status: cartv1.NodeStatus_NODE_STATUS_PASSED},
+			{Id: "review-gate", Kind: cartv1.NodeKind_NODE_KIND_GATE, Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN},
+		},
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// Focus Nodes pane and move cursor to the 3rd node (`review-gate`).
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("down"))
+	_, _ = m.Update(keyMsg("down"))
+
+	v := m.View()
+	if !strings.Contains(v, "review-gate") {
+		t.Fatalf("expected scrolled nodes pane at 80x24 to display selected node 'review-gate', got:\n%s", v)
+	}
+}
+
+func TestModelViewFitsWithinTerminalHeightAndDoesNotMutateViewport(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-1", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	fc.runDetails["run-1"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Graph: &cartv1.GraphIR{
+			Digest: "d1", RootId: "root", TargetId: "g1", Order: []string{"g1"},
+			Nodes: []*cartv1.NodeSpec{
+				{Id: "g1", Kind: cartv1.NodeKind_NODE_KIND_GATE, BaseId: "root", Prompt: "Line 1\nLine 2\nLine 3"},
+			},
+		},
+		Nodes: []*cartv1.NodeState{
+			{Id: "g1", Kind: cartv1.NodeKind_NODE_KIND_GATE, Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN},
+		},
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/home/blackcat/src/cart", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	for _, sz := range [][2]int{{60, 18}, {80, 24}, {140, 40}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		vpWBefore, vpHBefore := m.viewport.Width, m.viewport.Height
+		v := m.View()
+		if m.viewport.Width != vpWBefore || m.viewport.Height != vpHBefore {
+			t.Fatalf("View() at %dx%d mutated viewport from %dx%d to %dx%d", sz[0], sz[1], vpWBefore, vpHBefore, m.viewport.Width, m.viewport.Height)
+		}
+		lines := strings.Split(v, "\n")
+		if len(lines) > sz[1] {
+			t.Fatalf("View() at %dx%d overflowed vertically: %d lines > %d:\n%s", sz[0], sz[1], len(lines), sz[1], v)
+		}
+		if !strings.Contains(lines[0], "cart tui") {
+			t.Fatalf("View() at %dx%d clipped header on line 0: %q", sz[0], sz[1], lines[0])
+		}
+	}
+}
+
+func TestModelModalDisplaysStatusErrorsWhileOpen(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.startRunErr = errors.New("harness agy not acked")
+	fc.runs = []*cartv1.RunSummary{{
+		RunId: "run-done", Status: cartv1.RunStatus_RUN_STATUS_COMPLETED, FinalBranch: "cart/run-done/final", RepoDir: "/tmp/repo",
+	}}
+	fc.runDetails["run-done"] = &cartv1.GetRunResponse{Summary: fc.runs[0]}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	m.applyFn = func(_ context.Context, _, _, _ string, _ snapshot.ApplyOptions) (*snapshot.ApplyResult, error) {
+		return nil, errors.New("branch main already exists")
+	}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// 1) ApproveAndStartRun failure inside ModalPlanReview must be visible in View().
+	m.modal = ModalPlanReview
+	m.planReviewPath = "plan.star"
+	m.planEval = fc.evalResp
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlanReview || !strings.Contains(m.View(), "harness agy not acked") {
+		t.Fatalf("expected ModalPlanReview to display ApproveAndStartRun error, modal=%v view:\n%s", m.modal, m.View())
+	}
+
+	// 2) ApplyBranch failure inside ModalApply must be visible in View().
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("m"))
+	m.textInput.SetValue("main")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalApply || !strings.Contains(m.View(), "branch main already exists") {
+		t.Fatalf("expected ModalApply to display ApplyBranch error, modal=%v view:\n%s", m.modal, m.View())
+	}
+}
+
+func TestModelDropsStaleBlobDiffReselectedEventsAndKeepsPendingRunID(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{
+		{RunId: "run-a", Status: cartv1.RunStatus_RUN_STATUS_RUNNING},
+		{RunId: "run-b", Status: cartv1.RunStatus_RUN_STATUS_RUNNING},
+	}
+	fc.runDetails["run-a"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Nodes:   []*cartv1.NodeState{{Id: "n1", LastLogBlob: "sha-new"}},
+	}
+	fc.runDetails["run-b"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[1],
+		Nodes:   []*cartv1.NodeState{{Id: "n2", LastLogBlob: "sha-b"}},
+	}
+	fc.blobs["sha-new"] = []byte("fresh-log")
+
+	m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Switch A -> B -> A so subGen advances; stale event with old subGen (1) for run-a must be dropped!
+	oldGen := m.subGen
+	_, cmd := m.Update(keyMsg("down"))
+	drainCmd(m, cmd)
+	_, cmd = m.Update(keyMsg("up"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(runEventMsg{
+		runID:  "run-a",
+		subGen: oldGen,
+		event:  &cartv1.RunEvent{Seq: 99, RunId: "run-a", Type: "NodeAccepted"},
+	})
+	if len(m.events) != 0 {
+		t.Fatalf("stale re-selected run event with old subGen was not dropped: %+v", m.events)
+	}
+
+	// Stale blob response must not overwrite fresh blob for current node.
+	_, cmd = m.Update(keyMsg("2"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(blobLoadedMsg{sha: "sha-old", data: "stale-blob"})
+	if m.blobContent != "fresh-log" {
+		t.Fatalf("stale blob overwrote current blobContent: %q", m.blobContent)
+	}
+
+	// Stale diff response must not overwrite current diff tab.
+	_, cmd = m.Update(keyMsg("3"))
+	drainCmd(m, cmd)
+	origDiff := m.diffContent
+	_, _ = m.Update(diffLoadedMsg{key: "stale-diff-key", text: "WRONG STALE DIFF"})
+	if m.diffContent != origDiff {
+		t.Fatalf("stale diff overwrote diffContent: got %q, want %q", m.diffContent, origDiff)
+	}
+
+	// Premature runsLoadedMsg before new run appears must NOT clear pendingRunID.
+	_, _ = m.Update(runStartedMsg{runID: "run-new-99"})
+	_, _ = m.Update(runsLoadedMsg{runs: fc.runs}) // does not contain run-new-99 yet
+	if m.pendingRunID != "run-new-99" {
+		t.Fatalf("pendingRunID was cleared before run-new-99 appeared in ListRuns")
+	}
+	withNew := append([]*cartv1.RunSummary{{RunId: "run-new-99", Status: cartv1.RunStatus_RUN_STATUS_RUNNING}}, fc.runs...)
+	fc.runDetails["run-new-99"] = &cartv1.GetRunResponse{Summary: withNew[0]}
+	_, cmd = m.Update(runsLoadedMsg{runs: withNew})
+	drainCmd(m, cmd)
+	if m.selectedRunID() != "run-new-99" || m.pendingRunID != "" {
+		t.Fatalf("expected run-new-99 auto-selected and pendingRunID cleared, got sel=%q pending=%q", m.selectedRunID(), m.pendingRunID)
+	}
+}
+
+func TestRunLocalGitDiffShowsPatchForMultiParentJoinCommit(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "join-diff-repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) string {
+		t.Helper()
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	_ = os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644)
+	gitRun("init", "-b", "main")
+	gitRun("add", "-A")
+	gitRun("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base")
+
+	gitRun("checkout", "-b", "branch-a")
+	_ = os.WriteFile(filepath.Join(repo, "auth.txt"), []byte("auth impl\n"), 0o644)
+	gitRun("add", "-A")
+	gitRun("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "auth")
+
+	gitRun("checkout", "-b", "branch-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "billing.txt"), []byte("billing impl\n"), 0o644)
+	gitRun("add", "-A")
+	gitRun("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "billing")
+
+	gitRun("checkout", "-b", "cart/run-j/join-1", "branch-a")
+	gitRun("-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "--no-edit", "branch-b")
+	gitRun("checkout", "main")
+
+	diff := runLocalGitDiff(repo, "cart/run-j/join-1")
+	if !strings.Contains(diff, "billing.txt") || !strings.Contains(diff, "+billing impl") {
+		t.Fatalf("expected multi-parent join diff to include billing.txt patch, got:\n%s", diff)
 	}
 }

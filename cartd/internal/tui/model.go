@@ -39,6 +39,7 @@ type Model struct {
 	events      []*cartv1.RunEvent
 	eventSeqSet map[uint64]bool
 	subRunID    string
+	subGen      uint64
 	subCancel   context.CancelFunc
 
 	blobSHA     string
@@ -136,6 +137,7 @@ func (m *Model) stopSubscription() {
 		m.subCancel = nil
 	}
 	m.subRunID = ""
+	m.subGen++
 }
 
 func (m *Model) selectedRunID() string {
@@ -174,17 +176,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setStatus("ListRuns failed: "+msg.err.Error(), true)
 			return m, nil
 		}
-		prevID := m.selectedRunID()
+		targetID := m.selectedRunID()
 		if m.pendingRunID != "" {
-			prevID = m.pendingRunID
-			m.pendingRunID = ""
+			targetID = m.pendingRunID
 		}
 		m.runs = msg.runs
 		m.runCursor = 0
-		if prevID != "" {
+		if targetID != "" {
 			for i, r := range m.runs {
-				if r.GetRunId() == prevID {
+				if r.GetRunId() == targetID {
 					m.runCursor = i
+					if targetID == m.pendingRunID {
+						m.pendingRunID = ""
+					}
 					break
 				}
 			}
@@ -219,8 +223,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case runEventMsg:
-		// Review Focus #1: drop stale events from any previously selected run.
-		if msg.runID != m.selectedRunID() {
+		// Review Focus #1: drop stale events from any previously selected or re-selected run subscription.
+		if msg.runID != m.selectedRunID() || msg.subGen != m.subGen {
 			return m, nil
 		}
 		if msg.event != nil && !m.eventSeqSet[msg.event.GetSeq()] {
@@ -242,6 +246,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case blobLoadedMsg:
+		node := m.selectedNode()
+		if node == nil || node.GetLastLogBlob() != msg.sha {
+			return m, nil
+		}
 		if msg.err != nil {
 			m.blobSHA = msg.sha
 			m.blobContent = fmt.Sprintf("Failed to load blob %s: %v", msg.sha, msg.err)
@@ -256,6 +264,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case diffLoadedMsg:
+		if msg.key != m.expectedDiffKey() {
+			return m, nil
+		}
 		m.diffKey = msg.key
 		m.diffContent = msg.text
 		if m.inspectorTab == TabDiffPlan {
@@ -280,6 +291,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setStatus("Planning PTY error: "+msg.err.Error(), true)
 		}
+		m.diffKey = ""
 		m.planReviewPath = msg.planPath
 		return m, evalPlanFileCmd(m.client, m.cfg.RepoDir, msg.planPath)
 
@@ -287,6 +299,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setStatus("Editor error: "+msg.err.Error(), true)
 		}
+		m.diffKey = ""
 		m.planReviewPath = msg.planPath
 		return m, evalPlanFileCmd(m.client, m.cfg.RepoDir, msg.planPath)
 
@@ -521,6 +534,7 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "n":
+		m.setStatus("", false)
 		m.modal = ModalRunPlan
 		m.textInput.Placeholder = "plan.star"
 		m.textInput.SetValue(m.cfg.PlanPath)
@@ -596,6 +610,7 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus("Only completed runs with a final branch can be applied", true)
 			return m, nil
 		}
+		m.setStatus("", false)
 		m.modal = ModalApply
 		m.applyFFOnly = false
 		m.textInput.Placeholder = "target branch name (e.g. feat/my-change)"
@@ -608,10 +623,12 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus("No run selected", true)
 			return m, nil
 		}
+		m.setStatus("", false)
 		m.modal = ModalConfirmClean
 		return m, nil
 
 	case "d":
+		m.setStatus("", false)
 		m.modal = ModalDoctor
 		if m.doctorCursor >= len(m.harnesses) {
 			m.doctorCursor = 0
@@ -877,6 +894,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) openPlanModal() {
+	m.setStatus("", false)
 	m.modal = ModalPlan
 	m.planFocusField = 0
 	m.textInput.Placeholder = "Optional task description (e.g. Add README.md)..."
@@ -944,14 +962,24 @@ func (m *Model) onRunSelectionChanged() tea.Cmd {
 	m.diffKey = ""
 	m.diffContent = ""
 	m.subRunID = runID
+	m.subGen++
+	gen := m.subGen
 
-	cancel, subCh := startEventSubscription(m.ctx, m.client, runID)
+	cancel, subCh := startEventSubscription(m.ctx, m.client, runID, gen)
 	m.subCancel = cancel
 	return tea.Batch(
 		getRunCmd(m.client, runID),
 		waitForNextEventCmd(subCh),
 		m.refreshInspectorContent(),
 	)
+}
+
+func (m *Model) expectedDiffKey() string {
+	node := m.selectedNode()
+	if node != nil {
+		return fmt.Sprintf("%s:%s:%s:%s:%s", m.selectedRunID(), node.GetId(), node.GetStatus().String(), node.GetExportedBranch(), m.cfg.PlanPath)
+	}
+	return fmt.Sprintf("%s:none:%s", m.selectedRunID(), m.cfg.PlanPath)
 }
 
 func (m *Model) refreshInspectorContent() tea.Cmd {
@@ -976,10 +1004,7 @@ func (m *Model) refreshInspectorContent() tea.Cmd {
 
 	case TabDiffPlan:
 		node := m.selectedNode()
-		key := fmt.Sprintf("%s:%v", m.selectedRunID(), node)
-		if node != nil {
-			key = fmt.Sprintf("%s:%s:%s:%s", m.selectedRunID(), node.GetId(), node.GetStatus().String(), node.GetExportedBranch())
-		}
+		key := m.expectedDiffKey()
 		if key == m.diffKey && m.diffContent != "" {
 			m.viewport.SetContent(m.diffContent)
 			return nil
@@ -1043,26 +1068,16 @@ func summarizeEventPayload(raw []byte) string {
 }
 
 func (m *Model) resizeViewport() {
-	w := m.width
-	h := m.height
-	if w < 40 {
-		w = 40
+	lay := computeLayout(m.width, m.height)
+	m.viewport.Width = lay.vpW
+	m.viewport.Height = lay.vpH
+	inputW := lay.modalW - 8
+	if inputW > 56 {
+		inputW = 56
 	}
-	if h < 16 {
-		h = 16
+	if inputW < 20 {
+		inputW = 20
 	}
-	vpWidth := w - 4
-	if vpWidth < 20 {
-		vpWidth = 20
-	}
-	topHeight := (h - 5) / 2
-	if topHeight < 6 {
-		topHeight = 6
-	}
-	vpHeight := h - topHeight - 7
-	if vpHeight < 4 {
-		vpHeight = 4
-	}
-	m.viewport.Width = vpWidth
-	m.viewport.Height = vpHeight
+	m.textInput.Width = inputW
+	m.planPathInput.Width = inputW
 }

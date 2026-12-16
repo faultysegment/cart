@@ -193,7 +193,7 @@ func applyBranchCmd(fn applyBranchFunc, repoDir, sourceBranch, targetBranch stri
 }
 
 // startEventSubscription launches a cancellable SubscribeRunEvents reader pumping messages over ch.
-func startEventSubscription(parentCtx context.Context, client cartv1.CartServiceClient, runID string) (context.CancelFunc, <-chan tea.Msg) {
+func startEventSubscription(parentCtx context.Context, client cartv1.CartServiceClient, runID string, subGen uint64) (context.CancelFunc, <-chan tea.Msg) {
 	ctx, cancel := context.WithCancel(parentCtx)
 	ch := make(chan tea.Msg, 64)
 	go func() {
@@ -221,7 +221,7 @@ func startEventSubscription(parentCtx context.Context, client cartv1.CartService
 				return
 			}
 			select {
-			case ch <- runEventMsg{runID: runID, event: ev, subCh: ch}:
+			case ch <- runEventMsg{runID: runID, subGen: subGen, event: ev, subCh: ch}:
 			case <-ctx.Done():
 				return
 			}
@@ -300,7 +300,8 @@ func loadDiffOrPlanCmd(isRemote bool, repoDir, planPath string, run *cartv1.GetR
 func runLocalGitDiff(repoDir, branch string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "show", "--stat", "--patch", branch)
+	// -m --first-parent ensures multi-parent join/merge commits emit full patches instead of headers only.
+	cmd := exec.CommandContext(ctx, "git", "show", "-m", "--first-parent", "--stat", "--patch", branch)
 	cmd.Dir = repoDir
 	var out bytes.Buffer
 	cmd.Stdout = &out
