@@ -2,124 +2,35 @@
 
 **C**ART **A**utomates **R**eckless **T**ransformers.
 
-`cart` is a deterministic execution harness that takes the manager role away from language models. Deterministic code owns control flow, allowed write boundaries, context assembly, state transitions, and acceptance criteria; a model or external coding agent is reduced to a managed, untrusted step inside an already-approved graph.
+`cart` is a deterministic execution harness that takes the manager role away from language models. Deterministic code owns control flow, write boundaries, context assembly, state transitions, and acceptance criteria—reducing a model or external coding agent to a managed, untrusted step inside an already-approved graph.
 
-Rather than running an open-ended, self-steering agent loop where exploration, planning, editing, and stopping share a single probabilistic stream, `cart` enforces a strict workflow:
-
-1. **Pure Plan → Frozen Execution Graph:** Tasks are expressed in a tightly restricted pure functional Starlark subset (`plan(root)`) with no I/O, randomness, `while` loops, or recursion. Evaluating a Plan compiles it into a content-hashed, inspectable DAG (`node`, `join`, `merge`, `gate`) that is frozen upon human approval.
-2. **Immutable Snapshots & Clean Context:** State flows between Nodes as immutable Git tree Snapshots rather than mutating a shared workspace in place. Each Node starts from a clean slate with explicit focus inputs and an explicit `allow_write` boundary.
-3. **Default Distrust & External Oracles:** Untrusted Executors run as one-shot local subprocesses inside isolated per-attempt workspaces. On exit, the harness verifies `allow_write` boundaries and symlink-escape rules on the host, then runs the Plan-declared external Oracle in a separate clean checkout. Only a passing Oracle accepts the Snapshot and advances the graph.
-4. **Replayable Run Log & Opt-In Effect Caching:** Execution is recorded in an append-only event log. Repeatable checks opt into content-addressed caching via `hermetic(...)` (bare `cmd(...)` Oracles are non-hermetic by default). Revising a Plan replays unchanged upstream Nodes from the Run Log instead of spending redundant model calls.
-5. **Human Checkpoints & Non-Mutating Recovery:** When a Node hits a planned `gate`, exhausts bounded retries, or signals `CART_BLOCKED:`, the run pauses cleanly for human action—approving a gate, retrying with a hint, finishing by hand in a scoped PTY shell (still gated by `allow_write` and the Oracle), or rejecting to edit `plan.star` and re-freeze with prefix replay.
+Most coding agents run an open-ended, self-steering loop where exploration, planning, editing, and stopping share a single probabilistic stream. `cart` replaces that loop with an explicit, verifiable pipeline built into self-contained pure-Go binaries (`CGO_ENABLED=0`) that require no external databases, message brokers, or container daemons.
 
 ---
 
-## Architecture Overview
+## Core Principles
 
-`cart` is designed around **self-contained binaries** with zero external databases, message brokers, or container daemons. Only standard `git` and the user's own unmodified vendor CLIs are external host prerequisites.
-
-```text
-+-------------------------------------------------------------------+
-|                   cartd (pure Go, CGO_ENABLED=0)                  |
-|  - Embedded Starlark Plan evaluator (go.starlark.net) + planner   |
-|    prompt builder (BuildPlannerPrompt)                            |
-|  - Pure DAG state reducer + Embedded NATS JetStream (in-process)  |
-|  - Private bare Git store (SHA-1 & SHA-256) + detached worktrees  |
-|  - Pluggable local subprocess Runner + host boundary/Oracle checks|
-|  - Workflow-scoped OS PTY manager (creack/pty + replay buffer)    |
-+---------------------------------^---------------------------------+
-                                  | Protobuf / gRPC (cart.v1.CartService)
-                                  | Local Unix socket (0600, default)
-                                  | OR opt-in remote TCP + TLS + bearer token
-              +-------------------+-------------------+
-              v                                       v
-   cart CLI & Dogfooding TUI (Go)          Deferred GUI (Rust)
-   - Headless CLI: eval/run/status/        cart-gui (GPUI + libghostty-vt)
-     logs/blob/doctor/ack/login/           [deferred post-prototype]
-     approve/retry/intervene/complete/
-     reject/attach/apply/clean
-   - Interactive TUI: cart tui
-     (Bubble Tea / Bubbles / Lip Gloss)
-     with full-screen PTY handoff
-```
-
-### Core Components
-
-- **`cartd` (Pure-Go Daemon, `CGO_ENABLED=0`):** Owns all execution state and long-lived lifecycles so runs survive client disconnects.
-  - **Embedded Starlark (`go.starlark.net`) & Planner Prompting:** Compiles `.star` Plans into a canonical `GraphIR`, enforcing termination ceilings, unique IDs, complete node contracts, reachability, and static write-scope disjointness on `join`. For interactive planning sessions (`PTY_KIND_PLANNING`), `cartd` accepts an optional user goal (`prompt`) and target file (`plan_path`) via `StartPTYRequest`, constructs a deterministic planner prompt with `plan.BuildPlannerPrompt` (`cartd/internal/plan/planner_prompt.go`) teaching `cart`'s exact Plan DSL and configured executors, and injects it via each harness adapter's `PlanCommand`.
-  - **Embedded NATS JetStream (`InProcessServer`):** Runs strictly in-process (no external NATS port) with file-backed persistence for the append-only Run Log (`CART_EVENTS`), concurrency-bounded WorkQueues (`CART_WORK`), hermetic Oracle cache (`CART_EFFECT_CACHE`), and prefix-replay index (`CART_REPLAY_INDEX`). Large logs, diffs, and Oracle outputs are stored on disk as content-addressed `blobs/<sha256>` (readable via `GetBlob` / `cart blob <sha256>`).
-  - **Git Worktree Snapshots (SHA-1 & SHA-256):** Uses a two-layer Git model (`cartd/internal/snapshot/store.go`). `cartd` detects the target repository's Git object format (`--show-object-format`) so both SHA-1 and SHA-256 Git repositories are supported, initializes a private internal bare Git store (`core.hooksPath=/dev/null`, zero `origin` remotes), and provisions detached per-attempt `git worktree` checkouts from orphan 1-commit `base` Snapshots. Accepted steps are exported as local branches (`cart/<run-id>/<node-id>`) in the target repository without modifying the user's checked-out branch or working tree; failed attempts are never exported. Local integration (`snapshot.ApplyBranch` in `cartd/internal/snapshot/apply.go`) creates a new branch by default without modifying the checked-out branch or working tree, and fast-forwards an existing branch only with explicit `--ff-only` (never performing non-fast-forward merges).
-  - **Executors & Zero Auth Ownership:** Invokes unmodified vendor CLIs (via a pluggable `Runner` interface and `HarnessAdapter` implementations in `cartd/internal/runner/harness.go`, including `PlanCommand`, `LoginCommand`, and `BuildExecCommand`) using the user's own local authentication, with configurable per-harness `max_concurrency` and explicit per-harness legal/ToS risk acknowledgment (`cart ack`). `cart` never implements OAuth or extracts/proxies vendor tokens.
-  - **Workflow-Scoped PTYs & Preserved Intervention Worktree Reuse:** Manages interactive PTY sessions exclusively for interactive planning (`PTY_KIND_PLANNING`), native vendor CLI login (`PTY_KIND_VENDOR_LOGIN`), and paused-Node intervention shells (`PTY_KIND_PAUSED_NODE_SHELL`). When a manual intervention verification (`COMPLETE_PTY_INTERVENTION`) fails boundary or Oracle checks, passing the previous `session_id` back to `HumanAction(START_PTY_INTERVENTION)` reopens a shell directly inside the preserved intervention worktree rather than discarding edits and provisioning a fresh checkout. Both CLI and TUI share the raw-TTY / `SIGWINCH` client attach logic in `cartd/internal/rpc/pty_client.go`.
-- **Headless `cart` CLI & Dogfooding TUI (`cart tui`, Pure Go):** Shipped in a single static `CGO_ENABLED=0` binary talking to `cartd` over gRPC, auto-starting a local `cartd` process on the configured Unix socket when needed, or connecting remotely over TLS + bearer token (`CART_REMOTE`).
-  - **`cart tui` (`cartd/internal/tui/`):** Built with Bubble Tea, Bubbles, and Lip Gloss for daily dogfooding. Uses full-screen PTY handoff (`tea.Exec` + `rpc.AttachPTYInteractive`) to suspend the TUI and attach the real terminal directly for interactive LLM planning, native vendor login, and paused-node shell intervention—avoiding embedded VT100 glitches—then resumes automatically for `EvalPlan` review, `$EDITOR` edits, live event monitoring, log blob / diff inspection, gate/pause actions, and `apply`/`clean`.
-- **Root `proto/` gRPC Contract:** [`proto/cart/v1/cart.proto`](proto/cart/v1/cart.proto) defines `cart.v1.CartService` as the single transport-agnostic schema shared across Go and future Rust clients (covering plan evaluation, run approval/lifecycle, event streaming, blob reads, harness doctor/risk ack, human actions, PTY streaming including `StartPTYRequest.prompt` / `plan_path`, and run cleanup).
-- **Deferred `cart-gui` (Rust — GPUI + `libghostty-vt`):** A minimalist native GPU desktop client (Linux Vulkan / macOS Metal) for live DAG inspection, Plan preview and approval, log/diff viewing, and embedded `libghostty-vt` viewports. Deferred post-prototype; not yet scaffolded.
+- **Pure Plan → Frozen Execution Graph:** Tasks are written in a restricted pure Starlark subset (`plan(root)`) with no I/O, randomness, `while` loops, or recursion. Evaluating a plan compiles it into a content-hashed, inspectable DAG (`node`, `join`, `merge`, `gate`) that freezes once approved by a human.
+- **Immutable Snapshots & Clean Context:** State flows between nodes as immutable Git tree snapshots rather than mutating a shared workspace in place. Each node starts from a clean slate with explicit focus inputs and a strict `allow_write` boundary.
+- **Default Distrust & External Oracles:** Executors run as untrusted one-shot subprocesses in isolated per-attempt worktrees. On exit, the harness verifies `allow_write` boundaries and symlink rules on the host, then runs the plan's external oracle in a separate clean checkout. Only a passing oracle accepts the snapshot and advances the graph.
+- **Replayable Run Log & Opt-In Caching:** Every state transition is recorded in an append-only run log. Repeatable checks opt into content-addressed caching via `hermetic(...)` (plain `cmd(...)` oracles are non-hermetic by default). When you revise a plan, unchanged upstream nodes replay from the log instead of spending redundant model calls.
+- **Human Checkpoints & Non-Mutating Recovery:** When a run hits a planned `gate`, exhausts bounded retries, or receives a `CART_BLOCKED:` signal, execution pauses cleanly for human action—approving a gate, retrying with a hint, finishing by hand in a scoped shell (still gated by `allow_write` and the oracle), or rejecting to edit `plan.star` and re-run with prefix replay.
 
 ---
 
-## Status & Roadmap
+## Quickstart
 
-- **Milestone 1 (Implemented):** Pure-Go daemon (`cartd`), root `proto/` gRPC contract, Starlark Plan DSL, Git worktree snapshot backend (SHA-1 & SHA-256), embedded NATS JetStream Run Log / WorkQueue / hermetic Effect Cache, and headless `cart` CLI with `agy`, `claude`, and `mock` harness adapters.
-- **Milestone 2 (Implemented):** Pure-Go dogfooding TUI (`cart tui` built with Bubble Tea / Bubbles / Lip Gloss in `cartd/internal/tui/`), planning PTY prompt injection (`PlanCommand` / `BuildPlannerPrompt`), preserved intervention worktree reuse, `cart blob`, and safe local integration via `cart apply`.
-- **Milestone 3 (Planned Next):** Skills & MCP management.
-- **Post-Prototype (Deferred):** Native Rust GPU GUI (`cart-gui` with GPUI + `libghostty-vt`).
-
----
-
-## Repository Layout
-
-```text
-.
-├── AGENTS.md                        # Project invariants, core vocabulary, and working conventions
-├── LICENSE                          # Repository license
-├── proto/                           # Single source-of-truth Protobuf/gRPC schema & Buf config
-│   ├── buf.yaml
-│   ├── buf.gen.yaml
-│   └── cart/v1/cart.proto           # cart.v1.CartService RPC and message definitions
-├── cartd/                           # Pure-Go daemon, CLI, and dogfooding TUI module (CGO_ENABLED=0)
-│   ├── go.mod
-│   ├── cmd/
-│   │   ├── cart/main.go             # Headless CLI client & `cart tui` entrypoint
-│   │   └── cartd/main.go            # Background daemon entrypoint
-│   ├── gen/proto/go/                # Generated Go Protobuf/gRPC stubs
-│   ├── internal/
-│   │   ├── config/                  # Daemon/CLI configuration & per-harness settings
-│   │   ├── engine/                  # Pure RunState reducer and DAG orchestrator
-│   │   ├── plan/                    # Starlark evaluator, GraphIR, glob disjointness
-│   │   │   └── planner_prompt.go    # Deterministic BuildPlannerPrompt for planning PTYs
-│   │   ├── ptymgr/                  # Workflow-scoped PTY manager & raw replay ring-buffer
-│   │   ├── rpc/                     # gRPC server, Unix/TLS dialers, bearer-token auth
-│   │   │   └── pty_client.go        # Shared raw-TTY / SIGWINCH AttachPTYInteractive client
-│   │   ├── runner/                  # Pluggable Runner, vendor harness adapters, Oracle runner
-│   │   ├── snapshot/                # Private bare Git store (SHA-1/SHA-256), worktrees, checks, join
-│   │   │   └── apply.go             # Safe ApplyBranch integration (new branch or --ff-only)
-│   │   ├── store/                   # Embedded NATS JetStream streams/KV & content-addressed blobs
-│   │   └── tui/                     # Milestone 2 Bubble Tea / Bubbles / Lip Gloss dogfooding TUI
-│   └── e2e_test.go                  # End-to-end daemon/orchestrator tests
-└── docs/superpowers/
-    ├── specs/                       # Approved architectural design specifications
-    │   └── 2026-12-16-dogfooding-tui-design.md  # Milestone 2 `cart tui` design spec
-    └── plans/                       # Prototype implementation plans
-        ├── 2026-12-16-prototype-milestone1-cartd-cli.md
-        └── 2026-12-16-dogfooding-tui-milestone2.md
-```
-
----
-
-## Prototype Quickstart & CLI Reference
-
-The codebase implements both **Milestone 1** (`cartd` + headless `cart` CLI) and **Milestone 2** (the pure-Go dogfooding TUI, `cart tui`) on Linux.
+Both **Milestone 1** (`cartd` daemon + headless `cart` CLI) and **Milestone 2** (the interactive `cart tui`) are implemented on Linux.
 
 ### Prerequisites
 
-- Go toolchain (see `cartd/go.mod`)
-- `git` (SHA-1 and SHA-256 repositories supported)
-- Any unmodified local vendor CLI you intend to run as an Executor (the prototype registry includes `agy`, `claude`, and a built-in deterministic `mock` harness for local testing)
+- Go toolchain (see [`cartd/go.mod`](cartd/go.mod))
+- `git` (both SHA-1 and SHA-256 repositories are supported)
+- Any unmodified local vendor CLI you plan to use as an executor (the prototype registry includes `agy`, `claude`, and a built-in deterministic `mock` harness for local testing)
 
-### 1. Build Static Pure-Go Binaries
+### 1. Build Static Binaries
 
-Build `cartd` and `cart` with `CGO_ENABLED=0`:
+Build `cartd` and `cart` as static pure-Go binaries:
 
 ```bash
 cd cartd
@@ -127,32 +38,41 @@ CGO_ENABLED=0 go build -o ../bin/cartd ./cmd/cartd
 CGO_ENABLED=0 go build -o ../bin/cart ./cmd/cart
 ```
 
-When `cart` connects locally, it automatically starts `cartd` (looking next to the `cart` binary, via `CART_DAEMON_BIN`, or in `PATH`) if the Unix socket is not already listening. You can also run `cartd` explicitly in the foreground:
+When connecting locally, `cart` automatically starts `cartd` if the Unix socket is not already listening (looking next to the `cart` binary, in `CART_DAEMON_BIN`, or in `PATH`). To run `cartd` explicitly in the foreground:
 
 ```bash
 ./bin/cartd --socket /tmp/cartd.sock --state-dir /tmp/cart-state
 ```
 
-### 2. Interactive Dogfooding TUI (`cart tui`)
+### 2. Fast Path: Interactive TUI (`cart tui`)
 
-Launch the full workflow from a single terminal UI:
+Launch the dogfooding TUI to drive the entire workflow from one terminal screen:
 
 ```bash
 ./bin/cart tui [--repo <dir>] [--plan <path>]
 ```
 
-- `--repo <dir>`: target Git repository directory (defaults to the current working directory).
-- `--plan <path>`: default plan file path for Plan/Run modals (defaults to `plan.star`).
+- `--repo <dir>`: Target Git repository directory (defaults to the current working directory).
+- `--plan <path>`: Default plan file path for Plan and Run modals (defaults to `plan.star`).
 
-Inside `cart tui` you can drive the entire deterministic lifecycle without dropping back to manual CLI commands:
-- **Interactive Planning (`p`):** Opens a full-screen PTY handoff to a configured harness (`agy`, `claude`, `mock`, or `$SHELL`) seeded via `StartPTYRequest` (`prompt` / `plan_path`) and `BuildPlannerPrompt`, then automatically evaluates the resulting `plan.star` on exit.
-- **Evaluate, Edit, Approve & Run (`n` / Plan Review modal):** Inspect the compiled `GraphIR` digest and preview, edit `plan.star` in `$VISUAL`/`$EDITOR` (`e`), toggle `--include-dirty` (`d`) or `--revalidate` (`v`), and freeze/start the run (`Enter`).
-- **Live Monitoring & Inspector (`1`/`2`/`3`):** Watch runs and topological node states update live via `SubscribeRunEvents`, and inspect chronological Events (`[1]`), content-addressed executor/oracle Log blobs (`[2]`), and exported branch Diffs / `plan.star` contents (`[3]`).
-- **Gate & Pause Actions:** Approve manual gates (`a`), retry paused nodes with a hint (`t`), launch a full-screen paused-node intervention shell (`i`) and verify/complete or reopen the preserved worktree on failure, or reject a run to replan (`x`).
-- **Harnesses & Run Integration:** Check harness readiness, acknowledge legal/ToS risk (`k`), or launch native vendor login PTYs (`l`) in the Doctor modal (`d`); integrate completed runs safely (`m` → `ApplyBranch` with `Ctrl+F` `--ff-only` toggle) and clean exported `cart/<run-id>/*` branches (`c`).
-- **Remote Mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, `clean`, and `doctor`/`ack`/`login` work over gRPC; local-filesystem-only actions (`p`, `e`, local diff, `m`) are cleanly disabled with a remote-mode notice.
+For interactive tasks—LLM planning, vendor CLI login, and paused-node shell intervention—`cart tui` temporarily suspends itself and hands your real terminal directly to the PTY session, then resumes automatically when the session exits.
 
-### 3. Check Harnesses & Acknowledge Risk (CLI)
+| Workflow | Keys | Action |
+| --- | --- | --- |
+| **Interactive planning** | `p` | Launch a full-screen planning session (`agy`, `claude`, `mock`, or `$SHELL`) seeded with `cart`'s Plan DSL prompt, then evaluate `plan.star` on exit. |
+| **Evaluate, edit & run** | `n` | Open the plan review modal to inspect the compiled graph digest and preview, edit `plan.star` in `$VISUAL`/`$EDITOR` (`e`), toggle `--include-dirty` (`d`) or `--revalidate` (`v`), and approve/start (`Enter`). |
+| **Monitor & inspect** | `1`, `2`, `3` | Follow live run and node status updates; switch inspector tabs between Events (`1`), executor/oracle Log blobs (`2`), and branch Diffs or `plan.star` (`3`). |
+| **Gates & recovery** | `a`, `t`, `i`, `x` | Approve an awaiting gate (`a`), retry a paused node with a hint (`t`), open a paused-node shell (`i`) and verify or reopen the preserved worktree on failure, or reject a run to replan (`x`). |
+| **Harnesses** | `d` | Open the Doctor modal to check harness readiness, acknowledge legal/ToS risk (`k`), or run a vendor CLI's native login (`l`). |
+| **Apply & clean up** | `m`, `c` | Safely integrate a completed run's final branch (`m`, with `Ctrl+F` to toggle `--ff-only`), or remove exported `cart/<run-id>/*` branches (`c`). |
+
+> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`p`, `e`, local diff, `m`) are cleanly disabled with a notice.
+
+### 3. Headless CLI Workflow
+
+You can also run every step directly from the CLI.
+
+#### Check harnesses and acknowledge risk
 
 Inspect installed harnesses, readiness, and risk-acknowledgment state:
 
@@ -160,17 +80,16 @@ Inspect installed harnesses, readiness, and risk-acknowledgment state:
 ./bin/cart doctor
 ```
 
-Before executing Nodes with a harness, explicitly acknowledge legal/ToS responsibility for that harness (and run its native vendor login flow if needed):
+Before executing nodes with a harness, explicitly acknowledge legal/ToS responsibility for that harness (and run its native login flow if needed):
 
 ```bash
 ./bin/cart ack <harness>
-# Optional: launch the unmodified vendor CLI's native login in a PTY
-./bin/cart login <harness>
+./bin/cart login <harness>   # Optional: opens the unmodified vendor CLI login in a PTY
 ```
 
-### 4. Author & Evaluate a Starlark Plan
+#### Write and evaluate a Starlark plan
 
-Plans define a pure `plan(root)` entrypoint returning the target Snapshot. For example (`plan.star`):
+A plan defines a pure `plan(root)` function that returns the target snapshot. Save this example as `plan.star`:
 
 ```python
 def plan(root):
@@ -197,102 +116,181 @@ def plan(root):
     )
 ```
 
-Evaluate and preview the compiled Execution Graph without executing anything:
+Evaluate and preview the compiled execution graph without running any executors:
 
 ```bash
 ./bin/cart eval plan.star
 ```
 
-### 5. Approve, Run & Inspect
+#### Approve, run, and inspect
 
-Freeze the evaluated graph digest and start execution in the current repository (or pass `--repo <dir>`):
+Freeze the evaluated graph and start execution in the current repository:
 
 ```bash
 ./bin/cart run --approve plan.star
 ```
 
 Useful `cart run` flags:
-- `--repo <dir>`: target Git repository directory (defaults to the current working directory)
-- `--include-dirty`: include uncommitted working-tree edits in the `root` Snapshot (defaults to `HEAD`)
-- `--revalidate`: bypass prefix replay and the hermetic Effect Cache
 
-Check active/past runs and per-node states (including exported `cart/<run-id>/<node-id>` branches):
+- `--repo <dir>`: Target Git repository directory (defaults to the current directory).
+- `--include-dirty`: Include uncommitted working-tree edits in the `root` snapshot (defaults to `HEAD`).
+- `--revalidate`: Bypass prefix replay and the hermetic oracle cache.
+
+Inspect runs, node states, exported `cart/<run-id>/<node-id>` branches, event streams, and stored log blobs:
 
 ```bash
 ./bin/cart status
 ./bin/cart status <run-id>
-```
 
-Inspect or stream the append-only Run Log (use `--jsonl` for `jq`/machine-readable output), and read content-addressed executor/oracle output blobs referenced in events or node state:
-
-```bash
 ./bin/cart logs <run-id>
 ./bin/cart logs --follow <run-id>
-./bin/cart logs --jsonl <run-id>
-./bin/cart blob <sha256>
+./bin/cart logs --jsonl <run-id>   # Machine-readable JSONL output
+./bin/cart blob <sha256>           # Read content-addressed executor/oracle output blobs
 ```
 
-### 6. Human Gates, Pause Recovery, Apply & Cleanup
+#### Handle gates, recovery, integration, and cleanup
 
-When a run reaches a `gate(...)` Node (`NODE_STATUS_AWAITING_HUMAN`), review the exported branch from `cart status <run-id>` and approve it:
+When a run reaches a `gate(...)` node, inspect its exported branch and approve it:
 
 ```bash
 ./bin/cart approve <run-id> <gate-id>
 ```
 
-For paused Nodes (`paused:failed` / `paused:blocked`), `cart` provides non-mutating recovery commands:
+When a node pauses after failing or signaling `CART_BLOCKED:`, recover without mutating prior snapshots:
 
 ```bash
 ./bin/cart retry --hint "Focus on the failing edge case" <run-id> <node-id>
-./bin/cart intervene <run-id> <node-id>   # Opens a scoped PTY shell in the node worktree
-./bin/cart complete <session-id>          # Re-runs allow_write & Oracle checks after manual edits
-./bin/cart reject <run-id> [node-id]      # Stops the run so you can revise plan.star and re-run
-./bin/cart attach <session-id>            # Re-attaches to an active PTY session
+./bin/cart intervene <run-id> <node-id>   # Open a scoped PTY shell in the node worktree
+./bin/cart complete <session-id>          # Re-run allow_write and oracle checks after manual edits
+./bin/cart reject <run-id> [node-id]      # Stop the run so you can revise plan.star and re-run
+./bin/cart attach <session-id>            # Re-attach to an active PTY session
 ```
 
-Integrate a completed run's final exported branch safely into a local Git branch—by default creating a new branch without modifying your checked-out branch or working tree, and only fast-forwarding an existing branch when `--ff-only` is explicit:
+Integrate a completed run's final exported branch into a local Git branch:
 
 ```bash
-# Default: creates a new branch without modifying your checked-out branch or working tree
+# Default: creates a new branch without touching your checked-out branch or working tree
 ./bin/cart apply [--repo <dir>] <run-id> <new-branch>
 
-# Explicit opt-in: fast-forward an already-existing branch (never performs non-FF merges)
+# Explicit opt-in: fast-forwards an existing branch (never performs non-fast-forward merges)
 ./bin/cart apply --ff-only [--repo <dir>] <run-id> <existing-branch>
 ```
 
-Once you have integrated or inspected the exported step branches, clean up a run's exported `cart/<run-id>/*` branches:
+Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 
 ```bash
-./bin/cart clean <run-id>
-# Or specify the target repository explicitly:
-./bin/cart clean --repo /path/to/repo <run-id>
+./bin/cart clean [--repo <dir>] <run-id>
 ```
 
-### CLI Subcommand Summary
+---
+
+## Architecture
+
+`cart` separates long-lived execution state (`cartd`) from thin, transport-agnostic clients (`cart` CLI, `cart tui`, and a deferred native GUI) over a single Protobuf/gRPC protocol.
 
 ```text
-cart tui [--repo <dir>] [--plan <path>]
-cart eval <plan.star>
-cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
-cart status [run-id]
-cart logs [--jsonl] [--follow] <run-id>
-cart blob <sha256>
-cart doctor
-cart ack <harness>
-cart login <harness>
-cart approve <run-id> <gate-id>
-cart retry [--hint <text>] <run-id> <node-id>
-cart intervene <run-id> <node-id>
-cart complete <session-id>
-cart reject <run-id> [node-id]
-cart attach <session-id>
-cart apply [--ff-only] [--repo <dir>] <run-id> <branch>
-cart clean [--repo <dir>] <run-id>
++-------------------------------------------------------------------+
+|                   cartd (pure Go, CGO_ENABLED=0)                  |
+|  - Embedded Starlark plan evaluator & planner prompt builder      |
+|  - Pure DAG state reducer & embedded NATS JetStream (in-process)  |
+|  - Private bare Git store (SHA-1 & SHA-256) & detached worktrees  |
+|  - Pluggable local subprocess runner & host boundary/oracle checks|
+|  - Workflow-scoped OS PTY manager with replay buffer              |
++---------------------------------^---------------------------------+
+                                  | Protobuf / gRPC (cart.v1.CartService)
+                                  | Local Unix socket (0600, default)
+                                  | OR opt-in remote TCP + TLS + bearer token
+              +-------------------+-------------------+
+              v                                       v
+   cart CLI & Dogfooding TUI (Go)          Deferred GUI (Rust)
+   - Headless CLI subcommands              cart-gui (GPUI + libghostty-vt)
+   - Interactive TUI (`cart tui` with      [deferred post-prototype]
+     Bubble Tea / Bubbles / Lip Gloss)
+     and full-screen PTY handoff
 ```
+
+### Key Subsystems
+
+- **Daemon & Plan Compiler (`cartd`):** Runs in the background so executions survive client disconnects. Evaluates `.star` plans in an embedded Starlark runtime (`go.starlark.net`), enforcing step/node limits, unique IDs, complete node contracts, reachability, and static write-scope disjointness across `join` branches. For interactive planning sessions, it builds a deterministic prompt describing `cart`'s Plan DSL and configured executors.
+- **Embedded Event Store & Blobs:** Runs NATS JetStream strictly in-process (no external port) with file-backed persistence for the append-only run log, concurrency-bounded work queues, hermetic oracle cache, and prefix-replay index. Large logs, diffs, and oracle outputs are stored on disk as content-addressed `blobs/<sha256>` files, readable via `cart blob <sha256>`.
+- **Two-Layer Git Snapshots:** Detects whether the target repository uses SHA-1 or SHA-256 objects, maintains a private internal bare Git store (`core.hooksPath=/dev/null`, no `origin` remotes), and launches each attempt in a detached `git worktree` created from an orphan 1-commit base snapshot. Accepted steps export as local branches (`cart/<run-id>/<node-id>`) without modifying your active branch or working tree; failed attempts are discarded.
+- **Executors & Zero Auth Ownership:** Invokes unmodified vendor CLIs behind a pluggable `Runner` interface with per-harness concurrency limits and explicit legal/ToS risk acknowledgment (`cart ack`). `cart` relies on the user's native local CLI authentication and never implements OAuth or extracts/proxies vendor tokens.
+- **Workflow-Scoped PTYs & Shared Protocol:** Manages PTY sessions strictly for interactive planning, native vendor login, and paused-node intervention shells. If verification fails after a manual intervention, reopening the shell reuses the preserved intervention worktree instead of discarding your edits. All clients share [`proto/cart/v1/cart.proto`](proto/cart/v1/cart.proto) as the single Protobuf/gRPC contract.
+
+---
+
+## Status & Roadmap
+
+| Milestone | Status | Scope |
+| --- | --- | --- |
+| **Milestone 1** | Implemented | Pure-Go `cartd`, root `proto/` gRPC contract, Starlark Plan DSL, Git worktree snapshots (SHA-1 & SHA-256), embedded NATS JetStream run log / work queues / hermetic cache, and headless `cart` CLI with `agy`, `claude`, and `mock` adapters. |
+| **Milestone 2** | Implemented | Pure-Go dogfooding TUI (`cart tui` with Bubble Tea / Bubbles / Lip Gloss), planning PTY prompt injection, preserved intervention worktree reuse, `cart blob`, and safe local branch integration via `cart apply`. |
+| **Milestone 3** | Planned next | Skills and MCP management. |
+| **Post-Prototype** | Deferred | Minimalist native Rust GPU GUI (`cart-gui` with GPUI + `libghostty-vt` for Linux Vulkan / macOS Metal). Not yet scaffolded. |
+
+---
+
+## Repository Layout
+
+```text
+.
+├── AGENTS.md                        # Project invariants, core vocabulary, and working conventions
+├── LICENSE                          # Repository license
+├── proto/                           # Single source-of-truth Protobuf/gRPC schema & Buf config
+│   ├── buf.yaml
+│   ├── buf.gen.yaml
+│   └── cart/v1/cart.proto           # Transport-agnostic gRPC service and message definitions
+├── cartd/                           # Pure-Go daemon, CLI, and dogfooding TUI module (CGO_ENABLED=0)
+│   ├── go.mod
+│   ├── cmd/
+│   │   ├── cart/main.go             # Headless CLI client & `cart tui` entrypoint
+│   │   └── cartd/main.go            # Background daemon entrypoint
+│   ├── gen/proto/go/                # Generated Go Protobuf/gRPC stubs
+│   ├── internal/
+│   │   ├── config/                  # Daemon/CLI configuration & per-harness settings
+│   │   ├── engine/                  # Pure run-state reducer and DAG orchestrator
+│   │   ├── plan/                    # Starlark evaluator, graph IR, glob disjointness, planner prompts
+│   │   ├── ptymgr/                  # Workflow-scoped PTY manager & raw replay ring buffer
+│   │   ├── rpc/                     # gRPC server, Unix/TLS dialers, bearer-token auth, PTY client
+│   │   ├── runner/                  # Pluggable subprocess runner, vendor adapters, oracle runner
+│   │   ├── snapshot/                # Private bare Git store, worktrees, boundary checks, join, apply
+│   │   ├── store/                   # Embedded NATS JetStream persistence & content-addressed blobs
+│   │   └── tui/                     # Milestone 2 Bubble Tea / Bubbles / Lip Gloss dogfooding TUI
+│   └── e2e_test.go                  # End-to-end daemon/orchestrator tests
+└── docs/superpowers/
+    ├── specs/                       # Approved architectural design specifications
+    └── plans/                       # Prototype implementation plans
+```
+
+---
+
+## Reference
+
+### CLI Subcommands
+
+| Command | Description |
+| --- | --- |
+| `cart tui [--repo <dir>] [--plan <path>]` | Launch the interactive dogfooding TUI. |
+| `cart eval <plan.star>` | Evaluate a Starlark plan and print the compiled graph preview. |
+| `cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>` | Evaluate a plan, and with `--approve`, freeze and execute it. |
+| `cart status [run-id]` | List runs, or show node states and exported branches for a specific run. |
+| `cart logs [--jsonl] [--follow] <run-id>` | Print or live-stream a run's append-only event log. |
+| `cart blob <sha256>` | Print a content-addressed executor or oracle output blob. |
+| `cart doctor` | Show installed harnesses, readiness, risk ack status, and concurrency limits. |
+| `cart ack <harness>` | Acknowledge legal/ToS risk responsibility for a harness. |
+| `cart login <harness>` | Run an unmodified vendor CLI's native login flow in a PTY. |
+| `cart approve <run-id> <gate-id>` | Approve a paused `gate` node and advance the run. |
+| `cart retry [--hint <text>] <run-id> <node-id>` | Retry a paused node, optionally appending a human hint. |
+| `cart intervene <run-id> <node-id>` | Open a scoped PTY shell inside a paused node's worktree. |
+| `cart complete <session-id>` | Re-run boundary and oracle checks after a manual intervention. |
+| `cart reject <run-id> [node-id]` | Stop a run so you can edit `plan.star` and re-run with prefix replay. |
+| `cart attach <session-id>` | Re-attach to an active PTY session. |
+| `cart apply [--ff-only] [--repo <dir>] <run-id> <branch>` | Apply a completed run's final branch locally (new branch by default; `--ff-only` for existing branches). |
+| `cart clean [--repo <dir>] <run-id>` | Delete a run's exported `cart/<run-id>/*` branches. |
 
 ### Optional: Remote Daemon Connection (TLS + Bearer Token)
 
-To expose `cartd` over a network (e.g., Tailscale/WireGuard/LAN), configure TLS and a static bearer token explicitly:
+To expose `cartd` over a network (for example, Tailscale, WireGuard, or LAN), enable TLS and a static bearer token explicitly:
 
 ```bash
 # On the remote host:
