@@ -143,7 +143,46 @@ func cleanRunCmd(client cartv1.CartServiceClient, runID, repoDir string) tea.Cmd
 	}
 }
 
-func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, planPath string) tea.Cmd {
+func loadSpecFileCmd(repoDir, specPath string) tea.Cmd {
+	return func() tea.Msg {
+		if specPath == "" {
+			specPath = "spec.md"
+		}
+		fullPath := resolveSpecPath(repoDir, specPath)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("read %q: %w", fullPath, err)}
+		}
+		content := string(data)
+		if strings.TrimSpace(content) == "" {
+			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec file %q is empty", fullPath)}
+		}
+		return specLoadedMsg{specPath: specPath, content: content}
+	}
+}
+
+func startAnalysisPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, specPath string) tea.Cmd {
+	return func() tea.Msg {
+		rows, cols := rpc.TerminalSize(os.Stdin)
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			Harness:  harness,
+			RepoDir:  repoDir,
+			Rows:     rows,
+			Cols:     cols,
+			Prompt:   prompt,
+			SpecPath: specPath,
+		})
+		if err != nil {
+			return analyzePTYStartedMsg{specPath: specPath, err: err}
+		}
+		return analyzePTYStartedMsg{sessionID: resp.GetSessionId(), specPath: specPath}
+	}
+}
+
+func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, planPath, specPath string) tea.Cmd {
 	return func() tea.Msg {
 		rows, cols := rpc.TerminalSize(os.Stdin)
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
@@ -156,6 +195,7 @@ func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prom
 			Cols:     cols,
 			Prompt:   prompt,
 			PlanPath: planPath,
+			SpecPath: specPath,
 		})
 		if err != nil {
 			return planPTYStartedMsg{planPath: planPath, err: err}
@@ -312,14 +352,25 @@ func runLocalGitDiff(repoDir, branch string) string {
 	return strings.TrimSpace(out.String())
 }
 
+func resolveRepoPath(repoDir, path string) string {
+	if filepath.IsAbs(path) || repoDir == "" {
+		return path
+	}
+	return filepath.Join(repoDir, path)
+}
+
 func resolvePlanPath(repoDir, planPath string) string {
 	if planPath == "" {
 		planPath = "plan.star"
 	}
-	if filepath.IsAbs(planPath) || repoDir == "" {
-		return planPath
+	return resolveRepoPath(repoDir, planPath)
+}
+
+func resolveSpecPath(repoDir, specPath string) string {
+	if specPath == "" {
+		specPath = "spec.md"
 	}
-	return filepath.Join(repoDir, planPath)
+	return resolveRepoPath(repoDir, specPath)
 }
 
 func findNodeSpec(g *cartv1.GraphIR, id string) *cartv1.NodeSpec {

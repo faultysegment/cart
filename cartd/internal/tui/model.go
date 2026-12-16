@@ -54,11 +54,19 @@ type Model struct {
 	modal     ModalKind
 	textInput textinput.Model
 
+	// Analysis & Spec Review modal fields
+	specPathInput     textinput.Model
+	analyzeFocusField int // 0=topic, 1=spec_path, 2=harness
+	specReviewPath    string
+	specReviewContent string
+	specReviewErr     string
+
 	// Plan modal fields
 	planPathInput    textinput.Model
-	planFocusField   int // 0=goal, 1=path, 2=harness
+	planFocusField   int // 0=goal, 1=spec_path, 2=plan_path, 3=harness
 	planHarnesses    []string
 	planHarnessIdx   int
+	lastPlanSpecPath string
 	planReviewPath   string
 	planReviewSource []byte
 	planEval         *cartv1.EvalPlanResponse
@@ -85,11 +93,19 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 	if cfg.PlanPath == "" {
 		cfg.PlanPath = "plan.star"
 	}
+	if cfg.SpecPath == "" {
+		cfg.SpecPath = "spec.md"
+	}
 	ctx := context.Background()
 
 	ti := textinput.New()
 	ti.CharLimit = 512
 	ti.Width = 56
+
+	si := textinput.New()
+	si.CharLimit = 256
+	si.Width = 56
+	si.SetValue(cfg.SpecPath)
 
 	pi := textinput.New()
 	pi.CharLimit = 256
@@ -107,6 +123,7 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 		viewport:      vp,
 		eventSeqSet:   make(map[uint64]bool),
 		textInput:     ti,
+		specPathInput: si,
 		planPathInput: pi,
 		planHarnesses: []string{"agy", "claude", "mock", "shell"},
 	}
@@ -275,6 +292,44 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case analyzePTYStartedMsg:
+		if msg.err != nil {
+			m.setStatus("Start analysis PTY failed: "+msg.err.Error(), true)
+			m.modal = ModalNone
+			return m, nil
+		}
+		m.modal = ModalNone
+		specPath := msg.specPath
+		return m, m.exec.AttachPTY(msg.sessionID, func(code int, err error) tea.Msg {
+			return analyzePTYExitedMsg{specPath: specPath, exitCode: code, err: err}
+		})
+
+	case analyzePTYExitedMsg:
+		if msg.err != nil {
+			m.setStatus("Analysis PTY error: "+msg.err.Error(), true)
+		}
+		m.specReviewPath = msg.specPath
+		return m, loadSpecFileCmd(m.cfg.RepoDir, msg.specPath)
+
+	case specEditorExitedMsg:
+		if msg.err != nil {
+			m.setStatus("Editor error: "+msg.err.Error(), true)
+		}
+		m.specReviewPath = msg.specPath
+		return m, loadSpecFileCmd(m.cfg.RepoDir, msg.specPath)
+
+	case specLoadedMsg:
+		m.modal = ModalSpecReview
+		m.specReviewPath = msg.specPath
+		if msg.err != nil {
+			m.specReviewContent = ""
+			m.specReviewErr = msg.err.Error()
+		} else {
+			m.specReviewContent = msg.content
+			m.specReviewErr = ""
+		}
+		return m, nil
+
 	case planPTYStartedMsg:
 		if msg.err != nil {
 			m.setStatus("Start planning PTY failed: "+msg.err.Error(), true)
@@ -440,13 +495,30 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMainKey(msg)
 	}
 
-	if m.modal == ModalPlan || m.modal == ModalRunPlan || m.modal == ModalRetryHint || m.modal == ModalApply {
+	switch m.modal {
+	case ModalAnalyze:
 		var cmd tea.Cmd
-		if m.modal == ModalPlan && m.planFocusField == 1 {
-			m.planPathInput, cmd = m.planPathInput.Update(msg)
-		} else {
+		switch m.analyzeFocusField {
+		case 0:
 			m.textInput, cmd = m.textInput.Update(msg)
+		case 1:
+			m.specPathInput, cmd = m.specPathInput.Update(msg)
 		}
+		return m, cmd
+	case ModalPlan:
+		var cmd tea.Cmd
+		switch m.planFocusField {
+		case 0:
+			m.textInput, cmd = m.textInput.Update(msg)
+		case 1:
+			m.specPathInput, cmd = m.specPathInput.Update(msg)
+		case 2:
+			m.planPathInput, cmd = m.planPathInput.Update(msg)
+		}
+		return m, cmd
+	case ModalRunPlan, ModalRetryHint, ModalApply:
+		var cmd tea.Cmd
+		m.textInput, cmd = m.textInput.Update(msg)
 		return m, cmd
 	}
 	return m, nil
@@ -525,12 +597,20 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case "s":
+		if m.cfg.IsRemote {
+			m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec.md is disabled; use 'n' to submit a local plan.", true)
+			return m, nil
+		}
+		m.openAnalyzeModal(m.cfg.SpecPath)
+		return m, nil
+
 	case "p":
 		if m.cfg.IsRemote {
 			m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled; use 'n' to submit a local plan.", true)
 			return m, nil
 		}
-		m.openPlanModal()
+		m.openPlanModal("")
 		return m, nil
 
 	case "n":
@@ -642,27 +722,121 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 
 	switch m.modal {
+	case ModalAnalyze:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "tab":
+			m.analyzeFocusField = (m.analyzeFocusField + 1) % 3
+			m.syncAnalyzeModalFocus()
+			return m, nil
+		case "shift+tab":
+			m.analyzeFocusField = (m.analyzeFocusField + 2) % 3
+			m.syncAnalyzeModalFocus()
+			return m, nil
+		case "left":
+			if m.analyzeFocusField == 2 && len(m.planHarnesses) > 0 {
+				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
+				return m, nil
+			}
+		case "right":
+			if m.analyzeFocusField == 2 && len(m.planHarnesses) > 0 {
+				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
+				return m, nil
+			}
+		case "enter":
+			topic := strings.TrimSpace(m.textInput.Value())
+			specPath := strings.TrimSpace(m.specPathInput.Value())
+			if specPath == "" {
+				specPath = m.cfg.SpecPath
+			}
+			harness := ""
+			if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
+				if h := m.planHarnesses[m.planHarnessIdx]; h != "shell" {
+					harness = h
+				}
+			}
+			m.cfg.SpecPath = specPath
+			return m, startAnalysisPTYCmd(m.client, harness, m.cfg.RepoDir, topic, specPath)
+		}
+		var cmd tea.Cmd
+		if m.analyzeFocusField == 0 {
+			m.textInput, cmd = m.textInput.Update(msg)
+		} else if m.analyzeFocusField == 1 {
+			m.specPathInput, cmd = m.specPathInput.Update(msg)
+		}
+		return m, cmd
+
+	case ModalSpecReview:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "s":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec.md is disabled.", true)
+				return m, nil
+			}
+			m.openAnalyzeModal(m.specReviewPath)
+			return m, nil
+		case "e":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
+				return m, nil
+			}
+			m.setStatus("", false)
+			specPath := m.specReviewPath
+			if specPath == "" {
+				specPath = m.cfg.SpecPath
+			}
+			fullPath := resolveSpecPath(m.cfg.RepoDir, specPath)
+			return m, m.exec.EditFile(fullPath, func(err error) tea.Msg {
+				return specEditorExitedMsg{specPath: specPath, err: err}
+			})
+		case "enter":
+			if m.specReviewErr != "" || strings.TrimSpace(m.specReviewContent) == "" {
+				return m, nil
+			}
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
+				return m, nil
+			}
+			specPath := m.specReviewPath
+			if specPath == "" {
+				specPath = m.cfg.SpecPath
+			}
+			m.openPlanModal(specPath)
+			return m, nil
+		}
+		return m, nil
+
 	case ModalPlan:
 		switch k {
 		case "esc":
 			m.modal = ModalNone
 			return m, nil
 		case "tab":
-			m.planFocusField = (m.planFocusField + 1) % 3
+			m.planFocusField = (m.planFocusField + 1) % 4
+			m.syncPlanModalFocus()
+			return m, nil
+		case "shift+tab":
+			m.planFocusField = (m.planFocusField + 3) % 4
 			m.syncPlanModalFocus()
 			return m, nil
 		case "left":
-			if m.planFocusField == 2 && len(m.planHarnesses) > 0 {
+			if m.planFocusField == 3 && len(m.planHarnesses) > 0 {
 				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
 				return m, nil
 			}
 		case "right":
-			if m.planFocusField == 2 && len(m.planHarnesses) > 0 {
+			if m.planFocusField == 3 && len(m.planHarnesses) > 0 {
 				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
 				return m, nil
 			}
 		case "enter":
 			goal := strings.TrimSpace(m.textInput.Value())
+			specPath := strings.TrimSpace(m.specPathInput.Value())
 			planPath := strings.TrimSpace(m.planPathInput.Value())
 			if planPath == "" {
 				planPath = m.cfg.PlanPath
@@ -674,12 +848,16 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.cfg.PlanPath = planPath
-			return m, startPlanningPTYCmd(m.client, harness, m.cfg.RepoDir, goal, planPath)
+			m.lastPlanSpecPath = specPath
+			return m, startPlanningPTYCmd(m.client, harness, m.cfg.RepoDir, goal, planPath, specPath)
 		}
 		var cmd tea.Cmd
-		if m.planFocusField == 0 {
+		switch m.planFocusField {
+		case 0:
 			m.textInput, cmd = m.textInput.Update(msg)
-		} else if m.planFocusField == 1 {
+		case 1:
+			m.specPathInput, cmd = m.specPathInput.Update(msg)
+		case 2:
 			m.planPathInput, cmd = m.planPathInput.Update(msg)
 		}
 		return m, cmd
@@ -717,7 +895,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
 				return m, nil
 			}
-			m.openPlanModal()
+			m.openPlanModal(m.lastPlanSpecPath)
 			return m, nil
 		case "e":
 			if m.cfg.IsRemote {
@@ -893,26 +1071,66 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) openPlanModal() {
+func (m *Model) openAnalyzeModal(specPath string) {
+	m.setStatus("", false)
+	m.modal = ModalAnalyze
+	m.analyzeFocusField = 0
+	m.textInput.Placeholder = "Optional topic or feature to analyze..."
+	m.textInput.SetValue("")
+	if specPath == "" {
+		specPath = m.cfg.SpecPath
+	}
+	m.specPathInput.Placeholder = "spec.md"
+	m.specPathInput.SetValue(specPath)
+	m.refreshPlannerHarnessChoices()
+	m.syncAnalyzeModalFocus()
+}
+
+func (m *Model) syncAnalyzeModalFocus() {
+	switch m.analyzeFocusField {
+	case 0:
+		m.textInput.Focus()
+		m.specPathInput.Blur()
+	case 1:
+		m.textInput.Blur()
+		m.specPathInput.Focus()
+	default:
+		m.textInput.Blur()
+		m.specPathInput.Blur()
+	}
+	m.planPathInput.Blur()
+}
+
+func (m *Model) openPlanModal(specPath string) {
 	m.setStatus("", false)
 	m.modal = ModalPlan
 	m.planFocusField = 0
 	m.textInput.Placeholder = "Optional task description (e.g. Add README.md)..."
 	m.textInput.SetValue("")
+	m.specPathInput.Placeholder = "Optional spec file (e.g. spec.md)"
+	m.specPathInput.SetValue(specPath)
 	m.planPathInput.SetValue(m.cfg.PlanPath)
 	m.refreshPlannerHarnessChoices()
 	m.syncPlanModalFocus()
 }
 
 func (m *Model) syncPlanModalFocus() {
-	if m.planFocusField == 0 {
+	switch m.planFocusField {
+	case 0:
 		m.textInput.Focus()
+		m.specPathInput.Blur()
 		m.planPathInput.Blur()
-	} else if m.planFocusField == 1 {
+	case 1:
 		m.textInput.Blur()
+		m.specPathInput.Focus()
+		m.planPathInput.Blur()
+	case 2:
+		m.textInput.Blur()
+		m.specPathInput.Blur()
 		m.planPathInput.Focus()
-	} else {
+	default:
 		m.textInput.Blur()
+		m.specPathInput.Blur()
 		m.planPathInput.Blur()
 	}
 }
@@ -936,7 +1154,7 @@ func (m *Model) refreshPlannerHarnessChoices() {
 	m.planHarnesses = choices
 	if m.planHarnessIdx < 0 || m.planHarnessIdx >= len(m.planHarnesses) {
 		m.planHarnessIdx = defaultIdx
-	} else if m.modal != ModalPlan {
+	} else if m.modal != ModalPlan && m.modal != ModalAnalyze {
 		m.planHarnessIdx = defaultIdx
 	}
 }
@@ -1071,7 +1289,7 @@ func (m *Model) resizeViewport() {
 	lay := computeLayout(m.width, m.height)
 	m.viewport.Width = lay.vpW
 	m.viewport.Height = lay.vpH
-	inputW := lay.modalW - 8
+	inputW := lay.modalW - 12
 	if inputW > 56 {
 		inputW = 56
 	}
@@ -1079,5 +1297,6 @@ func (m *Model) resizeViewport() {
 		inputW = 20
 	}
 	m.textInput.Width = inputW
+	m.specPathInput.Width = inputW
 	m.planPathInput.Width = inputW
 }
