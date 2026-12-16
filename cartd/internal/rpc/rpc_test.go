@@ -1,0 +1,310 @@
+package rpc
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/config"
+	"github.com/faultysegment/cart/cartd/internal/engine"
+	"github.com/faultysegment/cart/cartd/internal/ptymgr"
+	"github.com/faultysegment/cart/cartd/internal/runner"
+	"github.com/faultysegment/cart/cartd/internal/store"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(filepath.Join(dir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a", "f.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"add", "-A"},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	return dir
+}
+
+func makeSelfSignedCert(t *testing.T, dir string) (certPath, keyPath string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath = filepath.Join(dir, "server.crt")
+	keyPath = filepath.Join(dir, "server.key")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func newTestServer(t *testing.T) (*Server, func()) {
+	t.Helper()
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(stateDir, "config.json")
+	cfg := config.Default()
+	cfg.StateDir = stateDir
+	cfg.SocketPath = filepath.Join(stateDir, "cartd.sock")
+
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := runner.DefaultRegistry()
+	orch := engine.NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), reg)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ptyMgr := ptymgr.NewManager(64 * 1024)
+	srv := NewServer(Deps{
+		Config:       cfg,
+		ConfigPath:   cfgPath,
+		Store:        st,
+		Orchestrator: orch,
+		Registry:     reg,
+		PTYManager:   ptyMgr,
+	})
+	cleanup := func() {
+		cancel()
+		ptyMgr.CloseAll()
+		orch.Stop()
+		st.Close()
+	}
+	return srv, cleanup
+}
+
+func TestUnixSocketPermissionsAndEvalRunStream(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "cartd.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	info, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("Stat unix socket: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected unix socket mode 0600, got %o", info.Mode().Perm())
+	}
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	docResp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
+	if err != nil || len(docResp.Harnesses) < 3 {
+		t.Fatalf("Doctor unexpected: resp=%+v err=%v", docResp, err)
+	}
+	if _, err := client.AckHarnessRisk(ctx, &cartv1.AckHarnessRiskRequest{Harness: "agy"}); err != nil {
+		t.Fatalf("AckHarnessRisk: %v", err)
+	}
+
+	planSrc := []byte(`
+def plan(root):
+    return node(id="n1", base=root, goal="noop", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`)
+	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{Filename: "p.star", Source: planSrc})
+	if err != nil || evalResp.Graph.Digest == "" {
+		t.Fatalf("EvalPlan failed: resp=%+v err=%v", evalResp, err)
+	}
+
+	startResp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+		RepoDir:        initTestRepo(t),
+		Filename:       "p.star",
+		Source:         planSrc,
+		ExpectedDigest: evalResp.Graph.Digest,
+	})
+	if err != nil || startResp.RunId == "" {
+		t.Fatalf("ApproveAndStartRun failed: resp=%+v err=%v", startResp, err)
+	}
+
+	subCtx, subCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer subCancel()
+	stream, err := client.SubscribeRunEvents(subCtx, &cartv1.SubscribeRunEventsRequest{RunId: startResp.RunId, FromSeq: 1})
+	if err != nil {
+		t.Fatalf("SubscribeRunEvents: %v", err)
+	}
+	sawAccepted := false
+	for {
+		ev, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("stream.Recv before NodeAccepted: %v", err)
+		}
+		if ev.Type == "NodeAccepted" {
+			sawAccepted = true
+			break
+		}
+	}
+	if !sawAccepted {
+		t.Fatal("did not observe NodeAccepted on event stream")
+	}
+}
+
+func TestRemoteTLSRequiresValidBearerToken(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	certPath, keyPath := makeSelfSignedCert(t, t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Empty bearer token must be rejected.
+	if err := srv.ServeTLS(ctx, addr, certPath, keyPath, ""); err == nil {
+		t.Fatal("expected ServeTLS with empty bearer token to fail")
+	}
+
+	go func() { _ = srv.ServeTLS(ctx, addr, certPath, keyPath, "secret-token-123") }()
+	time.Sleep(100 * time.Millisecond)
+
+	// Wrong token must fail with Unauthenticated.
+	badClient, badConn, err := DialTLS(ctx, addr, certPath, "wrong-token")
+	if err != nil {
+		t.Fatalf("DialTLS bad: %v", err)
+	}
+	defer badConn.Close()
+	if _, err := badClient.Doctor(ctx, &cartv1.DoctorRequest{}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated with wrong token, got %v", err)
+	}
+
+	// Valid token must succeed.
+	goodClient, goodConn, err := DialTLS(ctx, addr, certPath, "secret-token-123")
+	if err != nil {
+		t.Fatalf("DialTLS good: %v", err)
+	}
+	defer goodConn.Close()
+	if resp, err := goodClient.Doctor(ctx, &cartv1.DoctorRequest{}); err != nil || len(resp.Harnesses) == 0 {
+		t.Fatalf("expected Doctor to succeed with valid token, resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestAttachPTYBidirectionalStream(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(sockPath); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Start a vendor_login PTY using the built-in mock harness.
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "mock",
+		Rows:    24,
+		Cols:    80,
+	})
+	if err != nil || startResp.SessionId == "" {
+		t.Fatalf("StartPTY failed: resp=%+v err=%v", startResp, err)
+	}
+
+	stream, err := client.AttachPTY(ctx)
+	if err != nil {
+		t.Fatalf("AttachPTY: %v", err)
+	}
+	if err := stream.Send(&cartv1.PTYFrame{
+		SessionId: startResp.SessionId,
+		Resize:    &cartv1.PTYResize{Rows: 30, Cols: 100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out strings.Builder
+	exited := false
+	for {
+		frame, err := stream.Recv()
+		if err != nil {
+			break
+		}
+		out.Write(frame.Data)
+		if frame.Exited {
+			exited = true
+			break
+		}
+	}
+	if !exited || !strings.Contains(out.String(), "mock harness requires no login") {
+		t.Fatalf("unexpected PTY stream output: exited=%v out=%q", exited, out.String())
+	}
+}

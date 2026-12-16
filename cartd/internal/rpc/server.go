@@ -1,0 +1,621 @@
+package rpc
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/config"
+	"github.com/faultysegment/cart/cartd/internal/engine"
+	"github.com/faultysegment/cart/cartd/internal/plan"
+	"github.com/faultysegment/cart/cartd/internal/ptymgr"
+	"github.com/faultysegment/cart/cartd/internal/runner"
+	"github.com/faultysegment/cart/cartd/internal/store"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
+)
+
+// Deps bundles the core subsystems exposed through the gRPC CartService.
+type Deps struct {
+	Config       *config.Config
+	ConfigPath   string
+	Store        *store.Store
+	Orchestrator *engine.Orchestrator
+	Registry     *runner.Registry
+	PTYManager   *ptymgr.Manager
+}
+
+// Server implements cart.v1.CartService over transport-agnostic gRPC listeners.
+type Server struct {
+	cartv1.UnimplementedCartServiceServer
+	deps Deps
+	mu   sync.Mutex
+}
+
+// NewServer constructs a CartService gRPC server.
+func NewServer(deps Deps) *Server {
+	return &Server{deps: deps}
+}
+
+// ServeUnix listens on a local Unix domain socket with strict 0600 permissions.
+func (s *Server) ServeUnix(ctx context.Context, sockPath string) error {
+	if sockPath == "" {
+		return fmt.Errorf("socket path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return fmt.Errorf("mkdir socket dir: %w", err)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %q: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("chmod unix socket 0600: %w", err)
+	}
+	gs := grpc.NewServer()
+	cartv1.RegisterCartServiceServer(gs, s)
+
+	go func() {
+		<-ctx.Done()
+		gs.GracefulStop()
+		_ = os.Remove(sockPath)
+	}()
+	return gs.Serve(ln)
+}
+
+// ServeTLS listens on an explicitly configured TCP address with mandatory TLS and static bearer token auth.
+func (s *Server) ServeTLS(ctx context.Context, addr, certFile, keyFile, bearerToken string) error {
+	if addr == "" || certFile == "" || keyFile == "" || bearerToken == "" {
+		return fmt.Errorf("ServeTLS requires non-empty addr, certFile, keyFile, and bearerToken")
+	}
+	creds, err := credentials.NewServerTLSFromFile(certFile, keyFile)
+	if err != nil {
+		return fmt.Errorf("load server TLS credentials: %w", err)
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen tcp %q: %w", addr, err)
+	}
+	gs := grpc.NewServer(
+		grpc.Creds(creds),
+		grpc.UnaryInterceptor(unaryBearerInterceptor(bearerToken)),
+		grpc.StreamInterceptor(streamBearerInterceptor(bearerToken)),
+	)
+	cartv1.RegisterCartServiceServer(gs, s)
+
+	go func() {
+		<-ctx.Done()
+		gs.GracefulStop()
+	}()
+	return gs.Serve(ln)
+}
+
+func (s *Server) EvalPlan(_ context.Context, req *cartv1.EvalPlanRequest) (*cartv1.EvalPlanResponse, error) {
+	filename := req.GetFilename()
+	if filename == "" {
+		filename = "plan.star"
+	}
+	g, err := plan.Eval(filename, req.GetSource(), plan.DefaultEvalOptions())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	return &cartv1.EvalPlanResponse{
+		Graph:   graphToProto(g),
+		Preview: g.Preview(),
+	}, nil
+}
+
+func (s *Server) ApproveAndStartRun(ctx context.Context, req *cartv1.ApproveAndStartRunRequest) (*cartv1.ApproveAndStartRunResponse, error) {
+	filename := req.GetFilename()
+	if filename == "" {
+		filename = "plan.star"
+	}
+	g, err := plan.Eval(filename, req.GetSource(), plan.DefaultEvalOptions())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "eval plan: %v", err)
+	}
+	if req.GetExpectedDigest() != "" && req.GetExpectedDigest() != g.Digest {
+		return nil, status.Errorf(codes.FailedPrecondition, "plan digest mismatch: expected %s, got %s", req.GetExpectedDigest(), g.Digest)
+	}
+	runID, err := s.deps.Orchestrator.StartRun(ctx, req.GetRepoDir(), g, engine.StartOptions{
+		IncludeDirty: req.GetIncludeDirty(),
+		Revalidate:   req.GetRevalidate(),
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+	return &cartv1.ApproveAndStartRunResponse{
+		RunId:       runID,
+		GraphDigest: g.Digest,
+	}, nil
+}
+
+func (s *Server) GetRun(ctx context.Context, req *cartv1.GetRunRequest) (*cartv1.GetRunResponse, error) {
+	rs, err := s.deps.Orchestrator.GetRunState(ctx, req.GetRunId())
+	if err != nil {
+		return nil, status.Errorf(codes.NotFound, "%v", err)
+	}
+	nodes := make([]*cartv1.NodeState, 0, len(rs.Graph.Order))
+	for _, id := range rs.Graph.Order {
+		ns := rs.Nodes[id]
+		nodes = append(nodes, &cartv1.NodeState{
+			Id:                  ns.ID,
+			Kind:                nodeKindToProto(ns.Kind),
+			Status:              nodeStatusToProto(ns.Status),
+			Attempt:             int32(ns.Attempt),
+			RetriesLeft:         int32(ns.RetriesLeft),
+			AcceptedSnapshotSha: ns.AcceptedSnapshotSHA,
+			ExportedBranch:      ns.ExportedBranch,
+			LastError:           ns.LastError,
+			LastLogBlob:         ns.LastLogBlob,
+			Executor:            ns.Executor,
+		})
+	}
+	return &cartv1.GetRunResponse{
+		Summary: &cartv1.RunSummary{
+			RunId:       rs.RunID,
+			RepoDir:     rs.RepoDir,
+			GraphDigest: rs.Graph.Digest,
+			Status:      runStatusToProto(rs.Status),
+			FinalBranch: rs.FinalBranch,
+			CreatedAt:   rs.CreatedAt,
+		},
+		Graph: graphToProto(rs.Graph),
+		Nodes: nodes,
+	}, nil
+}
+
+func (s *Server) ListRuns(ctx context.Context, _ *cartv1.ListRunsRequest) (*cartv1.ListRunsResponse, error) {
+	runs, err := s.deps.Orchestrator.ListRuns(ctx)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	out := make([]*cartv1.RunSummary, 0, len(runs))
+	for _, r := range runs {
+		out = append(out, &cartv1.RunSummary{
+			RunId:       r.RunID,
+			RepoDir:     r.RepoDir,
+			GraphDigest: r.GraphDigest,
+			Status:      runStatusToProto(r.Status),
+			FinalBranch: r.FinalBranch,
+			CreatedAt:   r.CreatedAt,
+		})
+	}
+	return &cartv1.ListRunsResponse{Runs: out}, nil
+}
+
+func (s *Server) SubscribeRunEvents(req *cartv1.SubscribeRunEventsRequest, stream grpc.ServerStreamingServer[cartv1.RunEvent]) error {
+	ch, unsub, err := s.deps.Store.SubscribeEvents(stream.Context(), req.GetRunId(), req.GetFromSeq())
+	if err != nil {
+		return status.Errorf(codes.Internal, "%v", err)
+	}
+	defer unsub()
+
+	for {
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case ev, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			var decoded engine.Event
+			_ = json.Unmarshal(ev.Payload, &decoded)
+			if err := stream.Send(&cartv1.RunEvent{
+				Seq:         ev.Seq,
+				RunId:       ev.RunID,
+				Type:        string(decoded.Type),
+				Timestamp:   ev.Timestamp.UTC().Format(time.RFC3339Nano),
+				PayloadJson: ev.Payload,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *Server) GetBlob(_ context.Context, req *cartv1.GetBlobRequest) (*cartv1.GetBlobResponse, error) {
+	data, err := s.deps.Store.Blobs().Get(req.GetSha256())
+	if err != nil {
+		return nil, status.Errorf(codes.NotFound, "%v", err)
+	}
+	return &cartv1.GetBlobResponse{Data: data}, nil
+}
+
+func (s *Server) Doctor(ctx context.Context, _ *cartv1.DoctorRequest) (*cartv1.DoctorResponse, error) {
+	s.mu.Lock()
+	names := make([]string, 0, len(s.deps.Config.Harnesses))
+	for name := range s.deps.Config.Harnesses {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	s.mu.Unlock()
+
+	var out []*cartv1.HarnessStatus
+	for _, name := range names {
+		s.mu.Lock()
+		hcfg := s.deps.Config.Harnesses[name]
+		s.mu.Unlock()
+
+		st := runner.ReadinessStatus{Name: name, Binary: hcfg.Binary}
+		if adapter, err := s.deps.Registry.Get(name); err == nil {
+			st = adapter.CheckReady(ctx, hcfg.Binary)
+		} else {
+			st.Detail = err.Error()
+		}
+		out = append(out, &cartv1.HarnessStatus{
+			Name:           name,
+			Binary:         st.Binary,
+			Installed:      st.Installed,
+			Ready:          st.Ready,
+			RiskAcked:      hcfg.RiskAcked,
+			MaxConcurrency: int32(hcfg.MaxConcurrency),
+			Detail:         st.Detail,
+		})
+	}
+	return &cartv1.DoctorResponse{Harnesses: out}, nil
+}
+
+func (s *Server) AckHarnessRisk(_ context.Context, req *cartv1.AckHarnessRiskRequest) (*cartv1.AckHarnessRiskResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now().UTC()
+	if err := s.deps.Config.AckRisk(req.GetHarness(), now); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if s.deps.ConfigPath != "" {
+		if err := config.Save(s.deps.ConfigPath, s.deps.Config); err != nil {
+			return nil, status.Errorf(codes.Internal, "save config: %v", err)
+		}
+	}
+	return &cartv1.AckHarnessRiskResponse{
+		Harness: req.GetHarness(),
+		AckedAt: now.Format(time.RFC3339),
+	}, nil
+}
+
+func (s *Server) HumanAction(ctx context.Context, req *cartv1.HumanActionRequest) (*cartv1.HumanActionResponse, error) {
+	switch req.GetAction() {
+	case cartv1.HumanActionKind_HUMAN_ACTION_KIND_APPROVE_GATE:
+		if err := s.deps.Orchestrator.HandleHumanAction(ctx, req.GetRunId(), req.GetNodeId(), engine.HumanAction{
+			Kind: engine.ActionApproveGate,
+		}); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		return &cartv1.HumanActionResponse{Accepted: true, Detail: "gate approved"}, nil
+
+	case cartv1.HumanActionKind_HUMAN_ACTION_KIND_RETRY_WITH_HINT:
+		if err := s.deps.Orchestrator.HandleHumanAction(ctx, req.GetRunId(), req.GetNodeId(), engine.HumanAction{
+			Kind: engine.ActionRetryWithHint,
+			Hint: req.GetHint(),
+		}); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		return &cartv1.HumanActionResponse{Accepted: true, Detail: "retry scheduled"}, nil
+
+	case cartv1.HumanActionKind_HUMAN_ACTION_KIND_START_PTY_INTERVENTION:
+		wtDir, err := s.deps.Orchestrator.PreparePausedNodeWorktree(ctx, req.GetRunId(), req.GetNodeId())
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
+			Kind:    ptymgr.KindPausedNodeShell,
+			Command: []string{shell},
+			Dir:     wtDir,
+			RunID:   req.GetRunId(),
+			NodeID:  req.GetNodeId(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		return &cartv1.HumanActionResponse{Accepted: true, SessionId: sessID, Detail: wtDir}, nil
+
+	case cartv1.HumanActionKind_HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION:
+		info, err := s.deps.PTYManager.GetInfo(req.GetSessionId())
+		if err != nil {
+			return nil, status.Errorf(codes.NotFound, "%v", err)
+		}
+		if err := s.deps.Orchestrator.CompletePausedNodeByHand(ctx, info.RunID, info.NodeID, info.Dir); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		return &cartv1.HumanActionResponse{Accepted: true, Detail: "human snapshot verified and accepted"}, nil
+
+	case cartv1.HumanActionKind_HUMAN_ACTION_KIND_REJECT_TO_REPLAN:
+		if err := s.deps.Orchestrator.HandleHumanAction(ctx, req.GetRunId(), req.GetNodeId(), engine.HumanAction{
+			Kind: engine.ActionRejectToReplan,
+		}); err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		return &cartv1.HumanActionResponse{Accepted: true, Detail: "run stopped for replan"}, nil
+
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "unsupported human action %v", req.GetAction())
+	}
+}
+
+func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*cartv1.StartPTYResponse, error) {
+	rows, cols := uint16(req.GetRows()), uint16(req.GetCols())
+	switch req.GetKind() {
+	case cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN:
+		adapter, err := s.deps.Registry.Get(req.GetHarness())
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+		}
+		bin := req.GetHarness()
+		if hcfg, ok := s.deps.Config.Harnesses[req.GetHarness()]; ok && hcfg.Binary != "" {
+			bin = hcfg.Binary
+		}
+		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
+			Kind:    ptymgr.KindVendorLogin,
+			Command: adapter.LoginCommand(bin),
+			Dir:     req.GetRepoDir(),
+			Rows:    rows,
+			Cols:    cols,
+			Harness: req.GetHarness(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
+
+	case cartv1.PTYKind_PTY_KIND_PLANNING:
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		cmd := []string{shell}
+		if req.GetHarness() != "" {
+			if hcfg, ok := s.deps.Config.Harnesses[req.GetHarness()]; ok && hcfg.Binary != "" {
+				cmd = []string{hcfg.Binary}
+			}
+		}
+		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
+			Kind:    ptymgr.KindPlanning,
+			Command: cmd,
+			Dir:     req.GetRepoDir(),
+			Rows:    rows,
+			Cols:    cols,
+			Harness: req.GetHarness(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
+
+	case cartv1.PTYKind_PTY_KIND_PAUSED_NODE_SHELL:
+		wtDir, err := s.deps.Orchestrator.PreparePausedNodeWorktree(ctx, req.GetRunId(), req.GetNodeId())
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		}
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
+			Kind:    ptymgr.KindPausedNodeShell,
+			Command: []string{shell},
+			Dir:     wtDir,
+			Rows:    rows,
+			Cols:    cols,
+			RunID:   req.GetRunId(),
+			NodeID:  req.GetNodeId(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
+
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "unsupported PTY kind %v", req.GetKind())
+	}
+}
+
+func (s *Server) AttachPTY(stream grpc.BidiStreamingServer[cartv1.PTYFrame, cartv1.PTYFrame]) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	sessID := first.GetSessionId()
+	if sessID == "" {
+		return status.Error(codes.InvalidArgument, "first PTYFrame must set session_id")
+	}
+	if first.GetResize() != nil {
+		_ = s.deps.PTYManager.Resize(sessID, uint16(first.GetResize().GetRows()), uint16(first.GetResize().GetCols()))
+	}
+	if len(first.GetData()) > 0 {
+		_ = s.deps.PTYManager.WriteInput(sessID, first.GetData())
+	}
+
+	replay, live, detach, err := s.deps.PTYManager.Attach(sessID)
+	if err != nil {
+		return status.Errorf(codes.NotFound, "%v", err)
+	}
+	defer detach()
+
+	if len(replay) > 0 {
+		if err := stream.Send(&cartv1.PTYFrame{SessionId: sessID, Data: replay}); err != nil {
+			return err
+		}
+	}
+
+	// Read client stdin/resize frames concurrently.
+	recvDone := make(chan struct{})
+	go func() {
+		defer close(recvDone)
+		for {
+			frame, rerr := stream.Recv()
+			if rerr == io.EOF || rerr != nil {
+				return
+			}
+			if frame.GetResize() != nil {
+				_ = s.deps.PTYManager.Resize(sessID, uint16(frame.GetResize().GetRows()), uint16(frame.GetResize().GetCols()))
+			}
+			if len(frame.GetData()) > 0 {
+				_ = s.deps.PTYManager.WriteInput(sessID, frame.GetData())
+			}
+		}
+	}()
+
+	doneCh, _ := s.deps.PTYManager.Done(sessID)
+	for {
+		select {
+		case <-stream.Context().Done():
+			return nil
+		case chunk, ok := <-live:
+			if !ok {
+				code, _ := s.deps.PTYManager.Wait(sessID)
+				return stream.Send(&cartv1.PTYFrame{
+					SessionId: sessID,
+					Exited:    true,
+					ExitCode:  int32(code),
+				})
+			}
+			if err := stream.Send(&cartv1.PTYFrame{SessionId: sessID, Data: chunk}); err != nil {
+				return err
+			}
+		case <-doneCh:
+			// Drain any remaining buffered chunks then send exit frame.
+			for chunk := range live {
+				_ = stream.Send(&cartv1.PTYFrame{SessionId: sessID, Data: chunk})
+			}
+			code, _ := s.deps.PTYManager.Wait(sessID)
+			return stream.Send(&cartv1.PTYFrame{
+				SessionId: sessID,
+				Exited:    true,
+				ExitCode:  int32(code),
+			})
+		}
+	}
+}
+
+func (s *Server) CleanRun(ctx context.Context, req *cartv1.CleanRunRequest) (*cartv1.CleanRunResponse, error) {
+	if err := s.deps.Orchestrator.CleanRun(ctx, req.GetRunId(), req.GetRepoDir()); err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	return &cartv1.CleanRunResponse{Cleaned: true}, nil
+}
+
+func graphToProto(g *plan.GraphIR) *cartv1.GraphIR {
+	if g == nil {
+		return nil
+	}
+	nodes := make([]*cartv1.NodeSpec, 0, len(g.Order))
+	for _, id := range g.Order {
+		n := g.Nodes[id]
+		nodes = append(nodes, &cartv1.NodeSpec{
+			Id:           n.ID,
+			Kind:         nodeKindToProto(n.Kind),
+			BaseId:       n.BaseID,
+			ParentIds:    n.ParentIDs,
+			CandidateIds: n.CandidateIDs,
+			Goal:         n.Goal,
+			Prompt:       n.Prompt,
+			Inputs:       n.Inputs,
+			Inspect:      n.Inspect,
+			AllowWrite:   n.AllowWrite,
+			Executor:     n.Executor,
+			Oracle:       oracleToProto(n.Oracle),
+			Retries:      int32(n.Retries),
+		})
+	}
+	return &cartv1.GraphIR{
+		Digest:   g.Digest,
+		RootId:   g.RootID,
+		TargetId: g.TargetID,
+		Order:    g.Order,
+		Nodes:    nodes,
+	}
+}
+
+func oracleToProto(o *plan.OracleSpec) *cartv1.OracleSpec {
+	if o == nil {
+		return nil
+	}
+	children := make([]*cartv1.OracleSpec, 0, len(o.Children))
+	for i := range o.Children {
+		c := o.Children[i]
+		children = append(children, oracleToProto(&c))
+	}
+	return &cartv1.OracleSpec{
+		Kind:      string(o.Kind),
+		Command:   o.Command,
+		Hermetic:  o.Hermetic,
+		EnvVars:   o.EnvVars,
+		Toolchain: o.Toolchain,
+		Children:  children,
+	}
+}
+
+func nodeKindToProto(k plan.NodeKind) cartv1.NodeKind {
+	switch k {
+	case plan.KindNode:
+		return cartv1.NodeKind_NODE_KIND_NODE
+	case plan.KindJoin:
+		return cartv1.NodeKind_NODE_KIND_JOIN
+	case plan.KindMerge:
+		return cartv1.NodeKind_NODE_KIND_MERGE
+	case plan.KindGate:
+		return cartv1.NodeKind_NODE_KIND_GATE
+	default:
+		return cartv1.NodeKind_NODE_KIND_UNSPECIFIED
+	}
+}
+
+func nodeStatusToProto(s engine.NodeStatus) cartv1.NodeStatus {
+	switch s {
+	case engine.StatusPending:
+		return cartv1.NodeStatus_NODE_STATUS_PENDING
+	case engine.StatusRunning:
+		return cartv1.NodeStatus_NODE_STATUS_RUNNING
+	case engine.StatusVerifying:
+		return cartv1.NodeStatus_NODE_STATUS_VERIFYING
+	case engine.StatusRetrying:
+		return cartv1.NodeStatus_NODE_STATUS_RETRYING
+	case engine.StatusPassed:
+		return cartv1.NodeStatus_NODE_STATUS_PASSED
+	case engine.StatusAwaitingHuman:
+		return cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN
+	case engine.StatusPausedFailed:
+		return cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED
+	case engine.StatusPausedBlocked:
+		return cartv1.NodeStatus_NODE_STATUS_PAUSED_BLOCKED
+	case engine.StatusFailed:
+		return cartv1.NodeStatus_NODE_STATUS_FAILED
+	default:
+		return cartv1.NodeStatus_NODE_STATUS_UNSPECIFIED
+	}
+}
+
+func runStatusToProto(s engine.RunStatus) cartv1.RunStatus {
+	switch s {
+	case engine.RunRunning:
+		return cartv1.RunStatus_RUN_STATUS_RUNNING
+	case engine.RunPaused:
+		return cartv1.RunStatus_RUN_STATUS_PAUSED
+	case engine.RunCompleted:
+		return cartv1.RunStatus_RUN_STATUS_COMPLETED
+	case engine.RunStopped:
+		return cartv1.RunStatus_RUN_STATUS_STOPPED
+	case engine.RunFailed:
+		return cartv1.RunStatus_RUN_STATUS_FAILED
+	default:
+		return cartv1.RunStatus_RUN_STATUS_UNSPECIFIED
+	}
+}
