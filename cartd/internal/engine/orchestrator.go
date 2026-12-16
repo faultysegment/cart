@@ -1,0 +1,971 @@
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/faultysegment/cart/cartd/internal/config"
+	"github.com/faultysegment/cart/cartd/internal/plan"
+	"github.com/faultysegment/cart/cartd/internal/runner"
+	"github.com/faultysegment/cart/cartd/internal/snapshot"
+	"github.com/faultysegment/cart/cartd/internal/store"
+)
+
+type replayRecord struct {
+	SnapshotSHA string `json:"snapshot_sha"`
+}
+
+// Orchestrator bridges the pure Reduce state machine with Embedded NATS JetStream,
+// Git Snapshot worktrees, and the pluggable local Runner.
+type Orchestrator struct {
+	cfg      *config.Config
+	store    *store.Store
+	runner   runner.Runner
+	registry *runner.Registry
+	oracle   *runner.OracleExecutor
+
+	mu         sync.Mutex
+	runs       map[string]*RunState
+	snapStores map[string]*snapshot.Store
+	stopFuncs  []func()
+}
+
+// NewOrchestrator constructs an Orchestrator wired to cfg, store, runner, and harness registry.
+func NewOrchestrator(cfg *config.Config, st *store.Store, r runner.Runner, reg *runner.Registry) *Orchestrator {
+	return &Orchestrator{
+		cfg:        cfg,
+		store:      st,
+		runner:     r,
+		registry:   reg,
+		oracle:     runner.NewOracleExecutor(r, st),
+		runs:       make(map[string]*RunState),
+		snapStores: make(map[string]*snapshot.Store),
+	}
+}
+
+// StartWorkers launches JetStream WorkQueue consumers for every configured harness and join jobs.
+func (o *Orchestrator) StartWorkers(ctx context.Context) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	// Ensure a consumer exists for every configured harness, respecting per-harness max_concurrency.
+	names := make([]string, 0, len(o.cfg.Harnesses))
+	for name := range o.cfg.Harnesses {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		hName := name
+		maxConc := o.cfg.ConcurrencyFor(hName)
+		stop, err := o.store.ConsumeWork(
+			ctx,
+			"executor-"+sanitizeConsumer(hName),
+			"work.executor."+hName,
+			maxConc,
+			func(wctx context.Context, msg store.WorkMsg) error {
+				var cmd Command
+				if err := json.Unmarshal(msg.Payload, &cmd); err != nil {
+					return nil // drop malformed work
+				}
+				return o.executeNodeCommand(wctx, cmd)
+			},
+		)
+		if err != nil {
+			return fmt.Errorf("start worker for harness %q: %w", hName, err)
+		}
+		o.stopFuncs = append(o.stopFuncs, stop)
+	}
+
+	stopJoin, err := o.store.ConsumeWork(ctx, "join-workers", "work.join", 4, func(wctx context.Context, msg store.WorkMsg) error {
+		var cmd Command
+		if err := json.Unmarshal(msg.Payload, &cmd); err != nil {
+			return nil
+		}
+		return o.executeJoinCommand(wctx, cmd)
+	})
+	if err != nil {
+		return fmt.Errorf("start join worker: %w", err)
+	}
+	o.stopFuncs = append(o.stopFuncs, stopJoin)
+	return nil
+}
+
+// Stop shuts down all active JetStream work consumers cleanly.
+func (o *Orchestrator) Stop() {
+	o.mu.Lock()
+	stops := append([]func(){}, o.stopFuncs...)
+	o.stopFuncs = nil
+	o.mu.Unlock()
+	for _, fn := range stops {
+		fn()
+	}
+}
+
+// StartRun validates harness acknowledgments, captures root Snapshot, persists PlanFrozen,
+// and dispatches initial ready Nodes.
+func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan.GraphIR, opts StartOptions) (string, error) {
+	if graph == nil {
+		return "", fmt.Errorf("graph is nil")
+	}
+	// Fail fast before any side effects if any referenced harness is unacknowledged.
+	for _, id := range graph.Order {
+		n := graph.Nodes[id]
+		if n.Kind == plan.KindNode || n.Kind == plan.KindMerge {
+			if err := o.cfg.RequireAcked(n.Executor); err != nil {
+				return "", err
+			}
+			if _, err := o.registry.Get(n.Executor); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	snapStore, err := o.snapshotStoreFor(repoDir)
+	if err != nil {
+		return "", err
+	}
+	rootCommit, rootTree, err := snapStore.CaptureRoot(ctx, opts.IncludeDirty)
+	if err != nil {
+		return "", fmt.Errorf("capture root snapshot: %w", err)
+	}
+
+	runID := newRunID()
+	ev := Event{
+		Type:          EventPlanFrozen,
+		RunID:         runID,
+		RepoDir:       snapStore.UserRepoDir(),
+		Graph:         graph,
+		RootCommitSHA: rootCommit,
+		RootTreeSHA:   rootTree,
+		Revalidate:    opts.Revalidate,
+		Timestamp:     time.Now().UTC(),
+	}
+	if err := o.applyAndDispatch(ctx, runID, runID+":plan-frozen", ev); err != nil {
+		return "", err
+	}
+	return runID, nil
+}
+
+// RecoverRuns replays all persisted CART_RUNS from CART_EVENTS and re-dispatches
+// any in-flight Nodes that lacked a terminal event before daemon restart.
+func (o *Orchestrator) RecoverRuns(ctx context.Context) error {
+	metas, err := o.store.ListRunMeta(ctx)
+	if err != nil {
+		return err
+	}
+	for runID := range metas {
+		rs, err := o.replayRunFromStore(ctx, runID)
+		if err != nil {
+			continue
+		}
+		o.mu.Lock()
+		o.runs[runID] = rs
+		o.mu.Unlock()
+
+		if rs.Status != RunRunning {
+			continue
+		}
+		// Re-enqueue unfinished running/retrying nodes idempotently.
+		for _, id := range rs.Graph.Order {
+			ns := rs.Nodes[id]
+			if ns.Status != StatusRunning && ns.Status != StatusRetrying {
+				continue
+			}
+			nodeIR := rs.Graph.Nodes[id]
+			switch nodeIR.Kind {
+			case plan.KindNode, plan.KindMerge:
+				att := ns.Attempt
+				if att < 1 {
+					att = 1
+				}
+				_ = o.dispatchCommand(ctx, Command{
+					Kind:           CmdRunExecutor,
+					RunID:          runID,
+					NodeID:         id,
+					Attempt:        att,
+					Executor:       nodeIR.Executor,
+					FailureSummary: ns.LastError,
+				})
+			case plan.KindJoin:
+				_ = o.dispatchCommand(ctx, Command{
+					Kind:   CmdRunJoin,
+					RunID:  runID,
+					NodeID: id,
+				})
+			}
+		}
+	}
+	return nil
+}
+
+// SeedInterruptedRunForTest creates a durable run with PlanFrozen + AttemptStarted (no completion)
+// to verify crash recovery cleanly in tests.
+func (o *Orchestrator) SeedInterruptedRunForTest(ctx context.Context, repoDir string, graph *plan.GraphIR, nodeID string) (string, error) {
+	snapStore, err := o.snapshotStoreFor(repoDir)
+	if err != nil {
+		return "", err
+	}
+	rootCommit, rootTree, err := snapStore.CaptureRoot(ctx, false)
+	if err != nil {
+		return "", err
+	}
+	runID := newRunID()
+	now := time.Now().UTC()
+	ev1 := Event{
+		Type:          EventPlanFrozen,
+		RunID:         runID,
+		RepoDir:       snapStore.UserRepoDir(),
+		Graph:         graph,
+		RootCommitSHA: rootCommit,
+		RootTreeSHA:   rootTree,
+		Timestamp:     now,
+	}
+	raw1, _ := json.Marshal(ev1)
+	if _, err := o.store.AppendEvent(ctx, runID, runID+":plan-frozen", raw1); err != nil {
+		return "", err
+	}
+	ev2 := Event{
+		Type:      EventAttemptStarted,
+		RunID:     runID,
+		NodeID:    nodeID,
+		Attempt:   1,
+		Executor:  graph.Nodes[nodeID].Executor,
+		Timestamp: now,
+	}
+	raw2, _ := json.Marshal(ev2)
+	if _, err := o.store.AppendEvent(ctx, runID, runID+":"+nodeID+":1:started", raw2); err != nil {
+		return "", err
+	}
+	sum := RunSummary{
+		RunID:       runID,
+		RepoDir:     snapStore.UserRepoDir(),
+		GraphDigest: graph.Digest,
+		Status:      RunRunning,
+		CreatedAt:   now.Format(time.RFC3339),
+	}
+	rawSum, _ := json.Marshal(sum)
+	if err := o.store.PutRunMeta(ctx, runID, rawSum); err != nil {
+		return "", err
+	}
+	return runID, nil
+}
+
+// GetRunState returns the current RunState (replaying from JetStream if not yet cached in memory).
+func (o *Orchestrator) GetRunState(ctx context.Context, runID string) (*RunState, error) {
+	o.mu.Lock()
+	if rs, ok := o.runs[runID]; ok {
+		cp := cloneRunState(*rs)
+		o.mu.Unlock()
+		return &cp, nil
+	}
+	o.mu.Unlock()
+
+	rs, err := o.replayRunFromStore(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	o.mu.Lock()
+	o.runs[runID] = rs
+	cp := cloneRunState(*rs)
+	o.mu.Unlock()
+	return &cp, nil
+}
+
+// ListRuns returns summaries of all persisted runs.
+func (o *Orchestrator) ListRuns(ctx context.Context) ([]RunSummary, error) {
+	metas, err := o.store.ListRunMeta(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]RunSummary, 0, len(metas))
+	for _, raw := range metas {
+		var s RunSummary
+		if err := json.Unmarshal(raw, &s); err == nil {
+			out = append(out, s)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
+	return out, nil
+}
+
+// HandleHumanAction processes gate approvals, retry-with-hint, and reject-to-replan actions.
+func (o *Orchestrator) HandleHumanAction(ctx context.Context, runID, nodeID string, action HumanAction) error {
+	ev := Event{
+		Type:      EventHumanActed,
+		RunID:     runID,
+		NodeID:    nodeID,
+		Action:    action.Kind,
+		Hint:      action.Hint,
+		Timestamp: time.Now().UTC(),
+	}
+	msgID := fmt.Sprintf("%s:%s:human:%s:%d", runID, nodeID, action.Kind, time.Now().UnixNano())
+	return o.applyAndDispatch(ctx, runID, msgID, ev)
+}
+
+// PreparePausedNodeWorktree provisions a detached worktree for a paused node or gate so
+// the human can inspect/edit it in a workflow-scoped PTY shell.
+func (o *Orchestrator) PreparePausedNodeWorktree(ctx context.Context, runID, nodeID string) (string, error) {
+	rs, err := o.GetRunState(ctx, runID)
+	if err != nil {
+		return "", err
+	}
+	nodeIR, ok := rs.Graph.Nodes[nodeID]
+	if !ok {
+		return "", fmt.Errorf("unknown node %q in run %q", nodeID, runID)
+	}
+	ns := rs.Nodes[nodeID]
+	if ns.Status != StatusPausedFailed && ns.Status != StatusPausedBlocked && ns.Status != StatusAwaitingHuman {
+		return "", fmt.Errorf("node %q is in status %s (not paused/awaiting_human)", nodeID, ns.Status)
+	}
+	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
+	if err != nil {
+		return "", err
+	}
+	_, baseTree, err := resolveSnapshot(rs, nodeIR.BaseID)
+	if err != nil {
+		return "", err
+	}
+	orphan, err := snapStore.CreateOrphanBase(ctx, baseTree)
+	if err != nil {
+		return "", err
+	}
+	wtDir := filepath.Join(o.cfg.StateDir, "interventions", fmt.Sprintf("%s-%s-%d", runID, nodeID, time.Now().UnixNano()))
+	if err := snapStore.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
+		return "", err
+	}
+	return wtDir, nil
+}
+
+// CompletePausedNodeByHand captures a human-edited worktree, enforces allow_write + external Oracle
+// (for node/merge) or records an explicit human-authored gate commit (for gate), exports the step
+// branch, and resumes the frozen graph.
+func (o *Orchestrator) CompletePausedNodeByHand(ctx context.Context, runID, nodeID, wtDir string) error {
+	rs, err := o.GetRunState(ctx, runID)
+	if err != nil {
+		return err
+	}
+	nodeIR, ok := rs.Graph.Nodes[nodeID]
+	if !ok {
+		return fmt.Errorf("unknown node %q", nodeID)
+	}
+	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = snapStore.RemoveWorktree(ctx, wtDir) }()
+
+	baseCommit, baseTree, err := resolveSnapshot(rs, nodeIR.BaseID)
+	if err != nil {
+		return err
+	}
+	candTree, err := snapStore.CaptureWorkspace(ctx, wtDir)
+	if err != nil {
+		return fmt.Errorf("capture human worktree: %w", err)
+	}
+
+	if nodeIR.Kind == plan.KindGate {
+		commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, runID, nodeID, []string{baseCommit}, candTree, "human:gate", "human gate approved with edits: "+nodeID)
+		if err != nil {
+			return err
+		}
+		return o.applyAndDispatch(ctx, runID, fmt.Sprintf("%s:%s:accepted:human", runID, nodeID), Event{
+			Type:        EventNodeAccepted,
+			RunID:       runID,
+			NodeID:      nodeID,
+			SnapshotSHA: candTree,
+			CommitSHA:   commitSHA,
+			Branch:      branch,
+			Author:      "human",
+			Timestamp:   time.Now().UTC(),
+		})
+	}
+
+	// For node/merge: enforce the exact same allow_write + external Oracle as automated attempts.
+	rep, err := snapStore.VerifyBoundaries(ctx, baseTree, candTree, nodeIR.AllowWrite)
+	if err != nil {
+		return err
+	}
+	if !rep.Passed {
+		return fmt.Errorf("human edit violated allow_write: %s", strings.Join(rep.Violations, "; "))
+	}
+
+	oracleOutcome, err := o.runOracleInCleanWorktree(ctx, snapStore, runID, nodeID, "human", candTree, *nodeIR.Oracle, rs.Revalidate)
+	if err != nil {
+		return err
+	}
+	if !oracleOutcome.Passed {
+		return fmt.Errorf("human edit failed oracle: %s", oracleOutcome.Summary)
+	}
+
+	parents := parentCommitsForNode(rs, nodeIR)
+	commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, runID, nodeID, parents, candTree, "human:intervention", "human completed node "+nodeID)
+	if err != nil {
+		return err
+	}
+	o.recordReplay(ctx, baseTree, nodeIR, candTree)
+	return o.applyAndDispatch(ctx, runID, fmt.Sprintf("%s:%s:accepted:human", runID, nodeID), Event{
+		Type:        EventNodeAccepted,
+		RunID:       runID,
+		NodeID:      nodeID,
+		SnapshotSHA: candTree,
+		CommitSHA:   commitSHA,
+		Branch:      branch,
+		Author:      "human",
+		Timestamp:   time.Now().UTC(),
+	})
+}
+
+// CleanRun removes exported Git branches for runID from repoDir.
+func (o *Orchestrator) CleanRun(ctx context.Context, runID, repoDir string) error {
+	if repoDir == "" {
+		if rs, err := o.GetRunState(ctx, runID); err == nil {
+			repoDir = rs.RepoDir
+		}
+	}
+	if repoDir == "" {
+		return fmt.Errorf("repo_dir unknown for run %q", runID)
+	}
+	snapStore, err := o.snapshotStoreFor(repoDir)
+	if err != nil {
+		return err
+	}
+	return snapStore.CleanRunBranches(ctx, runID)
+}
+
+func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) error {
+	rs, err := o.GetRunState(ctx, cmd.RunID)
+	if err != nil {
+		return err
+	}
+	if rs.Status == RunStopped || rs.Status == RunCompleted {
+		return nil
+	}
+	nodeIR, ok := rs.Graph.Nodes[cmd.NodeID]
+	if !ok {
+		return nil
+	}
+	ns := rs.Nodes[cmd.NodeID]
+	if ns.Status == StatusPassed || ns.Status == StatusPausedFailed || ns.Status == StatusPausedBlocked {
+		return nil
+	}
+
+	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
+	if err != nil {
+		return err
+	}
+	_, baseTree, err := resolveSnapshot(rs, nodeIR.BaseID)
+	if err != nil {
+		return err
+	}
+
+	// Prefix replay check: skip Executor completely if an identical step was previously accepted.
+	if !rs.Revalidate && cmd.Attempt == 1 && cmd.HumanHint == "" {
+		if replayedTree, ok := o.lookupReplay(ctx, baseTree, nodeIR); ok {
+			parents := parentCommitsForNode(rs, nodeIR)
+			commitSHA, branch, recErr := snapStore.RecordAcceptedStep(ctx, cmd.RunID, cmd.NodeID, parents, replayedTree, "cart:replay", "replayed "+cmd.NodeID)
+			if recErr == nil {
+				return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:accepted:replay", cmd.RunID, cmd.NodeID), Event{
+					Type:        EventNodeAccepted,
+					RunID:       cmd.RunID,
+					NodeID:      cmd.NodeID,
+					SnapshotSHA: replayedTree,
+					CommitSHA:   commitSHA,
+					Branch:      branch,
+					Author:      "replay",
+					Timestamp:   time.Now().UTC(),
+				})
+			}
+		}
+	}
+
+	_ = o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:started", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+		Type:      EventAttemptStarted,
+		RunID:     cmd.RunID,
+		NodeID:    cmd.NodeID,
+		Attempt:   cmd.Attempt,
+		Executor:  nodeIR.Executor,
+		Timestamp: time.Now().UTC(),
+	})
+
+	orphan, err := snapStore.CreateOrphanBase(ctx, baseTree)
+	if err != nil {
+		return err
+	}
+	attemptRoot := filepath.Join(o.cfg.StateDir, "attempts", fmt.Sprintf("%s-%s-%d-%d", cmd.RunID, cmd.NodeID, cmd.Attempt, time.Now().UnixNano()))
+	wtDir := filepath.Join(attemptRoot, "workspace")
+	defer func() {
+		_ = snapStore.RemoveWorktree(ctx, wtDir)
+		_ = os.RemoveAll(attemptRoot)
+	}()
+
+	if err := snapStore.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
+		return err
+	}
+
+	// For merge nodes, write read-only candidate diffs into sibling directory.
+	var diffDir string
+	if nodeIR.Kind == plan.KindMerge {
+		diffDir = filepath.Join(attemptRoot, "candidates")
+		cands := make(map[string]string, len(nodeIR.CandidateIDs))
+		for _, cid := range nodeIR.CandidateIDs {
+			_, cTree, cErr := resolveSnapshot(rs, cid)
+			if cErr != nil {
+				return cErr
+			}
+			cands[cid] = cTree
+		}
+		if err := snapStore.WriteMergeCandidateDiffs(ctx, diffDir, baseTree, cands); err != nil {
+			return err
+		}
+	}
+
+	adapter, err := o.registry.Get(nodeIR.Executor)
+	if err != nil {
+		return err
+	}
+	bin := nodeIR.Executor
+	if hcfg, ok := o.cfg.Harnesses[nodeIR.Executor]; ok && hcfg.Binary != "" {
+		bin = hcfg.Binary
+	}
+	prompt := buildManagedPrompt(nodeIR, cmd.Attempt, cmd.FailureSummary, cmd.HumanHint, diffDir)
+	execCmd := adapter.BuildExecCommand(bin, prompt, wtDir)
+
+	procRes, runErr := o.runner.Run(ctx, runner.ProcessRequest{
+		Command: execCmd,
+		Dir:     wtDir,
+		Timeout: 15 * time.Minute,
+	})
+	var outBytes []byte
+	if procRes != nil {
+		outBytes = procRes.Output
+	}
+	logBlob, _ := o.store.Blobs().Put(outBytes)
+
+	if reason, blocked := runner.DetectBlockedReason(outBytes); blocked {
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:blocked", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventAttemptBlocked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Summary:   reason,
+			LogBlob:   logBlob,
+			Timestamp: time.Now().UTC(),
+		})
+	}
+	if runErr != nil {
+		summary := runner.FormatOracleFailure(strings.Join(execCmd, " "), 1, outBytes, cmd.HumanHint, runner.DefaultSummaryMaxBytes)
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventBoundaryChecked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Passed:    false,
+			Summary:   summary,
+			LogBlob:   logBlob,
+			Timestamp: time.Now().UTC(),
+		})
+	}
+
+	candTree, err := snapStore.CaptureWorkspace(ctx, wtDir)
+	if err != nil {
+		return err
+	}
+	_ = o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:captured", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+		Type:        EventCandidateCaptured,
+		RunID:       cmd.RunID,
+		NodeID:      cmd.NodeID,
+		Attempt:     cmd.Attempt,
+		SnapshotSHA: candTree,
+		LogBlob:     logBlob,
+		Timestamp:   time.Now().UTC(),
+	})
+
+	// Formal host-side allow_write & symlink check BEFORE Oracle.
+	rep, err := snapStore.VerifyBoundaries(ctx, baseTree, candTree, nodeIR.AllowWrite)
+	if err != nil {
+		return err
+	}
+	if !rep.Passed {
+		summary := runner.FormatBoundaryFailure(rep.Violations, runner.DefaultSummaryMaxBytes)
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventBoundaryChecked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Passed:    false,
+			Summary:   summary,
+			LogBlob:   logBlob,
+			Timestamp: time.Now().UTC(),
+		})
+	}
+	_ = o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+		Type:      EventBoundaryChecked,
+		RunID:     cmd.RunID,
+		NodeID:    cmd.NodeID,
+		Attempt:   cmd.Attempt,
+		Passed:    true,
+		Timestamp: time.Now().UTC(),
+	})
+
+	// External Oracle in a separate clean worktree.
+	oracleOutcome, err := o.runOracleInCleanWorktree(ctx, snapStore, cmd.RunID, cmd.NodeID, fmt.Sprintf("%d", cmd.Attempt), candTree, *nodeIR.Oracle, rs.Revalidate)
+	if err != nil {
+		return err
+	}
+	if !oracleOutcome.Passed {
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:oracle", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventOracleChecked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Passed:    false,
+			CacheHit:  oracleOutcome.CacheHit,
+			Summary:   oracleOutcome.Summary,
+			LogBlob:   oracleOutcome.OutputBlob,
+			Timestamp: time.Now().UTC(),
+		})
+	}
+	_ = o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:oracle", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+		Type:      EventOracleChecked,
+		RunID:     cmd.RunID,
+		NodeID:    cmd.NodeID,
+		Attempt:   cmd.Attempt,
+		Passed:    true,
+		CacheHit:  oracleOutcome.CacheHit,
+		LogBlob:   oracleOutcome.OutputBlob,
+		Timestamp: time.Now().UTC(),
+	})
+
+	parents := parentCommitsForNode(rs, nodeIR)
+	commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, cmd.RunID, cmd.NodeID, parents, candTree, "executor:"+nodeIR.Executor, "step "+cmd.NodeID)
+	if err != nil {
+		return err
+	}
+	o.recordReplay(ctx, baseTree, nodeIR, candTree)
+	return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:accepted", cmd.RunID, cmd.NodeID), Event{
+		Type:        EventNodeAccepted,
+		RunID:       cmd.RunID,
+		NodeID:      cmd.NodeID,
+		SnapshotSHA: candTree,
+		CommitSHA:   commitSHA,
+		Branch:      branch,
+		Author:      "executor:" + nodeIR.Executor,
+		Timestamp:   time.Now().UTC(),
+	})
+}
+
+func (o *Orchestrator) executeJoinCommand(ctx context.Context, cmd Command) error {
+	rs, err := o.GetRunState(ctx, cmd.RunID)
+	if err != nil {
+		return err
+	}
+	if rs.Nodes[cmd.NodeID].Status == StatusPassed {
+		return nil
+	}
+	nodeIR := rs.Graph.Nodes[cmd.NodeID]
+	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
+	if err != nil {
+		return err
+	}
+	_, lcaTree, err := resolveSnapshot(rs, nodeIR.LCAID)
+	if err != nil {
+		return err
+	}
+	parentCommits := make([]string, 0, len(nodeIR.ParentIDs))
+	branchTrees := make([]string, 0, len(nodeIR.ParentIDs))
+	for _, pid := range nodeIR.ParentIDs {
+		pc, pt, err := resolveSnapshot(rs, pid)
+		if err != nil {
+			return err
+		}
+		parentCommits = append(parentCommits, pc)
+		branchTrees = append(branchTrees, pt)
+	}
+	joinedTree, err := snapStore.JoinTrees(ctx, lcaTree, branchTrees)
+	if err != nil {
+		return err
+	}
+	commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, cmd.RunID, cmd.NodeID, parentCommits, joinedTree, "cart:join", "join "+strings.Join(nodeIR.ParentIDs, ", "))
+	if err != nil {
+		return err
+	}
+	return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:accepted", cmd.RunID, cmd.NodeID), Event{
+		Type:        EventNodeAccepted,
+		RunID:       cmd.RunID,
+		NodeID:      cmd.NodeID,
+		SnapshotSHA: joinedTree,
+		CommitSHA:   commitSHA,
+		Branch:      branch,
+		Author:      "cart:join",
+		Timestamp:   time.Now().UTC(),
+	})
+}
+
+func (o *Orchestrator) executeAcceptGateCommand(ctx context.Context, cmd Command) error {
+	rs, err := o.GetRunState(ctx, cmd.RunID)
+	if err != nil {
+		return err
+	}
+	nodeIR := rs.Graph.Nodes[cmd.NodeID]
+	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
+	if err != nil {
+		return err
+	}
+	baseCommit, baseTree, err := resolveSnapshot(rs, nodeIR.BaseID)
+	if err != nil {
+		return err
+	}
+	commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, cmd.RunID, cmd.NodeID, []string{baseCommit}, baseTree, "human:gate", "gate approved: "+cmd.NodeID)
+	if err != nil {
+		return err
+	}
+	return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:accepted", cmd.RunID, cmd.NodeID), Event{
+		Type:        EventNodeAccepted,
+		RunID:       cmd.RunID,
+		NodeID:      cmd.NodeID,
+		SnapshotSHA: baseTree,
+		CommitSHA:   commitSHA,
+		Branch:      branch,
+		Author:      "human",
+		Timestamp:   time.Now().UTC(),
+	})
+}
+
+func (o *Orchestrator) runOracleInCleanWorktree(
+	ctx context.Context,
+	snapStore *snapshot.Store,
+	runID, nodeID, tag, candTree string,
+	spec plan.OracleSpec,
+	revalidate bool,
+) (*runner.OracleOutcome, error) {
+	orphan, err := snapStore.CreateOrphanBase(ctx, candTree)
+	if err != nil {
+		return nil, err
+	}
+	wtDir := filepath.Join(o.cfg.StateDir, "oracle", fmt.Sprintf("%s-%s-%s-%d", runID, nodeID, tag, time.Now().UnixNano()))
+	if err := snapStore.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
+		return nil, err
+	}
+	defer func() { _ = snapStore.RemoveWorktree(ctx, wtDir) }()
+	return o.oracle.Evaluate(ctx, wtDir, candTree, spec, revalidate)
+}
+
+func (o *Orchestrator) applyAndDispatch(ctx context.Context, runID, msgID string, ev Event) error {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	if _, err := o.store.AppendEvent(ctx, runID, msgID, raw); err != nil {
+		return err
+	}
+
+	o.mu.Lock()
+	var cur RunState
+	if existing, ok := o.runs[runID]; ok {
+		cur = *existing
+	}
+	next, cmds := Reduce(cur, ev)
+	o.runs[runID] = &next
+	summary := RunSummary{
+		RunID:       next.RunID,
+		RepoDir:     next.RepoDir,
+		Status:      next.Status,
+		FinalBranch: next.FinalBranch,
+		CreatedAt:   next.CreatedAt,
+	}
+	if next.Graph != nil {
+		summary.GraphDigest = next.Graph.Digest
+	}
+	o.mu.Unlock()
+
+	if rawSum, err := json.Marshal(summary); err == nil {
+		_ = o.store.PutRunMeta(ctx, runID, rawSum)
+	}
+
+	for _, cmd := range cmds {
+		if err := o.dispatchCommand(ctx, cmd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *Orchestrator) dispatchCommand(ctx context.Context, cmd Command) error {
+	switch cmd.Kind {
+	case CmdAcceptGate:
+		return o.executeAcceptGateCommand(ctx, cmd)
+	case CmdRunJoin:
+		raw, err := json.Marshal(cmd)
+		if err != nil {
+			return err
+		}
+		return o.store.EnqueueWork(ctx, "work.join", fmt.Sprintf("%s:%s:join", cmd.RunID, cmd.NodeID), raw)
+	case CmdRunExecutor:
+		raw, err := json.Marshal(cmd)
+		if err != nil {
+			return err
+		}
+		msgID := fmt.Sprintf("%s:%s:%d:exec", cmd.RunID, cmd.NodeID, cmd.Attempt)
+		return o.store.EnqueueWork(ctx, "work.executor."+cmd.Executor, msgID, raw)
+	}
+	return nil
+}
+
+func (o *Orchestrator) replayRunFromStore(ctx context.Context, runID string) (*RunState, error) {
+	evs, err := o.store.ReadEvents(ctx, runID, 1)
+	if err != nil {
+		return nil, err
+	}
+	if len(evs) == 0 {
+		return nil, fmt.Errorf("run %q not found", runID)
+	}
+	var state RunState
+	for _, se := range evs {
+		var ev Event
+		if err := json.Unmarshal(se.Payload, &ev); err != nil {
+			return nil, fmt.Errorf("decode event seq %d: %w", se.Seq, err)
+		}
+		state, _ = Reduce(state, ev)
+	}
+	return &state, nil
+}
+
+func (o *Orchestrator) snapshotStoreFor(repoDir string) (*snapshot.Store, error) {
+	absRepo, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if st, ok := o.snapStores[absRepo]; ok {
+		return st, nil
+	}
+	sum := sha256.Sum256([]byte(absRepo))
+	bareDir := filepath.Join(o.cfg.StateDir, "repos", hex.EncodeToString(sum[:8])+".git")
+	st, err := snapshot.Open(bareDir, absRepo)
+	if err != nil {
+		return nil, err
+	}
+	o.snapStores[absRepo] = st
+	return st, nil
+}
+
+func resolveSnapshot(rs *RunState, snapID string) (commitSHA, treeSHA string, err error) {
+	if snapID == rs.Graph.RootID {
+		return rs.RootCommitSHA, rs.RootTreeSHA, nil
+	}
+	ns, ok := rs.Nodes[snapID]
+	if !ok {
+		return "", "", fmt.Errorf("unknown snapshot %q", snapID)
+	}
+	if ns.AcceptedSnapshotSHA == "" {
+		return "", "", fmt.Errorf("snapshot %q has not been accepted yet", snapID)
+	}
+	return ns.AcceptedCommitSHA, ns.AcceptedSnapshotSHA, nil
+}
+
+func parentCommitsForNode(rs *RunState, nodeIR plan.NodeIR) []string {
+	var parents []string
+	seen := make(map[string]bool)
+	add := func(id string) {
+		c, _, err := resolveSnapshot(rs, id)
+		if err != nil || c == "" || seen[c] {
+			return
+		}
+		seen[c] = true
+		parents = append(parents, c)
+	}
+	if nodeIR.Kind == plan.KindMerge {
+		for _, cid := range nodeIR.CandidateIDs {
+			add(cid)
+		}
+	} else {
+		add(nodeIR.BaseID)
+	}
+	return parents
+}
+
+func replayKey(baseTree string, nodeIR plan.NodeIR) string {
+	type keyData struct {
+		BaseTree   string           `json:"base_tree"`
+		NodeID     string           `json:"node_id"`
+		Goal       string           `json:"goal"`
+		Inputs     []string         `json:"inputs"`
+		AllowWrite []string         `json:"allow_write"`
+		Executor   string           `json:"executor"`
+		Oracle     *plan.OracleSpec `json:"oracle"`
+	}
+	raw, _ := json.Marshal(keyData{
+		BaseTree:   baseTree,
+		NodeID:     nodeIR.ID,
+		Goal:       nodeIR.Goal,
+		Inputs:     nodeIR.Inputs,
+		AllowWrite: nodeIR.AllowWrite,
+		Executor:   nodeIR.Executor,
+		Oracle:     nodeIR.Oracle,
+	})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (o *Orchestrator) lookupReplay(ctx context.Context, baseTree string, nodeIR plan.NodeIR) (string, bool) {
+	raw, ok, err := o.store.GetReplayIndex(ctx, replayKey(baseTree, nodeIR))
+	if err != nil || !ok {
+		return "", false
+	}
+	var rec replayRecord
+	if err := json.Unmarshal(raw, &rec); err != nil || rec.SnapshotSHA == "" {
+		return "", false
+	}
+	return rec.SnapshotSHA, true
+}
+
+func (o *Orchestrator) recordReplay(ctx context.Context, baseTree string, nodeIR plan.NodeIR, acceptedTree string) {
+	raw, err := json.Marshal(replayRecord{SnapshotSHA: acceptedTree})
+	if err == nil {
+		_ = o.store.PutReplayIndex(ctx, replayKey(baseTree, nodeIR), raw)
+	}
+}
+
+func buildManagedPrompt(n plan.NodeIR, attempt int, failureSummary, humanHint, diffDir string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Node: %s (attempt %d)\n", n.ID, attempt)
+	fmt.Fprintf(&b, "Goal: %s\n", n.Goal)
+	if len(n.Inputs) > 0 {
+		fmt.Fprintf(&b, "Focus inputs: %s\n", strings.Join(n.Inputs, ", "))
+	}
+	fmt.Fprintf(&b, "Allowed write boundaries (strictly enforced): %s\n", strings.Join(n.AllowWrite, ", "))
+	if diffDir != "" {
+		fmt.Fprintf(&b, "Read-only candidate diffs directory: %s\n", diffDir)
+	}
+	if failureSummary != "" {
+		fmt.Fprintf(&b, "\nPrevious attempt failed:\n%s\n", failureSummary)
+	}
+	if humanHint != "" {
+		fmt.Fprintf(&b, "\nHuman hint:\n%s\n", humanHint)
+	}
+	fmt.Fprintf(&b, "\nIf this task cannot be satisfied within allow_write, print a line starting with %s explaining why.\n", runner.BlockedMarker)
+	return b.String()
+}
+
+func newRunID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("run-%s-%s", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(b[:]))
+}
+
+func sanitizeConsumer(s string) string {
+	r := strings.NewReplacer(".", "_", "/", "_", " ", "_")
+	return r.Replace(s)
+}
