@@ -280,7 +280,7 @@ func cmdAnalyze(ctx context.Context, args []string) {
 	targetRepo := resolveRepoDir(*repoDir)
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	targetSpec := strings.TrimSpace(*specPath)
-	if targetSpec == "" {
+	if targetSpec == "" && os.Getenv("CART_REMOTE") == "" {
 		targetSpec = plan.GenerateSpecPath(targetRepo, prompt, time.Now())
 	}
 	harness, err := resolveInteractiveHarness(ctx, client, *harnessFlag)

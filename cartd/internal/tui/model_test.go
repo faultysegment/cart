@@ -1311,6 +1311,18 @@ func TestModelAnalyzeAutoSpecPathLivePreviewLockAndClearFallback(t *testing.T) {
 		t.Fatalf("expected live-updated spec path, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
 	}
 
+	// Clearing Field 0 back to empty reverts Field 1 to the slugless dated path while auto mode is active.
+	_, _ = m.Update(keyMsg("ctrl+u"))
+	if !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-spec.md" {
+		t.Fatalf("expected clearing Field 0 to revert to slugless path, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
+	}
+
+	// Pasting into Field 0 also live-updates Field 1.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("OAuth PKCE"), Paste: true})
+	if !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-oauth-pkce-spec.md" {
+		t.Fatalf("expected pasted Field 0 input to live-update spec path, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
+	}
+
 	// Navigating in Field 1 without editing preserves auto mode.
 	_, _ = m.Update(keyMsg("tab"))
 	_, _ = m.Update(keyMsg("left"))
@@ -1558,10 +1570,14 @@ func TestModelPlanInSessionSpecHandoffAndFailedLoadPreservation(t *testing.T) {
 		t.Fatalf("failed spec load overwrote lastSessionSpecPath: got %q, want %q", m.lastSessionSpecPath, validSpecRel)
 	}
 
-	// Whitespace-only content without error also must NOT overwrite lastSessionSpecPath.
+	// Whitespace-only content or blank specPath without error also must NOT overwrite lastSessionSpecPath.
 	_, _ = m.Update(specLoadedMsg{specPath: "docs/cart/2026-12-16-empty-spec.md", content: "  \n\t "})
 	if m.lastSessionSpecPath != validSpecRel {
 		t.Fatalf("empty spec load overwrote lastSessionSpecPath: got %q, want %q", m.lastSessionSpecPath, validSpecRel)
+	}
+	_, _ = m.Update(specLoadedMsg{specPath: "   ", content: "# Non-empty content with blank path\n"})
+	if m.lastSessionSpecPath != validSpecRel {
+		t.Fatalf("blank specPath load overwrote lastSessionSpecPath: got %q, want %q", m.lastSessionSpecPath, validSpecRel)
 	}
 	_, _ = m.Update(keyMsg("esc"))
 
@@ -1612,6 +1628,14 @@ func TestResolveAndLoadSpecPathDefaults(t *testing.T) {
 	wantFull := filepath.Join(repo, filepath.FromSlash(plan.DefaultSpecFallback))
 	if got := resolveSpecPath(repo, ""); got != wantFull {
 		t.Fatalf("resolveSpecPath(%q, \"\") = %q, want %q", repo, got, wantFull)
+	}
+	wantNested := filepath.Join(repo, filepath.FromSlash("docs/cart/2026-12-16-topic-spec.md"))
+	if got := resolveSpecPath(repo, "docs/cart/2026-12-16-topic-spec.md"); got != wantNested {
+		t.Fatalf("resolveSpecPath nested = %q, want %q", got, wantNested)
+	}
+	absSpec := filepath.Join(t.TempDir(), "abs-spec.md")
+	if got := resolveSpecPath(repo, absSpec); got != absSpec {
+		t.Fatalf("resolveSpecPath absolute = %q, want %q", got, absSpec)
 	}
 	if err := os.MkdirAll(filepath.Dir(wantFull), 0o755); err != nil {
 		t.Fatal(err)

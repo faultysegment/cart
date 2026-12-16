@@ -353,8 +353,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.specReviewContent = msg.content
 			m.specReviewErr = ""
-			if strings.TrimSpace(msg.content) != "" {
-				m.lastSessionSpecPath = msg.specPath
+			if strings.TrimSpace(msg.content) != "" && strings.TrimSpace(msg.specPath) != "" {
+				m.lastSessionSpecPath = strings.TrimSpace(msg.specPath)
 			}
 		}
 		return m, nil
@@ -1152,6 +1152,7 @@ func (m *Model) openPlanModal(specPath string) {
 	m.textInput.SetValue("")
 	m.specPathInput.Placeholder = "Optional spec file (e.g. docs/cart/YYYY-MM-DD-topic-spec.md)"
 	m.specPathInput.SetValue(specPath)
+	m.specPathInput.CursorEnd()
 	m.planPathInput.Placeholder = "plan.star"
 	m.planPathInput.SetValue(m.cfg.PlanPath)
 	m.refreshPlannerHarnessChoices()
