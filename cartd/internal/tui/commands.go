@@ -13,6 +13,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 )
@@ -147,7 +148,7 @@ func loadSpecFileCmd(repoDir, specPath string) tea.Cmd {
 	return func() tea.Msg {
 		specPath = strings.TrimSpace(specPath)
 		if specPath == "" {
-			specPath = "spec.md"
+			specPath = plan.DefaultSpecFallback
 		}
 		fullPath := resolveSpecPath(repoDir, specPath)
 		fi, err := os.Stat(fullPath)
@@ -364,10 +365,11 @@ func runLocalGitDiff(repoDir, branch string) string {
 }
 
 func resolveRepoPath(repoDir, path string) string {
-	if filepath.IsAbs(path) || repoDir == "" {
-		return path
+	osPath := filepath.FromSlash(path)
+	if filepath.IsAbs(osPath) || repoDir == "" {
+		return osPath
 	}
-	return filepath.Join(repoDir, path)
+	return filepath.Join(repoDir, osPath)
 }
 
 func resolvePlanPath(repoDir, planPath string) string {
@@ -381,7 +383,7 @@ func resolvePlanPath(repoDir, planPath string) string {
 func resolveSpecPath(repoDir, specPath string) string {
 	specPath = strings.TrimSpace(specPath)
 	if specPath == "" {
-		specPath = "spec.md"
+		specPath = plan.DefaultSpecFallback
 	}
 	return resolveRepoPath(repoDir, specPath)
 }

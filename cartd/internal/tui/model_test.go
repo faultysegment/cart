@@ -9,10 +9,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -232,8 +234,18 @@ func keyMsg(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyLeft}
 	case "right":
 		return tea.KeyMsg{Type: tea.KeyRight}
+	case "backspace":
+		return tea.KeyMsg{Type: tea.KeyBackspace}
+	case "ctrl+u":
+		return tea.KeyMsg{Type: tea.KeyCtrlU}
 	default:
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
+	}
+}
+
+func typeString(m *Model, s string) {
+	for _, r := range s {
+		_, _ = m.Update(keyMsg(string(r)))
 	}
 }
 
@@ -806,11 +818,12 @@ func TestModelAnalyzeWorkflowSpecReviewAndHandoffToPlan(t *testing.T) {
 	fe := &fakeExecFactory{}
 	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
 	m.exec = fe
+	m.nowFn = func() time.Time { return time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC) }
 	drainCmd(m, m.Init())
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
 
-	if m.cfg.SpecPath != "spec.md" {
-		t.Fatalf("expected default cfg.SpecPath='spec.md', got %q", m.cfg.SpecPath)
+	if m.cfg.SpecPath != "" {
+		t.Fatalf("expected default cfg.SpecPath='', got %q", m.cfg.SpecPath)
 	}
 	mainView := m.View()
 	if !strings.Contains(mainView, "s:Spec") {
@@ -820,13 +833,13 @@ func TestModelAnalyzeWorkflowSpecReviewAndHandoffToPlan(t *testing.T) {
 		t.Fatalf("expected idle status banner to mention 's', got:\n%s", mainView)
 	}
 
-	// 1) Press 's' -> ModalAnalyze pre-filled with cfg.SpecPath ("spec.md").
+	// 1) Press 's' -> ModalAnalyze pre-filled with auto-generated docs/cart/YYYY-MM-DD-spec.md.
 	_, _ = m.Update(keyMsg("s"))
 	if m.modal != ModalAnalyze {
 		t.Fatalf("expected ModalAnalyze, got %v", m.modal)
 	}
-	if m.analyzeFocusField != 0 || m.specPathInput.Value() != "spec.md" {
-		t.Fatalf("unexpected ModalAnalyze initial state: focus=%d spec=%q", m.analyzeFocusField, m.specPathInput.Value())
+	if m.analyzeFocusField != 0 || m.specPathInput.Value() != "docs/cart/2026-12-16-spec.md" || !m.specPathAuto {
+		t.Fatalf("unexpected ModalAnalyze initial state: focus=%d spec=%q auto=%v", m.analyzeFocusField, m.specPathInput.Value(), m.specPathAuto)
 	}
 
 	// Fill topic (field 0), Tab -> spec path (field 1), Tab -> harness picker (field 2), pick claude.
@@ -930,7 +943,7 @@ func TestModelAnalyzeEmptySpecShowsErrorAndBlocksProceed(t *testing.T) {
 		t.Fatal(err)
 	}
 	fc := newFakeCartClient()
-	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star", SpecPath: "spec.md"})
 	m.exec = &fakeExecFactory{}
 	drainCmd(m, m.Init())
 
@@ -1111,10 +1124,10 @@ func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing
 
 	fc := newFakeCartClient()
 	fe := &fakeExecFactory{}
-	// Whitespace-only PlanPath and SpecPath must normalize to defaults.
+	// Whitespace-only PlanPath defaults to plan.star; whitespace-only SpecPath normalizes to "" (auto mode).
 	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "   ", SpecPath: "   "})
-	if m.cfg.PlanPath != "plan.star" || m.cfg.SpecPath != "spec.md" {
-		t.Fatalf("expected whitespace config paths to default, got plan=%q spec=%q", m.cfg.PlanPath, m.cfg.SpecPath)
+	if m.cfg.PlanPath != "plan.star" || m.cfg.SpecPath != "" {
+		t.Fatalf("expected whitespace config paths normalized, got plan=%q spec=%q", m.cfg.PlanPath, m.cfg.SpecPath)
 	}
 	m.exec = fe
 	drainCmd(m, m.Init())
@@ -1268,5 +1281,349 @@ func TestModelDoctorNoReadyHarnessDefaultsToShellAndReopenPlannerPreservesSpec(t
 	_, _ = m.Update(keyMsg("p"))
 	if m.modal != ModalPlan || m.specPathInput.Value() != "spec.md" {
 		t.Fatalf("expected reopening ModalPlan from ModalPlanReview to preserve spec.md, got modal=%v spec=%q", m.modal, m.specPathInput.Value())
+	}
+}
+
+func TestModelAnalyzeAutoSpecPathLivePreviewLockAndClearFallback(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fixedNow := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	m.nowFn = func() time.Time { return fixedNow }
+	drainCmd(m, m.Init())
+
+	if m.specPathInput.Placeholder != "docs/cart/YYYY-MM-DD-topic-spec.md" {
+		t.Fatalf("unexpected initial specPathInput placeholder: %q", m.specPathInput.Placeholder)
+	}
+
+	// Open ModalAnalyze in auto mode -> pre-fills docs/cart/YYYY-MM-DD-spec.md.
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-spec.md" {
+		t.Fatalf("expected auto ModalAnalyze initial state, got modal=%v auto=%v val=%q", m.modal, m.specPathAuto, m.specPathInput.Value())
+	}
+
+	// Typing in Field 0 live-updates Field 1.
+	typeString(m, "OAuth PKCE")
+	if !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-oauth-pkce-spec.md" {
+		t.Fatalf("expected live-updated spec path, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
+	}
+
+	// Navigating in Field 1 without editing preserves auto mode.
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("left"))
+	_, _ = m.Update(keyMsg("right"))
+	if !m.specPathAuto {
+		t.Fatalf("expected cursor movement in Field 1 not to lock specPathAuto")
+	}
+
+	// Editing Field 1 locks auto-update so subsequent Field 0 edits do not overwrite it.
+	_, _ = m.Update(keyMsg("ctrl+u"))
+	typeString(m, "docs/custom.md")
+	if m.specPathAuto || m.specPathInput.Value() != "docs/custom.md" {
+		t.Fatalf("expected manual Field 1 edit to lock auto-update, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
+	}
+
+	_, _ = m.Update(keyMsg("shift+tab"))
+	typeString(m, " v2")
+	if m.specPathInput.Value() != "docs/custom.md" {
+		t.Fatalf("expected locked spec path not to be overwritten by Field 0 typing, got %q", m.specPathInput.Value())
+	}
+
+	// Clearing Field 1 and pressing Enter falls back to an auto-generated path for the current topic.
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("ctrl+u"))
+	if m.specPathInput.Value() != "" {
+		t.Fatalf("expected cleared specPathInput, got %q", m.specPathInput.Value())
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	wantSpec := "docs/cart/2026-12-16-oauth-pkce-v2-spec.md"
+	if got := fc.startPTYCalls[0].GetSpecPath(); got != wantSpec {
+		t.Fatalf("expected fallback auto spec path %q, got %q", wantSpec, got)
+	}
+	if m.cfg.SpecPath != "" {
+		t.Fatalf("expected cfg.SpecPath to remain unmodified '', got %q", m.cfg.SpecPath)
+	}
+}
+
+func TestModelAnalyzeSecondMainScreenPressGeneratesUniquePath(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fixedNow := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	m.nowFn = func() time.Time { return fixedNow }
+	drainCmd(m, m.Init())
+
+	// First 's' creates docs/cart/2026-12-16-spec.md.
+	fe.onAttachHook = func(_ string) {
+		p := filepath.Join(repo, filepath.FromSlash("docs/cart/2026-12-16-spec.md"))
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte("# First Spec\n"), 0o644)
+	}
+	_, _ = m.Update(keyMsg("s"))
+	if m.specPathInput.Value() != "docs/cart/2026-12-16-spec.md" {
+		t.Fatalf("expected first auto path, got %q", m.specPathInput.Value())
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewPath != "docs/cart/2026-12-16-spec.md" {
+		t.Fatalf("expected ModalSpecReview for first spec, got modal=%v path=%q", m.modal, m.specReviewPath)
+	}
+	if m.cfg.SpecPath != "" {
+		t.Fatalf("expected cfg.SpecPath to stay empty, got %q", m.cfg.SpecPath)
+	}
+
+	// Return to main screen and press 's' again -> generates -2-spec.md instead of reusing first path.
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-2-spec.md" {
+		t.Fatalf("expected second 's' to generate unique path 'docs/cart/2026-12-16-2-spec.md', got modal=%v auto=%v val=%q",
+			m.modal, m.specPathAuto, m.specPathInput.Value())
+	}
+
+	// Live topic typing also respects existing topic collisions on disk.
+	existingTopicSpec := filepath.Join(repo, filepath.FromSlash("docs/cart/2026-12-16-billing-spec.md"))
+	if err := os.WriteFile(existingTopicSpec, []byte("# Billing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	typeString(m, "billing")
+	if m.specPathInput.Value() != "docs/cart/2026-12-16-billing-2-spec.md" {
+		t.Fatalf("expected collision-free live path 'docs/cart/2026-12-16-billing-2-spec.md', got %q", m.specPathInput.Value())
+	}
+}
+
+func TestModelAnalyzeReopenFromSpecReviewPreservesPathAndLocksAuto(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fixedNow := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	m.nowFn = func() time.Time { return fixedNow }
+	drainCmd(m, m.Init())
+
+	targetRel := "docs/cart/2026-12-16-oauth-spec.md"
+	fe.onAttachHook = func(_ string) {
+		p := filepath.Join(repo, filepath.FromSlash(targetRel))
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte("# OAuth Spec\n"), 0o644)
+	}
+	_, _ = m.Update(keyMsg("s"))
+	typeString(m, "oauth")
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewPath != targetRel {
+		t.Fatalf("expected ModalSpecReview for %q, got modal=%v path=%q", targetRel, m.modal, m.specReviewPath)
+	}
+
+	// Re-open via 's' from ModalSpecReview -> preserves specReviewPath and locks auto-update.
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || m.specPathAuto || m.specPathInput.Value() != targetRel {
+		t.Fatalf("expected locked ModalAnalyze with %q, got modal=%v auto=%v val=%q", targetRel, m.modal, m.specPathAuto, m.specPathInput.Value())
+	}
+	typeString(m, "different topic")
+	if m.specPathInput.Value() != targetRel {
+		t.Fatalf("expected reopened path %q to stay locked while typing topic, got %q", targetRel, m.specPathInput.Value())
+	}
+}
+
+func TestModelSpecReviewEditCreatesParentDirsAndHandlesMkdirFailure(t *testing.T) {
+	// 1) Missing docs/cart/ directory is created before calling EditFile.
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+
+	specRel := "docs/cart/2026-12-16-new-spec.md"
+	expectedFull := filepath.Join(repo, filepath.FromSlash(specRel))
+	m.modal = ModalSpecReview
+	m.specReviewPath = specRel
+	m.specReviewErr = "not found"
+
+	var dirExistedBeforeEdit bool
+	fe.onEditHook = func(path string) {
+		fi, err := os.Stat(filepath.Dir(path))
+		dirExistedBeforeEdit = err == nil && fi.IsDir()
+		_ = os.WriteFile(path, []byte("# Created in editor\n"), 0o644)
+	}
+
+	_, cmd := m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if !dirExistedBeforeEdit {
+		t.Fatalf("expected parent dir %q to be created before EditFile", filepath.Dir(expectedFull))
+	}
+	if len(fe.editedFiles) != 1 || fe.editedFiles[0] != expectedFull {
+		t.Fatalf("expected EditFile(%q), got %+v", expectedFull, fe.editedFiles)
+	}
+	if m.modal != ModalSpecReview || m.specReviewErr != "" || !strings.Contains(m.specReviewContent, "Created in editor") {
+		t.Fatalf("expected reloaded spec after edit, got modal=%v err=%q content=%q", m.modal, m.specReviewErr, m.specReviewContent)
+	}
+	if m.lastSessionSpecPath != specRel {
+		t.Fatalf("expected lastSessionSpecPath=%q after editing valid spec, got %q", specRel, m.lastSessionSpecPath)
+	}
+
+	// 2) If MkdirAll fails (e.g. "docs" is a regular file), surface status error and do NOT invoke EditFile.
+	blockedRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(blockedRepo, "docs"), []byte("blocker"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	feBlocked := &fakeExecFactory{}
+	mBlocked := NewModel(fc, Config{RepoDir: blockedRepo, PlanPath: "plan.star"})
+	mBlocked.exec = feBlocked
+	drainCmd(mBlocked, mBlocked.Init())
+	_, _ = mBlocked.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	mBlocked.modal = ModalSpecReview
+	mBlocked.specReviewPath = "docs/cart/2026-12-16-blocked-spec.md"
+	mBlocked.specReviewErr = "not found"
+
+	_, cmd = mBlocked.Update(keyMsg("e"))
+	drainCmd(mBlocked, cmd)
+	if len(feBlocked.editedFiles) != 0 {
+		t.Fatalf("expected EditFile not called when MkdirAll fails, got %+v", feBlocked.editedFiles)
+	}
+	if mBlocked.modal != ModalSpecReview || !mBlocked.statusErr || mBlocked.statusMsg == "" {
+		t.Fatalf("expected error status and ModalSpecReview preserved on MkdirAll failure, got modal=%v err=%v status=%q",
+			mBlocked.modal, mBlocked.statusErr, mBlocked.statusMsg)
+	}
+}
+
+func TestModelPlanInSessionSpecHandoffAndFailedLoadPreservation(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fixedNow := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	m.nowFn = func() time.Time { return fixedNow }
+	drainCmd(m, m.Init())
+
+	// Before any spec is loaded in this session, pressing 'p' leaves Spec file blank.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != "" {
+		t.Fatalf("expected blank Spec file before any session spec load, got modal=%v val=%q", m.modal, m.specPathInput.Value())
+	}
+	if m.specPathInput.Placeholder != "Optional spec file (e.g. docs/cart/YYYY-MM-DD-topic-spec.md)" {
+		t.Fatalf("unexpected ModalPlan specPathInput placeholder: %q", m.specPathInput.Placeholder)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// Load a valid spec via analysis flow -> sets lastSessionSpecPath.
+	validSpecRel := "docs/cart/2026-12-16-auth-spec.md"
+	fe.onAttachHook = func(_ string) {
+		p := filepath.Join(repo, filepath.FromSlash(validSpecRel))
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		_ = os.WriteFile(p, []byte("# Auth Spec\n- login\n"), 0o644)
+	}
+	_, _ = m.Update(keyMsg("s"))
+	typeString(m, "auth")
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.lastSessionSpecPath != validSpecRel {
+		t.Fatalf("expected lastSessionSpecPath=%q, got %q", validSpecRel, m.lastSessionSpecPath)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// Pressing 'p' from main screen now auto-fills lastSessionSpecPath.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != validSpecRel {
+		t.Fatalf("expected ModalPlan auto-filled with %q, got modal=%v val=%q", validSpecRel, m.modal, m.specPathInput.Value())
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// A subsequent failed spec load must NOT overwrite lastSessionSpecPath.
+	fe.onAttachHook = nil
+	_, _ = m.Update(keyMsg("s"))
+	typeString(m, "broken")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewErr == "" {
+		t.Fatalf("expected missing spec error in ModalSpecReview, got modal=%v err=%q", m.modal, m.specReviewErr)
+	}
+	if m.lastSessionSpecPath != validSpecRel {
+		t.Fatalf("failed spec load overwrote lastSessionSpecPath: got %q, want %q", m.lastSessionSpecPath, validSpecRel)
+	}
+
+	// Whitespace-only content without error also must NOT overwrite lastSessionSpecPath.
+	_, _ = m.Update(specLoadedMsg{specPath: "docs/cart/2026-12-16-empty-spec.md", content: "  \n\t "})
+	if m.lastSessionSpecPath != validSpecRel {
+		t.Fatalf("empty spec load overwrote lastSessionSpecPath: got %q, want %q", m.lastSessionSpecPath, validSpecRel)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != validSpecRel {
+		t.Fatalf("expected ModalPlan to retain %q after failed load, got modal=%v val=%q", validSpecRel, m.modal, m.specPathInput.Value())
+	}
+}
+
+func TestModelAnalyzeExplicitConfigSpecPathPreservedAndLocked(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fixedNow := time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC)
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star", SpecPath: "custom/my-spec.md"})
+	m.exec = fe
+	m.nowFn = func() time.Time { return fixedNow }
+	drainCmd(m, m.Init())
+
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || m.specPathAuto || m.specPathInput.Value() != "custom/my-spec.md" {
+		t.Fatalf("expected explicit SpecPath locked in ModalAnalyze, got modal=%v auto=%v val=%q",
+			m.modal, m.specPathAuto, m.specPathInput.Value())
+	}
+
+	// Live topic typing does NOT overwrite explicit --spec path.
+	typeString(m, "new feature topic")
+	if m.specPathInput.Value() != "custom/my-spec.md" {
+		t.Fatalf("expected explicit SpecPath preserved during topic typing, got %q", m.specPathInput.Value())
+	}
+
+	// Clearing Field 1 and submitting falls back to explicit cfg.SpecPath verbatim.
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("ctrl+u"))
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 || fc.startPTYCalls[0].GetSpecPath() != "custom/my-spec.md" {
+		t.Fatalf("expected StartPTY fallback to explicit cfg.SpecPath 'custom/my-spec.md', got %+v", fc.startPTYCalls)
+	}
+	if m.cfg.SpecPath != "custom/my-spec.md" {
+		t.Fatalf("expected cfg.SpecPath preserved verbatim, got %q", m.cfg.SpecPath)
+	}
+}
+
+func TestResolveAndLoadSpecPathDefaults(t *testing.T) {
+	repo := t.TempDir()
+	wantFull := filepath.Join(repo, filepath.FromSlash(plan.DefaultSpecFallback))
+	if got := resolveSpecPath(repo, ""); got != wantFull {
+		t.Fatalf("resolveSpecPath(%q, \"\") = %q, want %q", repo, got, wantFull)
+	}
+	if err := os.MkdirAll(filepath.Dir(wantFull), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wantFull, []byte("# Default Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := loadSpecFileCmd(repo, "")().(specLoadedMsg)
+	if !ok {
+		t.Fatalf("expected specLoadedMsg, got %T", msg)
+	}
+	if msg.err != nil || msg.specPath != plan.DefaultSpecFallback || !strings.Contains(msg.content, "Default Spec") {
+		t.Fatalf("unexpected loadSpecFileCmd fallback result: %+v", msg)
 	}
 }

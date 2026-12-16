@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 )
 
@@ -20,6 +24,7 @@ type Model struct {
 	cfg     Config
 	exec    ExecFactory
 	applyFn applyBranchFunc
+	nowFn   func() time.Time
 
 	width  int
 	height int
@@ -55,11 +60,13 @@ type Model struct {
 	textInput textinput.Model
 
 	// Analysis & Spec Review modal fields
-	specPathInput     textinput.Model
-	analyzeFocusField int // 0=topic, 1=spec_path, 2=harness
-	specReviewPath    string
-	specReviewContent string
-	specReviewErr     string
+	specPathInput       textinput.Model
+	specPathAuto        bool
+	analyzeFocusField   int // 0=topic, 1=spec_path, 2=harness
+	specReviewPath      string
+	specReviewContent   string
+	specReviewErr       string
+	lastSessionSpecPath string
 
 	// Plan modal fields
 	planPathInput    textinput.Model
@@ -95,9 +102,6 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 		cfg.PlanPath = "plan.star"
 	}
 	cfg.SpecPath = strings.TrimSpace(cfg.SpecPath)
-	if cfg.SpecPath == "" {
-		cfg.SpecPath = "spec.md"
-	}
 	ctx := context.Background()
 
 	ti := textinput.New()
@@ -107,7 +111,7 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 	si := textinput.New()
 	si.CharLimit = 256
 	si.Width = 56
-	si.Placeholder = "spec.md"
+	si.Placeholder = "docs/cart/YYYY-MM-DD-topic-spec.md"
 	si.SetValue(cfg.SpecPath)
 
 	pi := textinput.New()
@@ -124,6 +128,7 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 		cfg:           cfg,
 		exec:          &defaultExecFactory{ctx: ctx, client: client},
 		applyFn:       snapshot.ApplyBranch,
+		nowFn:         time.Now,
 		viewport:      vp,
 		eventSeqSet:   make(map[uint64]bool),
 		textInput:     ti,
@@ -182,6 +187,23 @@ func (m *Model) selectedNode() *cartv1.NodeState {
 func (m *Model) setStatus(msg string, isErr bool) {
 	m.statusMsg = msg
 	m.statusErr = isErr
+}
+
+func (m *Model) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Model) fallbackSpecPath(primary string) string {
+	if s := strings.TrimSpace(primary); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(m.cfg.SpecPath); s != "" {
+		return s
+	}
+	return plan.DefaultSpecFallback
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -331,6 +353,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.specReviewContent = msg.content
 			m.specReviewErr = ""
+			if strings.TrimSpace(msg.content) != "" {
+				m.lastSessionSpecPath = msg.specPath
+			}
 		}
 		return m, nil
 
@@ -501,14 +526,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch m.modal {
 	case ModalAnalyze:
-		var cmd tea.Cmd
-		switch m.analyzeFocusField {
-		case 0:
-			m.textInput, cmd = m.textInput.Update(msg)
-		case 1:
-			m.specPathInput, cmd = m.specPathInput.Update(msg)
-		}
-		return m, cmd
+		return m, m.updateAnalyzeInput(msg)
 	case ModalPlan:
 		var cmd tea.Cmd
 		switch m.planFocusField {
@@ -603,7 +621,7 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "s":
 		if m.cfg.IsRemote {
-			m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec.md is disabled; use 'n' to submit a local plan.", true)
+			m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec file is disabled; use 'n' to submit a local plan.", true)
 			return m, nil
 		}
 		m.openAnalyzeModal(m.cfg.SpecPath)
@@ -614,7 +632,7 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled; use 'n' to submit a local plan.", true)
 			return m, nil
 		}
-		m.openPlanModal("")
+		m.openPlanModal(m.lastSessionSpecPath)
 		return m, nil
 
 	case "n":
@@ -753,7 +771,11 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			topic := strings.TrimSpace(m.textInput.Value())
 			specPath := strings.TrimSpace(m.specPathInput.Value())
 			if specPath == "" {
-				specPath = m.cfg.SpecPath
+				if m.cfg.SpecPath != "" {
+					specPath = m.cfg.SpecPath
+				} else {
+					specPath = plan.GenerateSpecPath(m.cfg.RepoDir, topic, m.now())
+				}
 			}
 			harness := ""
 			if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
@@ -761,16 +783,9 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					harness = h
 				}
 			}
-			m.cfg.SpecPath = specPath
 			return m, startAnalysisPTYCmd(m.client, harness, m.cfg.RepoDir, topic, specPath)
 		}
-		var cmd tea.Cmd
-		if m.analyzeFocusField == 0 {
-			m.textInput, cmd = m.textInput.Update(msg)
-		} else if m.analyzeFocusField == 1 {
-			m.specPathInput, cmd = m.specPathInput.Update(msg)
-		}
-		return m, cmd
+		return m, m.updateAnalyzeInput(msg)
 
 	case ModalSpecReview:
 		switch k {
@@ -779,7 +794,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "s":
 			if m.cfg.IsRemote {
-				m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec.md is disabled.", true)
+				m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec file is disabled.", true)
 				return m, nil
 			}
 			m.openAnalyzeModal(m.specReviewPath)
@@ -790,11 +805,12 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.setStatus("", false)
-			specPath := m.specReviewPath
-			if specPath == "" {
-				specPath = m.cfg.SpecPath
-			}
+			specPath := m.fallbackSpecPath(m.specReviewPath)
 			fullPath := resolveSpecPath(m.cfg.RepoDir, specPath)
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+				m.setStatus(fmt.Sprintf("Create spec directory failed: %v", err), true)
+				return m, nil
+			}
 			return m, m.exec.EditFile(fullPath, func(err error) tea.Msg {
 				return specEditorExitedMsg{specPath: specPath, err: err}
 			})
@@ -806,10 +822,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
 				return m, nil
 			}
-			specPath := m.specReviewPath
-			if specPath == "" {
-				specPath = m.cfg.SpecPath
-			}
+			specPath := m.fallbackSpecPath(m.specReviewPath)
 			m.openPlanModal(specPath)
 			return m, nil
 		}
@@ -1082,13 +1095,38 @@ func (m *Model) openAnalyzeModal(specPath string) {
 	m.analyzeFocusField = 0
 	m.textInput.Placeholder = "Optional topic or feature to analyze..."
 	m.textInput.SetValue("")
-	if specPath == "" {
-		specPath = m.cfg.SpecPath
+	specPath = strings.TrimSpace(specPath)
+	if specPath != "" {
+		m.specPathAuto = false
+	} else {
+		specPath = plan.GenerateSpecPath(m.cfg.RepoDir, "", m.now())
+		m.specPathAuto = true
 	}
-	m.specPathInput.Placeholder = "spec.md"
+	m.specPathInput.Placeholder = "docs/cart/YYYY-MM-DD-topic-spec.md"
 	m.specPathInput.SetValue(specPath)
+	m.specPathInput.CursorEnd()
 	m.refreshPlannerHarnessChoices()
 	m.syncAnalyzeModalFocus()
+}
+
+func (m *Model) updateAnalyzeInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch m.analyzeFocusField {
+	case 0:
+		prev := m.textInput.Value()
+		m.textInput, cmd = m.textInput.Update(msg)
+		if m.specPathAuto && m.textInput.Value() != prev {
+			m.specPathInput.SetValue(plan.GenerateSpecPath(m.cfg.RepoDir, m.textInput.Value(), m.now()))
+			m.specPathInput.CursorEnd()
+		}
+	case 1:
+		prev := m.specPathInput.Value()
+		m.specPathInput, cmd = m.specPathInput.Update(msg)
+		if m.specPathInput.Value() != prev {
+			m.specPathAuto = false
+		}
+	}
+	return cmd
 }
 
 func (m *Model) syncAnalyzeModalFocus() {
@@ -1112,7 +1150,7 @@ func (m *Model) openPlanModal(specPath string) {
 	m.planFocusField = 0
 	m.textInput.Placeholder = "Optional task description (e.g. Add README.md)..."
 	m.textInput.SetValue("")
-	m.specPathInput.Placeholder = "Optional spec file (e.g. spec.md)"
+	m.specPathInput.Placeholder = "Optional spec file (e.g. docs/cart/YYYY-MM-DD-topic-spec.md)"
 	m.specPathInput.SetValue(specPath)
 	m.planPathInput.Placeholder = "plan.star"
 	m.planPathInput.SetValue(m.cfg.PlanPath)
