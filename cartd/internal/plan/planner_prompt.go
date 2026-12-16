@@ -11,7 +11,7 @@ import (
 func BuildAnalysisPrompt(specPath string, userGoal string) string {
 	target := strings.TrimSpace(specPath)
 	if target == "" {
-		target = "spec.md"
+		target = DefaultSpecFallback
 	}
 
 	var b strings.Builder
@@ -25,7 +25,8 @@ func BuildAnalysisPrompt(specPath string, userGoal string) string {
 	b.WriteString("- Relentlessly interview (grill) the user down every branch of the design and requirements tree—ask one question at a time, offering a concrete recommended answer and trade-offs for each open decision.\n")
 	b.WriteString("- Continue until scope, non-goals, edge cases, affected files/interfaces, constraints, and objective verification/oracle criteria are unambiguous.\n")
 	fmt.Fprintf(&b, "- Write and iteratively refine the finalized English Markdown specification at `%s`.\n", target)
-	fmt.Fprintf(&b, "- When the user agrees the specification is complete, tell them they can exit to review `%s` and proceed to planning.\n", target)
+	fmt.Fprintf(&b, "- Create parent directories (e.g., `%s/`) if they do not exist when writing `%s`.\n", DefaultSpecDir, target)
+	fmt.Fprintf(&b, "- Once the user agrees the specification is complete, if the workspace is a Git repository, stage and commit only `%s` (e.g., `git add -- %s` and `git commit` with a concise commit message — never stage or commit unrelated working-tree files; if committing is not possible, report why clearly without modifying unrelated files), and then tell them they can exit to review `%s` and proceed to planning.\n", target, target, target)
 	return b.String()
 }
 

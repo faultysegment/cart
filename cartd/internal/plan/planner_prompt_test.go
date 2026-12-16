@@ -33,10 +33,10 @@ func TestBuildPlannerPromptContainsDSLSpecHarnessesAndGoal(t *testing.T) {
 }
 
 func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
-	// Default / whitespace specPath falls back to spec.md and omits User goal when blank.
+	// Default / whitespace specPath falls back to docs/cart/spec.md and omits User goal when blank.
 	pDefault := BuildAnalysisPrompt("   ", "   ")
 	for _, want := range []string{
-		"spec.md",
+		"`docs/cart/spec.md`",
 		"grill-with-doc",
 		"Do NOT implement repository code changes",
 		"do NOT write `plan.star` yet",
@@ -50,7 +50,14 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 		"constraints",
 		"verification/oracle",
 		"English Markdown specification",
-		"exit to review `spec.md` and proceed to planning",
+		"Create parent directories (e.g., `docs/cart/`) if they do not exist when writing `docs/cart/spec.md`",
+		"if the workspace is a Git repository",
+		"stage and commit only `docs/cart/spec.md`",
+		"`git add -- docs/cart/spec.md`",
+		"`git commit`",
+		"never stage or commit unrelated working-tree files",
+		"if committing is not possible, report why clearly without modifying unrelated files",
+		"exit to review `docs/cart/spec.md` and proceed to planning",
 	} {
 		if !strings.Contains(pDefault, want) {
 			t.Fatalf("default analysis prompt missing %q:\n%s", want, pDefault)
@@ -61,18 +68,21 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 	}
 
 	// Custom specPath and non-empty userGoal are trimmed and embedded.
-	pCustom := BuildAnalysisPrompt("  docs/auth-spec.md  ", "  Design OAuth device flow  ")
+	pCustom := BuildAnalysisPrompt("  docs/cart/2026-12-17-auth-spec.md  ", "  Design OAuth device flow  ")
 	for _, want := range []string{
-		"`docs/auth-spec.md`",
+		"`docs/cart/2026-12-17-auth-spec.md`",
 		"User goal:\nDesign OAuth device flow",
-		"exit to review `docs/auth-spec.md` and proceed to planning",
+		"Create parent directories (e.g., `docs/cart/`) if they do not exist when writing `docs/cart/2026-12-17-auth-spec.md`",
+		"stage and commit only `docs/cart/2026-12-17-auth-spec.md`",
+		"`git add -- docs/cart/2026-12-17-auth-spec.md`",
+		"exit to review `docs/cart/2026-12-17-auth-spec.md` and proceed to planning",
 	} {
 		if !strings.Contains(pCustom, want) {
 			t.Fatalf("custom analysis prompt missing %q:\n%s", want, pCustom)
 		}
 	}
-	if strings.Contains(pCustom, "`spec.md`") {
-		t.Fatalf("expected custom spec path instead of default spec.md:\n%s", pCustom)
+	if strings.Contains(pCustom, "`docs/cart/spec.md`") {
+		t.Fatalf("expected custom spec path instead of default docs/cart/spec.md:\n%s", pCustom)
 	}
 }
 
