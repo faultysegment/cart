@@ -59,8 +59,7 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 		"Once the user agrees the specification is complete",
 		"if the workspace is a Git repository",
 		"stage and commit only `docs/cart/spec.md`",
-		"`git add -- docs/cart/spec.md`",
-		"`git commit`",
+		"`git add -- docs/cart/spec.md && git commit --only -m \"docs(cart): add spec spec.md\" -- docs/cart/spec.md`",
 		"never stage or commit unrelated working-tree files",
 		"if committing is not possible, report why clearly without modifying unrelated files",
 		"exit to review `docs/cart/spec.md` and proceed to planning",
@@ -68,6 +67,9 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 		if !strings.Contains(pDefault, want) {
 			t.Fatalf("default analysis prompt missing %q:\n%s", want, pDefault)
 		}
+	}
+	if strings.Contains(pDefault, "`git commit`") {
+		t.Fatalf("expected default analysis prompt not to contain generic `git commit` instruction:\n%s", pDefault)
 	}
 	if strings.Contains(pDefault, "User goal:") {
 		t.Fatalf("expected blank userGoal to be omitted from analysis prompt:\n%s", pDefault)
@@ -85,8 +87,7 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 		"Once the user agrees the specification is complete",
 		"if the workspace is a Git repository",
 		"stage and commit only `docs/cart/2026-12-17-auth-spec.md`",
-		"`git add -- docs/cart/2026-12-17-auth-spec.md`",
-		"`git commit`",
+		"`git add -- docs/cart/2026-12-17-auth-spec.md && git commit --only -m \"docs(cart): add spec 2026-12-17-auth-spec.md\" -- docs/cart/2026-12-17-auth-spec.md`",
 		"never stage or commit unrelated working-tree files",
 		"if committing is not possible, report why clearly without modifying unrelated files",
 		"exit to review `docs/cart/2026-12-17-auth-spec.md` and proceed to planning",
@@ -95,8 +96,56 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 			t.Fatalf("custom analysis prompt missing %q:\n%s", want, pCustom)
 		}
 	}
+	if strings.Contains(pCustom, "`git commit`") {
+		t.Fatalf("expected custom analysis prompt not to contain generic `git commit` instruction:\n%s", pCustom)
+	}
 	if strings.Contains(pCustom, "`docs/cart/spec.md`") {
 		t.Fatalf("expected custom spec path instead of default docs/cart/spec.md:\n%s", pCustom)
+	}
+}
+
+func TestBuildAnalysisPromptCommitOnlyBasenameAndDeterminism(t *testing.T) {
+	tests := []struct {
+		name         string
+		specPath     string
+		wantSpec     string
+		wantBasename string
+	}{
+		{
+			name:         "bare filename",
+			specPath:     "spec.md",
+			wantSpec:     "spec.md",
+			wantBasename: "spec.md",
+		},
+		{
+			name:         "nested POSIX path",
+			specPath:     "docs/cart/sub/2026-12-17-feature-spec.md",
+			wantSpec:     "docs/cart/sub/2026-12-17-feature-spec.md",
+			wantBasename: "2026-12-17-feature-spec.md",
+		},
+		{
+			name:         "backslash separators",
+			specPath:     `docs\cart\2026-12-17-win-spec.md`,
+			wantSpec:     `docs\cart\2026-12-17-win-spec.md`,
+			wantBasename: "2026-12-17-win-spec.md",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := BuildAnalysisPrompt(tc.specPath, "Add pre-flight checks")
+			p2 := BuildAnalysisPrompt(tc.specPath, "Add pre-flight checks")
+			if p1 != p2 {
+				t.Fatalf("expected BuildAnalysisPrompt to be deterministic across repeated calls")
+			}
+			wantCmd := "`git add -- " + tc.wantSpec + ` && git commit --only -m "docs(cart): add spec ` + tc.wantBasename + `" -- ` + tc.wantSpec + "`"
+			if !strings.Contains(p1, wantCmd) {
+				t.Fatalf("analysis prompt missing single-file --only commit instruction %q:\n%s", wantCmd, p1)
+			}
+			if strings.Contains(p1, "`git commit`") {
+				t.Fatalf("analysis prompt must not contain generic `git commit` instruction:\n%s", p1)
+			}
+		})
 	}
 }
 
