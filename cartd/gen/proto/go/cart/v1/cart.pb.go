@@ -317,6 +317,67 @@ func (PTYKind) EnumDescriptor() ([]byte, []int) {
 	return file_cart_v1_cart_proto_rawDescGZIP(), []int{4}
 }
 
+type InputIssueKind int32
+
+const (
+	InputIssueKind_INPUT_ISSUE_KIND_UNSPECIFIED InputIssueKind = 0
+	InputIssueKind_INPUT_ISSUE_KIND_ABSENT      InputIssueKind = 1
+	InputIssueKind_INPUT_ISSUE_KIND_STAGED      InputIssueKind = 2
+	InputIssueKind_INPUT_ISSUE_KIND_UNTRACKED   InputIssueKind = 3
+	InputIssueKind_INPUT_ISSUE_KIND_IGNORED     InputIssueKind = 4
+	InputIssueKind_INPUT_ISSUE_KIND_DIRECTORY   InputIssueKind = 5
+	InputIssueKind_INPUT_ISSUE_KIND_MODIFIED    InputIssueKind = 6
+)
+
+// Enum value maps for InputIssueKind.
+var (
+	InputIssueKind_name = map[int32]string{
+		0: "INPUT_ISSUE_KIND_UNSPECIFIED",
+		1: "INPUT_ISSUE_KIND_ABSENT",
+		2: "INPUT_ISSUE_KIND_STAGED",
+		3: "INPUT_ISSUE_KIND_UNTRACKED",
+		4: "INPUT_ISSUE_KIND_IGNORED",
+		5: "INPUT_ISSUE_KIND_DIRECTORY",
+		6: "INPUT_ISSUE_KIND_MODIFIED",
+	}
+	InputIssueKind_value = map[string]int32{
+		"INPUT_ISSUE_KIND_UNSPECIFIED": 0,
+		"INPUT_ISSUE_KIND_ABSENT":      1,
+		"INPUT_ISSUE_KIND_STAGED":      2,
+		"INPUT_ISSUE_KIND_UNTRACKED":   3,
+		"INPUT_ISSUE_KIND_IGNORED":     4,
+		"INPUT_ISSUE_KIND_DIRECTORY":   5,
+		"INPUT_ISSUE_KIND_MODIFIED":    6,
+	}
+)
+
+func (x InputIssueKind) Enum() *InputIssueKind {
+	p := new(InputIssueKind)
+	*p = x
+	return p
+}
+
+func (x InputIssueKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (InputIssueKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_cart_v1_cart_proto_enumTypes[5].Descriptor()
+}
+
+func (InputIssueKind) Type() protoreflect.EnumType {
+	return &file_cart_v1_cart_proto_enumTypes[5]
+}
+
+func (x InputIssueKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use InputIssueKind.Descriptor instead.
+func (InputIssueKind) EnumDescriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{5}
+}
+
 type OracleSpec struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
@@ -2247,6 +2308,210 @@ func (x *CleanRunResponse) GetCleaned() bool {
 	return false
 }
 
+type InputIssue struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Pattern       string                 `protobuf:"bytes,2,opt,name=pattern,proto3" json:"pattern,omitempty"`
+	Kind          InputIssueKind         `protobuf:"varint,3,opt,name=kind,proto3,enum=cart.v1.InputIssueKind" json:"kind,omitempty"`
+	Detail        string                 `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`
+	MatchedPaths  []string               `protobuf:"bytes,5,rep,name=matched_paths,json=matchedPaths,proto3" json:"matched_paths,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InputIssue) Reset() {
+	*x = InputIssue{}
+	mi := &file_cart_v1_cart_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InputIssue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InputIssue) ProtoMessage() {}
+
+func (x *InputIssue) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InputIssue.ProtoReflect.Descriptor instead.
+func (*InputIssue) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *InputIssue) GetNodeId() string {
+	if x != nil {
+		return x.NodeId
+	}
+	return ""
+}
+
+func (x *InputIssue) GetPattern() string {
+	if x != nil {
+		return x.Pattern
+	}
+	return ""
+}
+
+func (x *InputIssue) GetKind() InputIssueKind {
+	if x != nil {
+		return x.Kind
+	}
+	return InputIssueKind_INPUT_ISSUE_KIND_UNSPECIFIED
+}
+
+func (x *InputIssue) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *InputIssue) GetMatchedPaths() []string {
+	if x != nil {
+		return x.MatchedPaths
+	}
+	return nil
+}
+
+type PreflightPlanRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RepoDir       string                 `protobuf:"bytes,1,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
+	Filename      string                 `protobuf:"bytes,2,opt,name=filename,proto3" json:"filename,omitempty"`
+	Source        []byte                 `protobuf:"bytes,3,opt,name=source,proto3" json:"source,omitempty"`
+	IncludeDirty  bool                   `protobuf:"varint,4,opt,name=include_dirty,json=includeDirty,proto3" json:"include_dirty,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PreflightPlanRequest) Reset() {
+	*x = PreflightPlanRequest{}
+	mi := &file_cart_v1_cart_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreflightPlanRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreflightPlanRequest) ProtoMessage() {}
+
+func (x *PreflightPlanRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreflightPlanRequest.ProtoReflect.Descriptor instead.
+func (*PreflightPlanRequest) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *PreflightPlanRequest) GetRepoDir() string {
+	if x != nil {
+		return x.RepoDir
+	}
+	return ""
+}
+
+func (x *PreflightPlanRequest) GetFilename() string {
+	if x != nil {
+		return x.Filename
+	}
+	return ""
+}
+
+func (x *PreflightPlanRequest) GetSource() []byte {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *PreflightPlanRequest) GetIncludeDirty() bool {
+	if x != nil {
+		return x.IncludeDirty
+	}
+	return false
+}
+
+type PreflightPlanResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	GraphDigest   string                 `protobuf:"bytes,1,opt,name=graph_digest,json=graphDigest,proto3" json:"graph_digest,omitempty"`
+	MissingInputs []*InputIssue          `protobuf:"bytes,2,rep,name=missing_inputs,json=missingInputs,proto3" json:"missing_inputs,omitempty"`
+	DirtyInputs   []*InputIssue          `protobuf:"bytes,3,rep,name=dirty_inputs,json=dirtyInputs,proto3" json:"dirty_inputs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PreflightPlanResponse) Reset() {
+	*x = PreflightPlanResponse{}
+	mi := &file_cart_v1_cart_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreflightPlanResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreflightPlanResponse) ProtoMessage() {}
+
+func (x *PreflightPlanResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreflightPlanResponse.ProtoReflect.Descriptor instead.
+func (*PreflightPlanResponse) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *PreflightPlanResponse) GetGraphDigest() string {
+	if x != nil {
+		return x.GraphDigest
+	}
+	return ""
+}
+
+func (x *PreflightPlanResponse) GetMissingInputs() []*InputIssue {
+	if x != nil {
+		return x.MissingInputs
+	}
+	return nil
+}
+
+func (x *PreflightPlanResponse) GetDirtyInputs() []*InputIssue {
+	if x != nil {
+		return x.DirtyInputs
+	}
+	return nil
+}
+
 var File_cart_v1_cart_proto protoreflect.FileDescriptor
 
 const file_cart_v1_cart_proto_rawDesc = "" +
@@ -2403,7 +2668,23 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x19\n" +
 	"\brepo_dir\x18\x02 \x01(\tR\arepoDir\",\n" +
 	"\x10CleanRunResponse\x12\x18\n" +
-	"\acleaned\x18\x01 \x01(\bR\acleaned*v\n" +
+	"\acleaned\x18\x01 \x01(\bR\acleaned\"\xa9\x01\n" +
+	"\n" +
+	"InputIssue\x12\x17\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
+	"\apattern\x18\x02 \x01(\tR\apattern\x12+\n" +
+	"\x04kind\x18\x03 \x01(\x0e2\x17.cart.v1.InputIssueKindR\x04kind\x12\x16\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\x12#\n" +
+	"\rmatched_paths\x18\x05 \x03(\tR\fmatchedPaths\"\x8a\x01\n" +
+	"\x14PreflightPlanRequest\x12\x19\n" +
+	"\brepo_dir\x18\x01 \x01(\tR\arepoDir\x12\x1a\n" +
+	"\bfilename\x18\x02 \x01(\tR\bfilename\x12\x16\n" +
+	"\x06source\x18\x03 \x01(\fR\x06source\x12#\n" +
+	"\rinclude_dirty\x18\x04 \x01(\bR\fincludeDirty\"\xae\x01\n" +
+	"\x15PreflightPlanResponse\x12!\n" +
+	"\fgraph_digest\x18\x01 \x01(\tR\vgraphDigest\x12:\n" +
+	"\x0emissing_inputs\x18\x02 \x03(\v2\x13.cart.v1.InputIssueR\rmissingInputs\x126\n" +
+	"\fdirty_inputs\x18\x03 \x03(\v2\x13.cart.v1.InputIssueR\vdirtyInputs*v\n" +
 	"\bNodeKind\x12\x19\n" +
 	"\x15NODE_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eNODE_KIND_NODE\x10\x01\x12\x12\n" +
@@ -2441,9 +2722,18 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\x11PTY_KIND_PLANNING\x10\x01\x12\x19\n" +
 	"\x15PTY_KIND_VENDOR_LOGIN\x10\x02\x12\x1e\n" +
 	"\x1aPTY_KIND_PAUSED_NODE_SHELL\x10\x03\x12\x15\n" +
-	"\x11PTY_KIND_ANALYSIS\x10\x042\xc7\x06\n" +
+	"\x11PTY_KIND_ANALYSIS\x10\x04*\xe9\x01\n" +
+	"\x0eInputIssueKind\x12 \n" +
+	"\x1cINPUT_ISSUE_KIND_UNSPECIFIED\x10\x00\x12\x1b\n" +
+	"\x17INPUT_ISSUE_KIND_ABSENT\x10\x01\x12\x1b\n" +
+	"\x17INPUT_ISSUE_KIND_STAGED\x10\x02\x12\x1e\n" +
+	"\x1aINPUT_ISSUE_KIND_UNTRACKED\x10\x03\x12\x1c\n" +
+	"\x18INPUT_ISSUE_KIND_IGNORED\x10\x04\x12\x1e\n" +
+	"\x1aINPUT_ISSUE_KIND_DIRECTORY\x10\x05\x12\x1d\n" +
+	"\x19INPUT_ISSUE_KIND_MODIFIED\x10\x062\x97\a\n" +
 	"\vCartService\x12?\n" +
-	"\bEvalPlan\x12\x18.cart.v1.EvalPlanRequest\x1a\x19.cart.v1.EvalPlanResponse\x12]\n" +
+	"\bEvalPlan\x12\x18.cart.v1.EvalPlanRequest\x1a\x19.cart.v1.EvalPlanResponse\x12N\n" +
+	"\rPreflightPlan\x12\x1d.cart.v1.PreflightPlanRequest\x1a\x1e.cart.v1.PreflightPlanResponse\x12]\n" +
 	"\x12ApproveAndStartRun\x12\".cart.v1.ApproveAndStartRunRequest\x1a#.cart.v1.ApproveAndStartRunResponse\x129\n" +
 	"\x06GetRun\x12\x16.cart.v1.GetRunRequest\x1a\x17.cart.v1.GetRunResponse\x12?\n" +
 	"\bListRuns\x12\x18.cart.v1.ListRunsRequest\x1a\x19.cart.v1.ListRunsResponse\x12M\n" +
@@ -2468,91 +2758,100 @@ func file_cart_v1_cart_proto_rawDescGZIP() []byte {
 	return file_cart_v1_cart_proto_rawDescData
 }
 
-var file_cart_v1_cart_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_cart_v1_cart_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_cart_v1_cart_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_cart_v1_cart_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_cart_v1_cart_proto_goTypes = []any{
 	(NodeKind)(0),                      // 0: cart.v1.NodeKind
 	(NodeStatus)(0),                    // 1: cart.v1.NodeStatus
 	(RunStatus)(0),                     // 2: cart.v1.RunStatus
 	(HumanActionKind)(0),               // 3: cart.v1.HumanActionKind
 	(PTYKind)(0),                       // 4: cart.v1.PTYKind
-	(*OracleSpec)(nil),                 // 5: cart.v1.OracleSpec
-	(*NodeSpec)(nil),                   // 6: cart.v1.NodeSpec
-	(*GraphIR)(nil),                    // 7: cart.v1.GraphIR
-	(*EvalPlanRequest)(nil),            // 8: cart.v1.EvalPlanRequest
-	(*EvalPlanResponse)(nil),           // 9: cart.v1.EvalPlanResponse
-	(*ApproveAndStartRunRequest)(nil),  // 10: cart.v1.ApproveAndStartRunRequest
-	(*ApproveAndStartRunResponse)(nil), // 11: cart.v1.ApproveAndStartRunResponse
-	(*NodeState)(nil),                  // 12: cart.v1.NodeState
-	(*RunSummary)(nil),                 // 13: cart.v1.RunSummary
-	(*GetRunRequest)(nil),              // 14: cart.v1.GetRunRequest
-	(*GetRunResponse)(nil),             // 15: cart.v1.GetRunResponse
-	(*ListRunsRequest)(nil),            // 16: cart.v1.ListRunsRequest
-	(*ListRunsResponse)(nil),           // 17: cart.v1.ListRunsResponse
-	(*SubscribeRunEventsRequest)(nil),  // 18: cart.v1.SubscribeRunEventsRequest
-	(*RunEvent)(nil),                   // 19: cart.v1.RunEvent
-	(*GetBlobRequest)(nil),             // 20: cart.v1.GetBlobRequest
-	(*GetBlobResponse)(nil),            // 21: cart.v1.GetBlobResponse
-	(*DoctorRequest)(nil),              // 22: cart.v1.DoctorRequest
-	(*HarnessStatus)(nil),              // 23: cart.v1.HarnessStatus
-	(*DoctorResponse)(nil),             // 24: cart.v1.DoctorResponse
-	(*AckHarnessRiskRequest)(nil),      // 25: cart.v1.AckHarnessRiskRequest
-	(*AckHarnessRiskResponse)(nil),     // 26: cart.v1.AckHarnessRiskResponse
-	(*HumanActionRequest)(nil),         // 27: cart.v1.HumanActionRequest
-	(*HumanActionResponse)(nil),        // 28: cart.v1.HumanActionResponse
-	(*StartPTYRequest)(nil),            // 29: cart.v1.StartPTYRequest
-	(*StartPTYResponse)(nil),           // 30: cart.v1.StartPTYResponse
-	(*PTYResize)(nil),                  // 31: cart.v1.PTYResize
-	(*PTYFrame)(nil),                   // 32: cart.v1.PTYFrame
-	(*CleanRunRequest)(nil),            // 33: cart.v1.CleanRunRequest
-	(*CleanRunResponse)(nil),           // 34: cart.v1.CleanRunResponse
+	(InputIssueKind)(0),                // 5: cart.v1.InputIssueKind
+	(*OracleSpec)(nil),                 // 6: cart.v1.OracleSpec
+	(*NodeSpec)(nil),                   // 7: cart.v1.NodeSpec
+	(*GraphIR)(nil),                    // 8: cart.v1.GraphIR
+	(*EvalPlanRequest)(nil),            // 9: cart.v1.EvalPlanRequest
+	(*EvalPlanResponse)(nil),           // 10: cart.v1.EvalPlanResponse
+	(*ApproveAndStartRunRequest)(nil),  // 11: cart.v1.ApproveAndStartRunRequest
+	(*ApproveAndStartRunResponse)(nil), // 12: cart.v1.ApproveAndStartRunResponse
+	(*NodeState)(nil),                  // 13: cart.v1.NodeState
+	(*RunSummary)(nil),                 // 14: cart.v1.RunSummary
+	(*GetRunRequest)(nil),              // 15: cart.v1.GetRunRequest
+	(*GetRunResponse)(nil),             // 16: cart.v1.GetRunResponse
+	(*ListRunsRequest)(nil),            // 17: cart.v1.ListRunsRequest
+	(*ListRunsResponse)(nil),           // 18: cart.v1.ListRunsResponse
+	(*SubscribeRunEventsRequest)(nil),  // 19: cart.v1.SubscribeRunEventsRequest
+	(*RunEvent)(nil),                   // 20: cart.v1.RunEvent
+	(*GetBlobRequest)(nil),             // 21: cart.v1.GetBlobRequest
+	(*GetBlobResponse)(nil),            // 22: cart.v1.GetBlobResponse
+	(*DoctorRequest)(nil),              // 23: cart.v1.DoctorRequest
+	(*HarnessStatus)(nil),              // 24: cart.v1.HarnessStatus
+	(*DoctorResponse)(nil),             // 25: cart.v1.DoctorResponse
+	(*AckHarnessRiskRequest)(nil),      // 26: cart.v1.AckHarnessRiskRequest
+	(*AckHarnessRiskResponse)(nil),     // 27: cart.v1.AckHarnessRiskResponse
+	(*HumanActionRequest)(nil),         // 28: cart.v1.HumanActionRequest
+	(*HumanActionResponse)(nil),        // 29: cart.v1.HumanActionResponse
+	(*StartPTYRequest)(nil),            // 30: cart.v1.StartPTYRequest
+	(*StartPTYResponse)(nil),           // 31: cart.v1.StartPTYResponse
+	(*PTYResize)(nil),                  // 32: cart.v1.PTYResize
+	(*PTYFrame)(nil),                   // 33: cart.v1.PTYFrame
+	(*CleanRunRequest)(nil),            // 34: cart.v1.CleanRunRequest
+	(*CleanRunResponse)(nil),           // 35: cart.v1.CleanRunResponse
+	(*InputIssue)(nil),                 // 36: cart.v1.InputIssue
+	(*PreflightPlanRequest)(nil),       // 37: cart.v1.PreflightPlanRequest
+	(*PreflightPlanResponse)(nil),      // 38: cart.v1.PreflightPlanResponse
 }
 var file_cart_v1_cart_proto_depIdxs = []int32{
-	5,  // 0: cart.v1.OracleSpec.children:type_name -> cart.v1.OracleSpec
+	6,  // 0: cart.v1.OracleSpec.children:type_name -> cart.v1.OracleSpec
 	0,  // 1: cart.v1.NodeSpec.kind:type_name -> cart.v1.NodeKind
-	5,  // 2: cart.v1.NodeSpec.oracle:type_name -> cart.v1.OracleSpec
-	6,  // 3: cart.v1.GraphIR.nodes:type_name -> cart.v1.NodeSpec
-	7,  // 4: cart.v1.EvalPlanResponse.graph:type_name -> cart.v1.GraphIR
+	6,  // 2: cart.v1.NodeSpec.oracle:type_name -> cart.v1.OracleSpec
+	7,  // 3: cart.v1.GraphIR.nodes:type_name -> cart.v1.NodeSpec
+	8,  // 4: cart.v1.EvalPlanResponse.graph:type_name -> cart.v1.GraphIR
 	0,  // 5: cart.v1.NodeState.kind:type_name -> cart.v1.NodeKind
 	1,  // 6: cart.v1.NodeState.status:type_name -> cart.v1.NodeStatus
 	2,  // 7: cart.v1.RunSummary.status:type_name -> cart.v1.RunStatus
-	13, // 8: cart.v1.GetRunResponse.summary:type_name -> cart.v1.RunSummary
-	7,  // 9: cart.v1.GetRunResponse.graph:type_name -> cart.v1.GraphIR
-	12, // 10: cart.v1.GetRunResponse.nodes:type_name -> cart.v1.NodeState
-	13, // 11: cart.v1.ListRunsResponse.runs:type_name -> cart.v1.RunSummary
-	23, // 12: cart.v1.DoctorResponse.harnesses:type_name -> cart.v1.HarnessStatus
+	14, // 8: cart.v1.GetRunResponse.summary:type_name -> cart.v1.RunSummary
+	8,  // 9: cart.v1.GetRunResponse.graph:type_name -> cart.v1.GraphIR
+	13, // 10: cart.v1.GetRunResponse.nodes:type_name -> cart.v1.NodeState
+	14, // 11: cart.v1.ListRunsResponse.runs:type_name -> cart.v1.RunSummary
+	24, // 12: cart.v1.DoctorResponse.harnesses:type_name -> cart.v1.HarnessStatus
 	3,  // 13: cart.v1.HumanActionRequest.action:type_name -> cart.v1.HumanActionKind
 	4,  // 14: cart.v1.StartPTYRequest.kind:type_name -> cart.v1.PTYKind
-	31, // 15: cart.v1.PTYFrame.resize:type_name -> cart.v1.PTYResize
-	8,  // 16: cart.v1.CartService.EvalPlan:input_type -> cart.v1.EvalPlanRequest
-	10, // 17: cart.v1.CartService.ApproveAndStartRun:input_type -> cart.v1.ApproveAndStartRunRequest
-	14, // 18: cart.v1.CartService.GetRun:input_type -> cart.v1.GetRunRequest
-	16, // 19: cart.v1.CartService.ListRuns:input_type -> cart.v1.ListRunsRequest
-	18, // 20: cart.v1.CartService.SubscribeRunEvents:input_type -> cart.v1.SubscribeRunEventsRequest
-	20, // 21: cart.v1.CartService.GetBlob:input_type -> cart.v1.GetBlobRequest
-	22, // 22: cart.v1.CartService.Doctor:input_type -> cart.v1.DoctorRequest
-	25, // 23: cart.v1.CartService.AckHarnessRisk:input_type -> cart.v1.AckHarnessRiskRequest
-	27, // 24: cart.v1.CartService.HumanAction:input_type -> cart.v1.HumanActionRequest
-	29, // 25: cart.v1.CartService.StartPTY:input_type -> cart.v1.StartPTYRequest
-	32, // 26: cart.v1.CartService.AttachPTY:input_type -> cart.v1.PTYFrame
-	33, // 27: cart.v1.CartService.CleanRun:input_type -> cart.v1.CleanRunRequest
-	9,  // 28: cart.v1.CartService.EvalPlan:output_type -> cart.v1.EvalPlanResponse
-	11, // 29: cart.v1.CartService.ApproveAndStartRun:output_type -> cart.v1.ApproveAndStartRunResponse
-	15, // 30: cart.v1.CartService.GetRun:output_type -> cart.v1.GetRunResponse
-	17, // 31: cart.v1.CartService.ListRuns:output_type -> cart.v1.ListRunsResponse
-	19, // 32: cart.v1.CartService.SubscribeRunEvents:output_type -> cart.v1.RunEvent
-	21, // 33: cart.v1.CartService.GetBlob:output_type -> cart.v1.GetBlobResponse
-	24, // 34: cart.v1.CartService.Doctor:output_type -> cart.v1.DoctorResponse
-	26, // 35: cart.v1.CartService.AckHarnessRisk:output_type -> cart.v1.AckHarnessRiskResponse
-	28, // 36: cart.v1.CartService.HumanAction:output_type -> cart.v1.HumanActionResponse
-	30, // 37: cart.v1.CartService.StartPTY:output_type -> cart.v1.StartPTYResponse
-	32, // 38: cart.v1.CartService.AttachPTY:output_type -> cart.v1.PTYFrame
-	34, // 39: cart.v1.CartService.CleanRun:output_type -> cart.v1.CleanRunResponse
-	28, // [28:40] is the sub-list for method output_type
-	16, // [16:28] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	32, // 15: cart.v1.PTYFrame.resize:type_name -> cart.v1.PTYResize
+	5,  // 16: cart.v1.InputIssue.kind:type_name -> cart.v1.InputIssueKind
+	36, // 17: cart.v1.PreflightPlanResponse.missing_inputs:type_name -> cart.v1.InputIssue
+	36, // 18: cart.v1.PreflightPlanResponse.dirty_inputs:type_name -> cart.v1.InputIssue
+	9,  // 19: cart.v1.CartService.EvalPlan:input_type -> cart.v1.EvalPlanRequest
+	37, // 20: cart.v1.CartService.PreflightPlan:input_type -> cart.v1.PreflightPlanRequest
+	11, // 21: cart.v1.CartService.ApproveAndStartRun:input_type -> cart.v1.ApproveAndStartRunRequest
+	15, // 22: cart.v1.CartService.GetRun:input_type -> cart.v1.GetRunRequest
+	17, // 23: cart.v1.CartService.ListRuns:input_type -> cart.v1.ListRunsRequest
+	19, // 24: cart.v1.CartService.SubscribeRunEvents:input_type -> cart.v1.SubscribeRunEventsRequest
+	21, // 25: cart.v1.CartService.GetBlob:input_type -> cart.v1.GetBlobRequest
+	23, // 26: cart.v1.CartService.Doctor:input_type -> cart.v1.DoctorRequest
+	26, // 27: cart.v1.CartService.AckHarnessRisk:input_type -> cart.v1.AckHarnessRiskRequest
+	28, // 28: cart.v1.CartService.HumanAction:input_type -> cart.v1.HumanActionRequest
+	30, // 29: cart.v1.CartService.StartPTY:input_type -> cart.v1.StartPTYRequest
+	33, // 30: cart.v1.CartService.AttachPTY:input_type -> cart.v1.PTYFrame
+	34, // 31: cart.v1.CartService.CleanRun:input_type -> cart.v1.CleanRunRequest
+	10, // 32: cart.v1.CartService.EvalPlan:output_type -> cart.v1.EvalPlanResponse
+	38, // 33: cart.v1.CartService.PreflightPlan:output_type -> cart.v1.PreflightPlanResponse
+	12, // 34: cart.v1.CartService.ApproveAndStartRun:output_type -> cart.v1.ApproveAndStartRunResponse
+	16, // 35: cart.v1.CartService.GetRun:output_type -> cart.v1.GetRunResponse
+	18, // 36: cart.v1.CartService.ListRuns:output_type -> cart.v1.ListRunsResponse
+	20, // 37: cart.v1.CartService.SubscribeRunEvents:output_type -> cart.v1.RunEvent
+	22, // 38: cart.v1.CartService.GetBlob:output_type -> cart.v1.GetBlobResponse
+	25, // 39: cart.v1.CartService.Doctor:output_type -> cart.v1.DoctorResponse
+	27, // 40: cart.v1.CartService.AckHarnessRisk:output_type -> cart.v1.AckHarnessRiskResponse
+	29, // 41: cart.v1.CartService.HumanAction:output_type -> cart.v1.HumanActionResponse
+	31, // 42: cart.v1.CartService.StartPTY:output_type -> cart.v1.StartPTYResponse
+	33, // 43: cart.v1.CartService.AttachPTY:output_type -> cart.v1.PTYFrame
+	35, // 44: cart.v1.CartService.CleanRun:output_type -> cart.v1.CleanRunResponse
+	32, // [32:45] is the sub-list for method output_type
+	19, // [19:32] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_cart_v1_cart_proto_init() }
@@ -2565,8 +2864,8 @@ func file_cart_v1_cart_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cart_v1_cart_proto_rawDesc), len(file_cart_v1_cart_proto_rawDesc)),
-			NumEnums:      5,
-			NumMessages:   30,
+			NumEnums:      6,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

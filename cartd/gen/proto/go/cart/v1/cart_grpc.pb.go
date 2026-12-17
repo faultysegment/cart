@@ -20,6 +20,7 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	CartService_EvalPlan_FullMethodName           = "/cart.v1.CartService/EvalPlan"
+	CartService_PreflightPlan_FullMethodName      = "/cart.v1.CartService/PreflightPlan"
 	CartService_ApproveAndStartRun_FullMethodName = "/cart.v1.CartService/ApproveAndStartRun"
 	CartService_GetRun_FullMethodName             = "/cart.v1.CartService/GetRun"
 	CartService_ListRuns_FullMethodName           = "/cart.v1.CartService/ListRuns"
@@ -38,6 +39,7 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type CartServiceClient interface {
 	EvalPlan(ctx context.Context, in *EvalPlanRequest, opts ...grpc.CallOption) (*EvalPlanResponse, error)
+	PreflightPlan(ctx context.Context, in *PreflightPlanRequest, opts ...grpc.CallOption) (*PreflightPlanResponse, error)
 	ApproveAndStartRun(ctx context.Context, in *ApproveAndStartRunRequest, opts ...grpc.CallOption) (*ApproveAndStartRunResponse, error)
 	GetRun(ctx context.Context, in *GetRunRequest, opts ...grpc.CallOption) (*GetRunResponse, error)
 	ListRuns(ctx context.Context, in *ListRunsRequest, opts ...grpc.CallOption) (*ListRunsResponse, error)
@@ -63,6 +65,16 @@ func (c *cartServiceClient) EvalPlan(ctx context.Context, in *EvalPlanRequest, o
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EvalPlanResponse)
 	err := c.cc.Invoke(ctx, CartService_EvalPlan_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cartServiceClient) PreflightPlan(ctx context.Context, in *PreflightPlanRequest, opts ...grpc.CallOption) (*PreflightPlanResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreflightPlanResponse)
+	err := c.cc.Invoke(ctx, CartService_PreflightPlan_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -196,6 +208,7 @@ func (c *cartServiceClient) CleanRun(ctx context.Context, in *CleanRunRequest, o
 // for forward compatibility.
 type CartServiceServer interface {
 	EvalPlan(context.Context, *EvalPlanRequest) (*EvalPlanResponse, error)
+	PreflightPlan(context.Context, *PreflightPlanRequest) (*PreflightPlanResponse, error)
 	ApproveAndStartRun(context.Context, *ApproveAndStartRunRequest) (*ApproveAndStartRunResponse, error)
 	GetRun(context.Context, *GetRunRequest) (*GetRunResponse, error)
 	ListRuns(context.Context, *ListRunsRequest) (*ListRunsResponse, error)
@@ -219,6 +232,9 @@ type UnimplementedCartServiceServer struct{}
 
 func (UnimplementedCartServiceServer) EvalPlan(context.Context, *EvalPlanRequest) (*EvalPlanResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method EvalPlan not implemented")
+}
+func (UnimplementedCartServiceServer) PreflightPlan(context.Context, *PreflightPlanRequest) (*PreflightPlanResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreflightPlan not implemented")
 }
 func (UnimplementedCartServiceServer) ApproveAndStartRun(context.Context, *ApproveAndStartRunRequest) (*ApproveAndStartRunResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ApproveAndStartRun not implemented")
@@ -288,6 +304,24 @@ func _CartService_EvalPlan_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CartServiceServer).EvalPlan(ctx, req.(*EvalPlanRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CartService_PreflightPlan_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PreflightPlanRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CartServiceServer).PreflightPlan(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CartService_PreflightPlan_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CartServiceServer).PreflightPlan(ctx, req.(*PreflightPlanRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -482,6 +516,10 @@ var CartService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "EvalPlan",
 			Handler:    _CartService_EvalPlan_Handler,
+		},
+		{
+			MethodName: "PreflightPlan",
+			Handler:    _CartService_PreflightPlan_Handler,
 		},
 		{
 			MethodName: "ApproveAndStartRun",

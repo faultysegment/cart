@@ -6,6 +6,7 @@ option go_package = "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1;ca
 
 service CartService {
   rpc EvalPlan(EvalPlanRequest) returns (EvalPlanResponse);
+  rpc PreflightPlan(PreflightPlanRequest) returns (PreflightPlanResponse);
   rpc ApproveAndStartRun(ApproveAndStartRunRequest) returns (ApproveAndStartRunResponse);
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
@@ -64,6 +65,16 @@ enum PTYKind {
   PTY_KIND_VENDOR_LOGIN = 2;
   PTY_KIND_PAUSED_NODE_SHELL = 3;
   PTY_KIND_ANALYSIS = 4;
+}
+
+enum InputIssueKind {
+  INPUT_ISSUE_KIND_UNSPECIFIED = 0;
+  INPUT_ISSUE_KIND_ABSENT = 1;
+  INPUT_ISSUE_KIND_STAGED = 2;
+  INPUT_ISSUE_KIND_UNTRACKED = 3;
+  INPUT_ISSUE_KIND_IGNORED = 4;
+  INPUT_ISSUE_KIND_DIRECTORY = 5;
+  INPUT_ISSUE_KIND_MODIFIED = 6;
 }
 
 message OracleSpec {
@@ -260,4 +271,25 @@ message CleanRunRequest {
 
 message CleanRunResponse {
   bool cleaned = 1;
+}
+
+message InputIssue {
+  string node_id = 1;
+  string pattern = 2;
+  InputIssueKind kind = 3;
+  string detail = 4;
+  repeated string matched_paths = 5;
+}
+
+message PreflightPlanRequest {
+  string repo_dir = 1;
+  string filename = 2;
+  bytes source = 3;
+  bool include_dirty = 4;
+}
+
+message PreflightPlanResponse {
+  string graph_digest = 1;
+  repeated InputIssue missing_inputs = 2;
+  repeated InputIssue dirty_inputs = 3;
 }
