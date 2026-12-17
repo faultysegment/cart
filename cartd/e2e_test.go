@@ -34,6 +34,19 @@ func runBin(t *testing.T, dir string, env []string, bin string, args ...string) 
 	return strings.TrimSpace(string(out))
 }
 
+func waitForDaemonSocket(t *testing.T, sockPath string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for cartd unix socket %q", sockPath)
+}
+
 func TestEndToEndPrototypeWorkflow(t *testing.T) {
 	// Build both pure-Go CGO_ENABLED=0 binaries into temp dir.
 	binDir := t.TempDir()
@@ -105,14 +118,8 @@ fi
 		_, _ = daemonCmd.Process.Wait()
 	}()
 
-	// Wait for Unix socket to appear.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(sockPath); err == nil {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	// Wait for Unix socket to accept connections.
+	waitForDaemonSocket(t, sockPath)
 
 	// 1. Doctor & Ack
 	docOut := runBin(t, repoDir, cliEnv, cartBin, "doctor")
@@ -356,14 +363,7 @@ printf 'planned ok\n'
 		_, _ = daemonCmd.Process.Wait()
 	}()
 
-	sockDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(sockDeadline) {
-		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitForDaemonSocket(t, sockPath)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -685,14 +685,7 @@ fi
 		_, _ = daemonCmd.Process.Wait()
 	}()
 
-	sockDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(sockDeadline) {
-		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitForDaemonSocket(t, sockPath)
 
 	cliEnv := []string{
 		"CART_SOCKET=" + sockPath,
@@ -780,14 +773,7 @@ fi
 		_ = noReadyDaemon.Process.Signal(os.Interrupt)
 		_, _ = noReadyDaemon.Process.Wait()
 	}()
-	noReadyDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(noReadyDeadline) {
-		if c, derr := net.DialTimeout("unix", noReadySock, 50*time.Millisecond); derr == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitForDaemonSocket(t, noReadySock)
 	fallbackCmd := exec.Command(cartBin, "analyze", "--repo", repoDir)
 	fallbackCmd.Dir = tmp
 	fallbackCmd.Env = append(os.Environ(),
@@ -1066,20 +1052,25 @@ fi
 		_, _ = daemonCmd.Process.Wait()
 	}()
 
-	sockDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(sockDeadline) {
-		if c, err := net.DialTimeout("unix", sockPath, 50*time.Millisecond); err == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitForDaemonSocket(t, sockPath)
 
 	cliEnv := []string{
 		"CART_SOCKET=" + sockPath,
 		"CART_CONFIG=" + cfgPath,
 		"CART_STATE_DIR=" + stateDir,
 		"CART_DAEMON_BIN=" + cartdBin,
+	}
+
+	// Verify `cart analyze` does not eagerly create docs/cart/ before the session writes the spec.
+	noopShell := exec.Command(cartBin, "analyze", "--harness", "shell", "--repo", repoDir, "Noop Check")
+	noopShell.Dir = tmp
+	noopShell.Env = append(os.Environ(), cliEnv...)
+	noopShell.Stdin = strings.NewReader("exit 0\n")
+	if out, err := noopShell.CombinedOutput(); err != nil {
+		t.Fatalf("noop `cart analyze --harness shell` failed: %v\n%s", err, string(out))
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "docs", "cart")); !os.IsNotExist(err) {
+		t.Fatalf("expected `cart analyze` NOT to eagerly create docs/cart/, stat err=%v", err)
 	}
 
 	// (a) `cart analyze --harness mock --repo <dir> "OAuth2 device flow"` without --spec resolves
@@ -1110,6 +1101,7 @@ fi
 		spec1,
 		"OAuth2 device flow",
 		"Create parent directories (e.g., `docs/cart/`)",
+		"Once the user agrees the specification is complete",
 		"stage and commit only `" + spec1 + "`",
 		"git add -- " + spec1,
 		"never stage or commit unrelated working-tree files",
@@ -1128,6 +1120,8 @@ fi
 	}
 
 	// Second run with the same topic must resolve -2-spec.md without overwriting spec1.
+	// If midnight rolled over between runs 1 and 2, run a 3rd invocation on the new date so
+	// collision numbering (-2-spec.md) is always verified deterministically.
 	analyzeOut2 := runBin(t, tmp, cliEnv, cartBin, "analyze", "--harness", "mock", "--repo", repoDir, "OAuth2 device flow")
 	afterDate2 := time.Now().Format("2006-01-02")
 
@@ -1138,7 +1132,8 @@ fi
 	prompt2 := string(prompt2Raw)
 
 	spec2 := "docs/cart/" + dateUsed1 + "-oauth2-device-flow-2-spec.md"
-	if afterDate2 != dateUsed1 && !strings.Contains(prompt2, spec2) {
+	rolledMidnight := afterDate2 != dateUsed1 && !strings.Contains(prompt2, spec2)
+	if rolledMidnight {
 		spec2 = "docs/cart/" + afterDate2 + "-oauth2-device-flow-spec.md"
 	}
 	if !strings.Contains(analyzeOut2, "analysis ok: "+spec2) {
@@ -1161,6 +1156,16 @@ fi
 	}
 	if !bytes.Equal(spec1After, spec1Bytes) {
 		t.Fatalf("first spec %q was modified by second analysis run:\nbefore:\n%s\nafter:\n%s", spec1, string(spec1Bytes), string(spec1After))
+	}
+	if rolledMidnight {
+		analyzeOut3 := runBin(t, tmp, cliEnv, cartBin, "analyze", "--harness", "mock", "--repo", repoDir, "OAuth2 device flow")
+		spec3 := "docs/cart/" + afterDate2 + "-oauth2-device-flow-2-spec.md"
+		if !strings.Contains(analyzeOut3, "analysis ok: "+spec3) {
+			t.Fatalf("expected post-midnight collision run to produce %q, got:\n%s", spec3, analyzeOut3)
+		}
+		if _, err := os.Stat(filepath.Join(repoDir, filepath.FromSlash(spec3))); err != nil {
+			t.Fatalf("expected collided spec %q on disk: %v", spec3, err)
+		}
 	}
 
 	// (b) Live tui.Model configured with SpecPath: "" (auto mode):
@@ -1243,7 +1248,12 @@ fi
 	// Open ModalAnalyze (`s`) in auto mode and verify default docs/cart/YYYY-MM-DD-spec.md preview.
 	tuiDateBefore := time.Now().Format("2006-01-02")
 	sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
-	waitView("Analyze & Write Spec", "docs/cart/", "-spec.md")
+	tuiDateOpenAfter := time.Now().Format("2006-01-02")
+	wantInitialSpec := "docs/cart/" + tuiDateBefore + "-spec.md"
+	if !strings.Contains(obs.SnapshotView(), wantInitialSpec) && tuiDateOpenAfter != tuiDateBefore {
+		wantInitialSpec = "docs/cart/" + tuiDateOpenAfter + "-spec.md"
+	}
+	waitView("Analyze & Write Spec", wantInitialSpec)
 
 	// Type topic and verify live-previewed docs/cart/YYYY-MM-DD-billing-retry-flow-spec.md.
 	const tuiTopic = "Billing retry flow"
@@ -1251,8 +1261,10 @@ fi
 		sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	tuiDateAfter := time.Now().Format("2006-01-02")
+	tuiDateUsed := tuiDateBefore
 	tuiSpecPath := "docs/cart/" + tuiDateBefore + "-billing-retry-flow-spec.md"
 	if !strings.Contains(obs.SnapshotView(), tuiSpecPath) && tuiDateAfter != tuiDateBefore {
+		tuiDateUsed = tuiDateAfter
 		tuiSpecPath = "docs/cart/" + tuiDateAfter + "-billing-retry-flow-spec.md"
 	}
 	waitView("Analyze & Write Spec", tuiSpecPath)
@@ -1302,6 +1314,20 @@ fi
 	sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
 	waitView("Plan with LLM", tuiSpecPath)
 
+	// Return to main screen (`Esc`) and press `s` again -> typing the same topic live-previews -2-spec.md.
+	sendSync(tea.KeyMsg{Type: tea.KeyEsc})
+	waitView("cart tui", "Runs", "Graph & Nodes")
+	sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("s")})
+	for _, r := range tuiTopic {
+		sendSync(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	tuiDateSecondAfter := time.Now().Format("2006-01-02")
+	wantSecondPreview := "docs/cart/" + tuiDateUsed + "-billing-retry-flow-2-spec.md"
+	if !strings.Contains(obs.SnapshotView(), wantSecondPreview) && tuiDateSecondAfter != tuiDateUsed {
+		wantSecondPreview = "docs/cart/" + tuiDateSecondAfter + "-billing-retry-flow-spec.md"
+	}
+	waitView("Analyze & Write Spec", wantSecondPreview)
+
 	prog.Quit()
 	select {
 	case runErr := <-progErrCh:
@@ -1348,5 +1374,20 @@ fi
 	}
 	if evalResp.GetGraph().GetDigest() == "" || evalResp.GetGraph().GetTargetId() != "implement-auto-feature" {
 		t.Fatalf("unexpected EvalPlan result: %+v", evalResp)
+	}
+
+	// (c) Verify slugless `cart analyze` (no --spec, no topic) resolves docs/cart/<YYYY-MM-DD>-spec.md.
+	sluglessBefore := time.Now().Format("2006-01-02")
+	sluglessOut := runBin(t, tmp, cliEnv, cartBin, "analyze", "--harness", "mock", "--repo", repoDir)
+	sluglessAfter := time.Now().Format("2006-01-02")
+	wantSlugless := "docs/cart/" + sluglessBefore + "-spec.md"
+	if !strings.Contains(sluglessOut, "analysis ok: "+wantSlugless) && sluglessAfter != sluglessBefore {
+		wantSlugless = "docs/cart/" + sluglessAfter + "-spec.md"
+	}
+	if !strings.Contains(sluglessOut, "analysis ok: "+wantSlugless) {
+		t.Fatalf("expected slugless `cart analyze` output to contain %q, got:\n%s", "analysis ok: "+wantSlugless, sluglessOut)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, filepath.FromSlash(wantSlugless))); err != nil {
+		t.Fatalf("expected slugless spec %q on disk: %v", wantSlugless, err)
 	}
 }

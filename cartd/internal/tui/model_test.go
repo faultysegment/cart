@@ -1130,6 +1130,7 @@ func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing
 		t.Fatalf("expected whitespace config paths normalized, got plan=%q spec=%q", m.cfg.PlanPath, m.cfg.SpecPath)
 	}
 	m.exec = fe
+	m.nowFn = func() time.Time { return time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC) }
 	drainCmd(m, m.Init())
 
 	// 1) ModalAnalyze: Shift+Tab reverse cycling (0 -> 2 -> 1 -> 0) and blink routing per field.
@@ -1305,10 +1306,14 @@ func TestModelAnalyzeAutoSpecPathLivePreviewLockAndClearFallback(t *testing.T) {
 		t.Fatalf("expected auto ModalAnalyze initial state, got modal=%v auto=%v val=%q", m.modal, m.specPathAuto, m.specPathInput.Value())
 	}
 
-	// Typing in Field 0 live-updates Field 1.
+	// Typing in Field 0 live-updates Field 1, and backspacing live-updates Field 1 backwards.
 	typeString(m, "OAuth PKCE")
 	if !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-oauth-pkce-spec.md" {
 		t.Fatalf("expected live-updated spec path, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
+	}
+	_, _ = m.Update(keyMsg("backspace"))
+	if !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-oauth-pkc-spec.md" {
+		t.Fatalf("expected backspace in Field 0 to live-update spec path, got auto=%v val=%q", m.specPathAuto, m.specPathInput.Value())
 	}
 
 	// Clearing Field 0 back to empty reverts Field 1 to the slugless dated path while auto mode is active.
@@ -1331,7 +1336,12 @@ func TestModelAnalyzeAutoSpecPathLivePreviewLockAndClearFallback(t *testing.T) {
 		t.Fatalf("expected cursor movement in Field 1 not to lock specPathAuto")
 	}
 
-	// Editing Field 1 locks auto-update so subsequent Field 0 edits do not overwrite it.
+	// Editing Field 1 via backspace immediately locks auto-update.
+	_, _ = m.Update(keyMsg("backspace"))
+	if m.specPathAuto {
+		t.Fatalf("expected backspace edit in Field 1 to lock specPathAuto")
+	}
+	// Further manual edits in Field 1 keep auto-update locked so Field 0 edits do not overwrite it.
 	_, _ = m.Update(keyMsg("ctrl+u"))
 	typeString(m, "docs/custom.md")
 	if m.specPathAuto || m.specPathInput.Value() != "docs/custom.md" {
@@ -1362,6 +1372,29 @@ func TestModelAnalyzeAutoSpecPathLivePreviewLockAndClearFallback(t *testing.T) {
 	}
 	if m.cfg.SpecPath != "" {
 		t.Fatalf("expected cfg.SpecPath to remain unmodified '', got %q", m.cfg.SpecPath)
+	}
+
+	// Whitespace-only Field 1 on Enter also falls back to collision-free auto-generated path.
+	if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(plan.DefaultSpecDir)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(wantSpec)), []byte("# existing\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("s"))
+	typeString(m, "OAuth PKCE v2")
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("ctrl+u"))
+	typeString(m, "   ")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 2 {
+		t.Fatalf("expected 2 StartPTY calls, got %d", len(fc.startPTYCalls))
+	}
+	wantCollidedSpec := "docs/cart/2026-12-16-oauth-pkce-v2-2-spec.md"
+	if got := fc.startPTYCalls[1].GetSpecPath(); got != wantCollidedSpec {
+		t.Fatalf("expected whitespace Field 1 fallback to collided path %q, got %q", wantCollidedSpec, got)
 	}
 }
 
@@ -1412,6 +1445,28 @@ func TestModelAnalyzeSecondMainScreenPressGeneratesUniquePath(t *testing.T) {
 	if m.specPathInput.Value() != "docs/cart/2026-12-16-billing-2-spec.md" {
 		t.Fatalf("expected collision-free live path 'docs/cart/2026-12-16-billing-2-spec.md', got %q", m.specPathInput.Value())
 	}
+
+	// Completing a slugged session and pressing 's' from main screen again starts fresh in auto mode
+	// rather than reusing the previous slugged spec path, and re-typing the same topic increments to -3-spec.md.
+	fe.onAttachHook = func(_ string) {
+		p := filepath.Join(repo, filepath.FromSlash("docs/cart/2026-12-16-billing-2-spec.md"))
+		_ = os.WriteFile(p, []byte("# Billing v2\n"), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewPath != "docs/cart/2026-12-16-billing-2-spec.md" {
+		t.Fatalf("expected ModalSpecReview for billing-2, got modal=%v path=%q", m.modal, m.specReviewPath)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || !m.specPathAuto || m.specPathInput.Value() != "docs/cart/2026-12-16-2-spec.md" {
+		t.Fatalf("expected fresh auto path on main-screen 's' after slugged session, got modal=%v auto=%v val=%q",
+			m.modal, m.specPathAuto, m.specPathInput.Value())
+	}
+	typeString(m, "billing")
+	if m.specPathInput.Value() != "docs/cart/2026-12-16-billing-3-spec.md" {
+		t.Fatalf("expected third billing path 'docs/cart/2026-12-16-billing-3-spec.md', got %q", m.specPathInput.Value())
+	}
 }
 
 func TestModelAnalyzeReopenFromSpecReviewPreservesPathAndLocksAuto(t *testing.T) {
@@ -1447,6 +1502,31 @@ func TestModelAnalyzeReopenFromSpecReviewPreservesPathAndLocksAuto(t *testing.T)
 	typeString(m, "different topic")
 	if m.specPathInput.Value() != targetRel {
 		t.Fatalf("expected reopened path %q to stay locked while typing topic, got %q", targetRel, m.specPathInput.Value())
+	}
+
+	// Re-open via 's' from ModalSpecReview in error state (missing file) also preserves path and locks auto-update.
+	_, _ = m.Update(keyMsg("esc"))
+	fe.onAttachHook = nil
+	missingRel := "docs/cart/2026-12-16-missing-spec.md"
+	_, _ = m.Update(keyMsg("s"))
+	typeString(m, "missing")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewErr == "" || m.specReviewPath != missingRel {
+		t.Fatalf("expected missing spec error in ModalSpecReview for %q, got modal=%v err=%q path=%q", missingRel, m.modal, m.specReviewErr, m.specReviewPath)
+	}
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || m.specPathAuto || m.specPathInput.Value() != missingRel {
+		t.Fatalf("expected locked ModalAnalyze from error ModalSpecReview with %q, got modal=%v auto=%v val=%q", missingRel, m.modal, m.specPathAuto, m.specPathInput.Value())
+	}
+	typeString(m, "retry topic")
+	if m.specPathInput.Value() != missingRel {
+		t.Fatalf("expected error-reopened path %q to stay locked while typing topic, got %q", missingRel, m.specPathInput.Value())
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if got := fc.startPTYCalls[len(fc.startPTYCalls)-1].GetSpecPath(); got != missingRel {
+		t.Fatalf("expected StartPTY after reopen to preserve %q, got %q", missingRel, got)
 	}
 }
 
@@ -1487,6 +1567,40 @@ func TestModelSpecReviewEditCreatesParentDirsAndHandlesMkdirFailure(t *testing.T
 		t.Fatalf("expected lastSessionSpecPath=%q after editing valid spec, got %q", specRel, m.lastSessionSpecPath)
 	}
 
+	// Returning to main screen and pressing 'p' auto-fills the spec created/edited via 'e'.
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != specRel {
+		t.Fatalf("expected ModalPlan auto-filled with edited spec %q, got modal=%v val=%q", specRel, m.modal, m.specPathInput.Value())
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// Pressing 'e' in ModalSpecReview when specReviewPath is empty falls back to docs/cart/spec.md.
+	fallbackRepo := t.TempDir()
+	feFallback := &fakeExecFactory{}
+	mFallback := NewModel(fc, Config{RepoDir: fallbackRepo, PlanPath: "plan.star"})
+	mFallback.exec = feFallback
+	drainCmd(mFallback, mFallback.Init())
+	mFallback.modal = ModalSpecReview
+	mFallback.specReviewPath = ""
+	mFallback.specReviewErr = "not found"
+	wantFallbackFull := filepath.Join(fallbackRepo, filepath.FromSlash(plan.DefaultSpecFallback))
+	var fallbackDirExisted bool
+	feFallback.onEditHook = func(path string) {
+		fi, err := os.Stat(filepath.Dir(path))
+		fallbackDirExisted = err == nil && fi.IsDir()
+		_ = os.WriteFile(path, []byte("# Fallback Spec\n"), 0o644)
+	}
+	_, cmd = mFallback.Update(keyMsg("e"))
+	drainCmd(mFallback, cmd)
+	if !fallbackDirExisted || len(feFallback.editedFiles) != 1 || feFallback.editedFiles[0] != wantFallbackFull {
+		t.Fatalf("expected fallback EditFile(%q) with docs/cart created, dirExisted=%v edited=%+v",
+			wantFallbackFull, fallbackDirExisted, feFallback.editedFiles)
+	}
+	if mFallback.lastSessionSpecPath != plan.DefaultSpecFallback {
+		t.Fatalf("expected fallback lastSessionSpecPath=%q, got %q", plan.DefaultSpecFallback, mFallback.lastSessionSpecPath)
+	}
+
 	// 2) If MkdirAll fails (e.g. "docs" is a regular file), surface status error and do NOT invoke EditFile.
 	blockedRepo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(blockedRepo, "docs"), []byte("blocker"), 0o644); err != nil {
@@ -1507,9 +1621,12 @@ func TestModelSpecReviewEditCreatesParentDirsAndHandlesMkdirFailure(t *testing.T
 	if len(feBlocked.editedFiles) != 0 {
 		t.Fatalf("expected EditFile not called when MkdirAll fails, got %+v", feBlocked.editedFiles)
 	}
-	if mBlocked.modal != ModalSpecReview || !mBlocked.statusErr || mBlocked.statusMsg == "" {
-		t.Fatalf("expected error status and ModalSpecReview preserved on MkdirAll failure, got modal=%v err=%v status=%q",
+	if mBlocked.modal != ModalSpecReview || !mBlocked.statusErr || !strings.Contains(mBlocked.statusMsg, "Create spec directory failed") {
+		t.Fatalf("expected Create spec directory error status and ModalSpecReview preserved on MkdirAll failure, got modal=%v err=%v status=%q",
 			mBlocked.modal, mBlocked.statusErr, mBlocked.statusMsg)
+	}
+	if v := mBlocked.View(); !strings.Contains(v, "Create spec directory failed") {
+		t.Fatalf("expected ModalSpecReview View to display MkdirAll failure banner, got:\n%s", v)
 	}
 }
 
@@ -1585,6 +1702,40 @@ func TestModelPlanInSessionSpecHandoffAndFailedLoadPreservation(t *testing.T) {
 	if m.modal != ModalPlan || m.specPathInput.Value() != validSpecRel {
 		t.Fatalf("expected ModalPlan to retain %q after failed load, got modal=%v val=%q", validSpecRel, m.modal, m.specPathInput.Value())
 	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// Editing a missing spec to whitespace-only fails reload and preserves previous lastSessionSpecPath,
+	// whereas editing it to valid content updates lastSessionSpecPath for subsequent 'p' presses.
+	editedSpecRel := "docs/cart/2026-12-16-edited-spec.md"
+	m.modal = ModalSpecReview
+	m.specReviewPath = editedSpecRel
+	m.specReviewErr = "not found"
+	fe.onEditHook = func(path string) {
+		_ = os.WriteFile(path, []byte("   \n\t "), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || !strings.Contains(m.specReviewErr, "empty") {
+		t.Fatalf("expected empty spec error after whitespace edit, got modal=%v err=%q", m.modal, m.specReviewErr)
+	}
+	if m.lastSessionSpecPath != validSpecRel {
+		t.Fatalf("failed edit reload overwrote lastSessionSpecPath: got %q, want %q", m.lastSessionSpecPath, validSpecRel)
+	}
+
+	fe.onEditHook = func(path string) {
+		_ = os.WriteFile(path, []byte("# Edited Spec\n- updated\n"), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview || m.specReviewErr != "" || m.lastSessionSpecPath != editedSpecRel {
+		t.Fatalf("expected valid edit to update lastSessionSpecPath=%q, got modal=%v err=%q last=%q",
+			editedSpecRel, m.modal, m.specReviewErr, m.lastSessionSpecPath)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || m.specPathInput.Value() != editedSpecRel {
+		t.Fatalf("expected ModalPlan to auto-fill edited spec %q, got modal=%v val=%q", editedSpecRel, m.modal, m.specPathInput.Value())
+	}
 }
 
 func TestModelAnalyzeExplicitConfigSpecPathPreservedAndLocked(t *testing.T) {
@@ -1620,6 +1771,14 @@ func TestModelAnalyzeExplicitConfigSpecPathPreservedAndLocked(t *testing.T) {
 	}
 	if m.cfg.SpecPath != "custom/my-spec.md" {
 		t.Fatalf("expected cfg.SpecPath preserved verbatim, got %q", m.cfg.SpecPath)
+	}
+
+	// Returning to main screen and pressing 's' again keeps explicit --spec locked (never switches to auto docs/cart/).
+	_, _ = m.Update(keyMsg("esc"))
+	_, _ = m.Update(keyMsg("s"))
+	if m.modal != ModalAnalyze || m.specPathAuto || m.specPathInput.Value() != "custom/my-spec.md" {
+		t.Fatalf("expected second 's' press to preserve explicit --spec locked, got modal=%v auto=%v val=%q",
+			m.modal, m.specPathAuto, m.specPathInput.Value())
 	}
 }
 

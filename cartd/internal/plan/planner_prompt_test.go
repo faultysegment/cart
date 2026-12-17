@@ -33,8 +33,13 @@ func TestBuildPlannerPromptContainsDSLSpecHarnessesAndGoal(t *testing.T) {
 }
 
 func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
-	// Default / whitespace specPath falls back to docs/cart/spec.md and omits User goal when blank.
+	// Empty and whitespace-only specPath both fall back deterministically to docs/cart/spec.md
+	// and omit User goal when blank.
+	pEmpty := BuildAnalysisPrompt("", "")
 	pDefault := BuildAnalysisPrompt("   ", "   ")
+	if pEmpty != pDefault {
+		t.Fatalf("expected empty and whitespace-only BuildAnalysisPrompt calls to match\nempty:\n%s\nwhitespace:\n%s", pEmpty, pDefault)
+	}
 	for _, want := range []string{
 		"`docs/cart/spec.md`",
 		"grill-with-doc",
@@ -51,6 +56,7 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 		"verification/oracle",
 		"English Markdown specification",
 		"Create parent directories (e.g., `docs/cart/`) if they do not exist when writing `docs/cart/spec.md`",
+		"Once the user agrees the specification is complete",
 		"if the workspace is a Git repository",
 		"stage and commit only `docs/cart/spec.md`",
 		"`git add -- docs/cart/spec.md`",
@@ -67,14 +73,22 @@ func TestBuildAnalysisPromptDefaultsCustomPathGoalAndGrillRules(t *testing.T) {
 		t.Fatalf("expected blank userGoal to be omitted from analysis prompt:\n%s", pDefault)
 	}
 
-	// Custom specPath and non-empty userGoal are trimmed and embedded.
+	// Custom specPath and non-empty userGoal are trimmed, deterministic, and embedded.
 	pCustom := BuildAnalysisPrompt("  docs/cart/2026-12-17-auth-spec.md  ", "  Design OAuth device flow  ")
+	if pCustom2 := BuildAnalysisPrompt("docs/cart/2026-12-17-auth-spec.md", "Design OAuth device flow"); pCustom != pCustom2 {
+		t.Fatalf("expected BuildAnalysisPrompt to be deterministic across trimmed inputs")
+	}
 	for _, want := range []string{
 		"`docs/cart/2026-12-17-auth-spec.md`",
 		"User goal:\nDesign OAuth device flow",
 		"Create parent directories (e.g., `docs/cart/`) if they do not exist when writing `docs/cart/2026-12-17-auth-spec.md`",
+		"Once the user agrees the specification is complete",
+		"if the workspace is a Git repository",
 		"stage and commit only `docs/cart/2026-12-17-auth-spec.md`",
 		"`git add -- docs/cart/2026-12-17-auth-spec.md`",
+		"`git commit`",
+		"never stage or commit unrelated working-tree files",
+		"if committing is not possible, report why clearly without modifying unrelated files",
 		"exit to review `docs/cart/2026-12-17-auth-spec.md` and proceed to planning",
 	} {
 		if !strings.Contains(pCustom, want) {

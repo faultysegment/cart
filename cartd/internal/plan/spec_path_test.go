@@ -35,6 +35,16 @@ func TestSlugifyTopicNormalizationAndEdgeCases(t *testing.T) {
 			want:  "hello-world",
 		},
 		{
+			name:  "backslashes and version dots collapsed",
+			topic: `pkg\auth\v1.2.3-rc_1+build.4`,
+			want:  "pkg-auth-v1-2-3-rc-1-build-4",
+		},
+		{
+			name:  "digits only preserved",
+			topic: "  2026  ",
+			want:  "2026",
+		},
+		{
 			name:  "empty string",
 			topic: "",
 			want:  "",
@@ -64,6 +74,15 @@ func TestSlugifyTopicNormalizationAndEdgeCases(t *testing.T) {
 			}
 			if strings.HasPrefix(got, "-") || strings.HasSuffix(got, "-") {
 				t.Fatalf("SlugifyTopic(%q) = %q has leading or trailing hyphen", tc.topic, got)
+			}
+			if strings.Contains(got, "--") {
+				t.Fatalf("SlugifyTopic(%q) = %q contains consecutive hyphens", tc.topic, got)
+			}
+			for i := 0; i < len(got); i++ {
+				b := got[i]
+				if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+					t.Fatalf("SlugifyTopic(%q) = %q contains non-ASCII-slug byte %q at index %d", tc.topic, got, b, i)
+				}
 			}
 		})
 	}
@@ -133,8 +152,11 @@ func TestSlugifyTopicMaxLengthCap(t *testing.T) {
 			if len(got) > maxSpecSlugLen {
 				t.Fatalf("SlugifyTopic(%q) length %d exceeds cap %d", tc.topic, len(got), maxSpecSlugLen)
 			}
-			if strings.HasSuffix(got, "-") {
-				t.Fatalf("SlugifyTopic(%q) = %q ends with hyphen", tc.topic, got)
+			if strings.HasPrefix(got, "-") || strings.HasSuffix(got, "-") {
+				t.Fatalf("SlugifyTopic(%q) = %q has leading or trailing hyphen", tc.topic, got)
+			}
+			if strings.Contains(got, "--") {
+				t.Fatalf("SlugifyTopic(%q) = %q contains consecutive hyphens", tc.topic, got)
 			}
 		})
 	}
@@ -178,11 +200,20 @@ func TestGenerateSpecPathCollisionsSluggedAndSlugless(t *testing.T) {
 	now := time.Date(2026, time.December, 17, 10, 0, 0, 0, time.UTC)
 	repoDir := t.TempDir()
 	specDir := filepath.Join(repoDir, filepath.FromSlash(DefaultSpecDir))
+
+	// Probing a fresh repoDir without docs/cart/ returns base candidate without eagerly creating docs/cart/.
+	if got, want := GenerateSpecPath(repoDir, "Auth Flow", now), "docs/cart/2026-12-17-auth-flow-spec.md"; got != want {
+		t.Fatalf("first slugged path (missing docs/cart) = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "docs")); !os.IsNotExist(err) {
+		t.Fatalf("expected GenerateSpecPath NOT to create docs/ eagerly, stat err=%v", err)
+	}
+
 	if err := os.MkdirAll(specDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1) Slugged collisions across regular file, directory, and dangling symlink.
+	// 1) Slugged collisions across regular file, directory, dangling symlink, and valid symlink.
 	if got, want := GenerateSpecPath(repoDir, "Auth Flow", now), "docs/cart/2026-12-17-auth-flow-spec.md"; got != want {
 		t.Fatalf("first slugged path = %q, want %q", got, want)
 	}
@@ -211,6 +242,14 @@ func TestGenerateSpecPathCollisionsSluggedAndSlugless(t *testing.T) {
 		t.Fatalf("after dangling symlink collision = %q, want %q", got, want)
 	}
 
+	// Occupy -4 with a valid symlink -> should select -5.
+	if err := os.Symlink("2026-12-17-auth-flow-spec.md", filepath.Join(specDir, "2026-12-17-auth-flow-4-spec.md")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := GenerateSpecPath(repoDir, "Auth Flow", now), "docs/cart/2026-12-17-auth-flow-5-spec.md"; got != want {
+		t.Fatalf("after valid symlink collision = %q, want %q", got, want)
+	}
+
 	// 2) Slugless collisions across regular file, directory, and dangling symlink.
 	if got, want := GenerateSpecPath(repoDir, "!!!", now), "docs/cart/2026-12-17-spec.md"; got != want {
 		t.Fatalf("first slugless path = %q, want %q", got, want)
@@ -232,6 +271,33 @@ func TestGenerateSpecPathCollisionsSluggedAndSlugless(t *testing.T) {
 	}
 	if got, want := GenerateSpecPath(repoDir, "日本語", now), "docs/cart/2026-12-17-4-spec.md"; got != want {
 		t.Fatalf("slugless after dangling symlink = %q, want %q", got, want)
+	}
+
+	// 3) Gap filling and >48-char capped slug collision.
+	longTopic := "implement deterministic spec path generation feature"
+	const wantLongBase = "docs/cart/2026-12-17-implement-deterministic-spec-path-generation-spec.md"
+	const wantLongSecond = "docs/cart/2026-12-17-implement-deterministic-spec-path-generation-2-spec.md"
+	const wantLongFourth = "docs/cart/2026-12-17-implement-deterministic-spec-path-generation-4-spec.md"
+	if got := GenerateSpecPath(repoDir, longTopic, now); got != wantLongBase {
+		t.Fatalf("long topic base = %q, want %q", got, wantLongBase)
+	}
+	// Occupy base and -3 (leaving -2 open) -> picks -2; once -2 occupied -> skips -3 and picks -4.
+	for _, name := range []string{
+		"2026-12-17-implement-deterministic-spec-path-generation-spec.md",
+		"2026-12-17-implement-deterministic-spec-path-generation-3-spec.md",
+	} {
+		if err := os.WriteFile(filepath.Join(specDir, name), []byte("# spec\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := GenerateSpecPath(repoDir, longTopic, now); got != wantLongSecond {
+		t.Fatalf("long topic gap fill = %q, want %q", got, wantLongSecond)
+	}
+	if err := os.WriteFile(filepath.Join(specDir, "2026-12-17-implement-deterministic-spec-path-generation-2-spec.md"), []byte("# spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := GenerateSpecPath(repoDir, longTopic, now); got != wantLongFourth {
+		t.Fatalf("long topic skip occupied -3 = %q, want %q", got, wantLongFourth)
 	}
 }
 
