@@ -117,6 +117,29 @@ func (s *Server) EvalPlan(_ context.Context, req *cartv1.EvalPlanRequest) (*cart
 	}, nil
 }
 
+func (s *Server) PreflightPlan(ctx context.Context, req *cartv1.PreflightPlanRequest) (*cartv1.PreflightPlanResponse, error) {
+	if strings.TrimSpace(req.GetRepoDir()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "repo_dir is required")
+	}
+	filename := req.GetFilename()
+	if filename == "" {
+		filename = "plan.star"
+	}
+	g, err := plan.Eval(filename, req.GetSource(), plan.DefaultEvalOptions())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "eval plan: %v", err)
+	}
+	res, err := s.deps.Orchestrator.PreflightPlan(ctx, req.GetRepoDir(), g, req.GetIncludeDirty())
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+	}
+	return &cartv1.PreflightPlanResponse{
+		GraphDigest:   res.GraphDigest,
+		MissingInputs: inputIssuesToProto(res.MissingInputs),
+		DirtyInputs:   inputIssuesToProto(res.DirtyInputs),
+	}, nil
+}
+
 func (s *Server) ApproveAndStartRun(ctx context.Context, req *cartv1.ApproveAndStartRunRequest) (*cartv1.ApproveAndStartRunResponse, error) {
 	filename := req.GetFilename()
 	if filename == "" {
@@ -693,5 +716,45 @@ func runStatusToProto(s engine.RunStatus) cartv1.RunStatus {
 		return cartv1.RunStatus_RUN_STATUS_FAILED
 	default:
 		return cartv1.RunStatus_RUN_STATUS_UNSPECIFIED
+	}
+}
+
+func inputIssuesToProto(issues []engine.InputIssue) []*cartv1.InputIssue {
+	if len(issues) == 0 {
+		return nil
+	}
+	out := make([]*cartv1.InputIssue, 0, len(issues))
+	for _, iss := range issues {
+		var matched []string
+		if len(iss.MatchedPaths) > 0 {
+			matched = append([]string(nil), iss.MatchedPaths...)
+		}
+		out = append(out, &cartv1.InputIssue{
+			NodeId:       iss.NodeID,
+			Pattern:      iss.Pattern,
+			Kind:         inputIssueKindToProto(iss.Kind),
+			Detail:       iss.Detail,
+			MatchedPaths: matched,
+		})
+	}
+	return out
+}
+
+func inputIssueKindToProto(k engine.InputIssueKind) cartv1.InputIssueKind {
+	switch k {
+	case engine.InputIssueAbsent:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_ABSENT
+	case engine.InputIssueStaged:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_STAGED
+	case engine.InputIssueUntracked:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_UNTRACKED
+	case engine.InputIssueIgnored:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_IGNORED
+	case engine.InputIssueDirectory:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_DIRECTORY
+	case engine.InputIssueModified:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_MODIFIED
+	default:
+		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_UNSPECIFIED
 	}
 }

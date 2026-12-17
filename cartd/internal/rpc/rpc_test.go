@@ -896,7 +896,7 @@ func TestStartPTYAnalysisSpecPathFallbackAndNoEagerMkdir(t *testing.T) {
 		for _, want := range []string{
 			"Create parent directories (e.g., `docs/cart/`) if they do not exist when writing `" + matchedPath + "`",
 			"stage and commit only `" + matchedPath + "`",
-			"`git add -- " + matchedPath + "`",
+			"`git add -- " + matchedPath + ` && git commit --only -m "docs(cart): add spec ` + filepath.Base(matchedPath) + `" -- ` + matchedPath + "`",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("analysis PTY output missing %q, got:\n%s", want, got)
@@ -1066,4 +1066,330 @@ func TestStartPTYAnalysisSpecPathFallbackAndNoEagerMkdir(t *testing.T) {
 			}
 		}
 	})
+}
+
+func runGitInTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, string(out))
+	}
+}
+
+func TestPreflightPlanStructuredIssuesAndDirtyToggle(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "preflight.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	repo := initTestRepo(t)
+	// Commit .gitignore so ignored/secret.txt is classified as IGNORED under both include_dirty modes.
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInTest(t, repo, "add", ".gitignore")
+	runGitInTest(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add gitignore")
+
+	// 1) Modify committed file a/f.txt -> MODIFIED dirty_inputs warning when include_dirty=false.
+	if err := os.WriteFile(filepath.Join(repo, "a", "f.txt"), []byte("modified locally\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 2) Stage new file docs/cart/staged-spec.md -> STAGED missing when include_dirty=false.
+	if err := os.MkdirAll(filepath.Join(repo, "docs", "cart"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "cart", "staged-spec.md"), []byte("# staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInTest(t, repo, "add", "docs/cart/staged-spec.md")
+	// 3) Untracked file docs/cart/untracked-spec.md -> UNTRACKED missing when include_dirty=false.
+	if err := os.WriteFile(filepath.Join(repo, "docs", "cart", "untracked-spec.md"), []byte("# untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 4) Ignored file ignored/secret.txt -> IGNORED missing for both include_dirty=false and true.
+	if err := os.MkdirAll(filepath.Join(repo, "ignored"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "ignored", "secret.txt"), []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	planSrc := []byte(`
+def plan(root):
+    return node(
+        id="n1",
+        base=root,
+        goal="check preflight",
+        inputs=[
+            "a/f.txt",
+            "docs/cart/staged-spec.md",
+            "docs/cart/untracked-spec.md",
+            "ignored/secret.txt",
+            "a",
+            "does/not/exist.txt",
+        ],
+        allow_write=["a/**"],
+        executor="mock",
+        oracle=cmd("true"),
+        retries=0,
+    )
+`)
+
+	// EvalPlan must remain pure and succeed even when declared inputs do not exist on disk.
+	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{Source: planSrc})
+	if err != nil {
+		t.Fatalf("EvalPlan failed on nonexistent/uncommitted inputs: %v", err)
+	}
+	wantDigest := evalResp.GetGraph().GetDigest()
+	if wantDigest == "" {
+		t.Fatal("EvalPlan returned empty graph digest")
+	}
+
+	// PreflightPlan with include_dirty=false (and empty filename defaulting to "plan.star").
+	cleanResp, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+		RepoDir:      repo,
+		Source:       planSrc,
+		IncludeDirty: false,
+	})
+	if err != nil {
+		t.Fatalf("PreflightPlan(include_dirty=false): %v", err)
+	}
+	if cleanResp.GetGraphDigest() != wantDigest {
+		t.Fatalf("PreflightPlan(include_dirty=false) digest=%q, want %q", cleanResp.GetGraphDigest(), wantDigest)
+	}
+
+	gotMissingClean := make(map[string]*cartv1.InputIssue, len(cleanResp.GetMissingInputs()))
+	for _, iss := range cleanResp.GetMissingInputs() {
+		if iss.GetNodeId() != "n1" {
+			t.Fatalf("unexpected node_id %q on missing issue %+v", iss.GetNodeId(), iss)
+		}
+		if iss.GetDetail() == "" {
+			t.Fatalf("expected non-empty detail on missing issue %+v", iss)
+		}
+		gotMissingClean[iss.GetPattern()] = iss
+	}
+	wantMissingClean := map[string]cartv1.InputIssueKind{
+		"docs/cart/staged-spec.md":    cartv1.InputIssueKind_INPUT_ISSUE_KIND_STAGED,
+		"docs/cart/untracked-spec.md": cartv1.InputIssueKind_INPUT_ISSUE_KIND_UNTRACKED,
+		"ignored/secret.txt":          cartv1.InputIssueKind_INPUT_ISSUE_KIND_IGNORED,
+		"a":                           cartv1.InputIssueKind_INPUT_ISSUE_KIND_DIRECTORY,
+		"does/not/exist.txt":          cartv1.InputIssueKind_INPUT_ISSUE_KIND_ABSENT,
+	}
+	if len(gotMissingClean) != len(wantMissingClean) {
+		t.Fatalf("PreflightPlan(include_dirty=false) missing count=%d, want %d: %+v", len(gotMissingClean), len(wantMissingClean), cleanResp.GetMissingInputs())
+	}
+	for pat, wantKind := range wantMissingClean {
+		iss, ok := gotMissingClean[pat]
+		if !ok {
+			t.Fatalf("PreflightPlan(include_dirty=false) missing expected pattern %q", pat)
+		}
+		if iss.GetKind() != wantKind {
+			t.Fatalf("pattern %q kind=%v, want %v", pat, iss.GetKind(), wantKind)
+		}
+	}
+	if got := gotMissingClean["docs/cart/staged-spec.md"].GetMatchedPaths(); len(got) != 1 || got[0] != "docs/cart/staged-spec.md" {
+		t.Fatalf("STAGED matched_paths=%v, want [docs/cart/staged-spec.md]", got)
+	}
+	if got := gotMissingClean["docs/cart/untracked-spec.md"].GetMatchedPaths(); len(got) != 1 || got[0] != "docs/cart/untracked-spec.md" {
+		t.Fatalf("UNTRACKED matched_paths=%v, want [docs/cart/untracked-spec.md]", got)
+	}
+	if got := gotMissingClean["ignored/secret.txt"].GetMatchedPaths(); len(got) != 1 || got[0] != "ignored/" {
+		t.Fatalf("IGNORED matched_paths=%v, want [ignored/]", got)
+	}
+	if !strings.Contains(gotMissingClean["a"].GetDetail(), "a/**") {
+		t.Fatalf("DIRECTORY detail=%q, want hint for a/**", gotMissingClean["a"].GetDetail())
+	}
+
+	if len(cleanResp.GetDirtyInputs()) != 1 {
+		t.Fatalf("PreflightPlan(include_dirty=false) dirty_inputs=%+v, want 1 MODIFIED issue", cleanResp.GetDirtyInputs())
+	}
+	dirtyIss := cleanResp.GetDirtyInputs()[0]
+	if dirtyIss.GetNodeId() != "n1" || dirtyIss.GetPattern() != "a/f.txt" || dirtyIss.GetKind() != cartv1.InputIssueKind_INPUT_ISSUE_KIND_MODIFIED {
+		t.Fatalf("unexpected dirty issue: %+v", dirtyIss)
+	}
+	if got := dirtyIss.GetMatchedPaths(); len(got) != 1 || got[0] != "a/f.txt" {
+		t.Fatalf("MODIFIED matched_paths=%v, want [a/f.txt]", got)
+	}
+	if dirtyIss.GetDetail() == "" {
+		t.Fatal("expected non-empty detail on MODIFIED dirty issue")
+	}
+
+	// PreflightPlan with include_dirty=true resolves STAGED, UNTRACKED, and MODIFIED,
+	// while IGNORED, DIRECTORY, and ABSENT remain blocking missing_inputs.
+	dirtyResp, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+		RepoDir:      repo,
+		Filename:     "custom.star",
+		Source:       planSrc,
+		IncludeDirty: true,
+	})
+	if err != nil {
+		t.Fatalf("PreflightPlan(include_dirty=true): %v", err)
+	}
+	if dirtyResp.GetGraphDigest() != wantDigest {
+		t.Fatalf("PreflightPlan(include_dirty=true) digest=%q, want %q", dirtyResp.GetGraphDigest(), wantDigest)
+	}
+	if len(dirtyResp.GetDirtyInputs()) != 0 {
+		t.Fatalf("PreflightPlan(include_dirty=true) expected 0 dirty_inputs, got %+v", dirtyResp.GetDirtyInputs())
+	}
+	gotMissingDirty := make(map[string]cartv1.InputIssueKind, len(dirtyResp.GetMissingInputs()))
+	for _, iss := range dirtyResp.GetMissingInputs() {
+		gotMissingDirty[iss.GetPattern()] = iss.GetKind()
+	}
+	wantMissingDirty := map[string]cartv1.InputIssueKind{
+		"ignored/secret.txt": cartv1.InputIssueKind_INPUT_ISSUE_KIND_IGNORED,
+		"a":                  cartv1.InputIssueKind_INPUT_ISSUE_KIND_DIRECTORY,
+		"does/not/exist.txt": cartv1.InputIssueKind_INPUT_ISSUE_KIND_ABSENT,
+	}
+	if len(gotMissingDirty) != len(wantMissingDirty) {
+		t.Fatalf("PreflightPlan(include_dirty=true) missing=%+v, want %+v", gotMissingDirty, wantMissingDirty)
+	}
+	for pat, wantKind := range wantMissingDirty {
+		if gotMissingDirty[pat] != wantKind {
+			t.Fatalf("PreflightPlan(include_dirty=true) pattern %q kind=%v, want %v", pat, gotMissingDirty[pat], wantKind)
+		}
+	}
+}
+
+func TestPreflightPlanValidationErrors(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "preflight-err.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	validPlan := []byte(`
+def plan(root):
+    return node(id="n1", base=root, goal="noop", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`)
+	repo := initTestRepo(t)
+
+	// Empty and whitespace-only repo_dir -> InvalidArgument.
+	for _, repoDir := range []string{"", "   \t\n "} {
+		if _, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+			RepoDir: repoDir,
+			Source:  validPlan,
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("PreflightPlan(repo_dir=%q) code=%v (err=%v), want InvalidArgument", repoDir, status.Code(err), err)
+		}
+	}
+
+	// Invalid Starlark -> InvalidArgument.
+	if _, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+		RepoDir:  repo,
+		Filename: "broken.star",
+		Source:   []byte("def plan(:\n"),
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("PreflightPlan(invalid starlark) code=%v (err=%v), want InvalidArgument", status.Code(err), err)
+	}
+
+	// Non-Git directory -> FailedPrecondition.
+	nonGitDir := t.TempDir()
+	if _, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+		RepoDir: nonGitDir,
+		Source:  validPlan,
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("PreflightPlan(non-git dir) code=%v (err=%v), want FailedPrecondition", status.Code(err), err)
+	}
+
+	// Git repo with unborn/unresolvable HEAD -> FailedPrecondition.
+	emptyGitDir := t.TempDir()
+	runGitInTest(t, emptyGitDir, "init", "-b", "main")
+	if _, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+		RepoDir: emptyGitDir,
+		Source:  validPlan,
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("PreflightPlan(unborn HEAD) code=%v (err=%v), want FailedPrecondition", status.Code(err), err)
+	}
+}
+
+func TestEvalPlanPureAndApproveAndStartRunFailsFastOnMissingInputs(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "preflight-start.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	repo := initTestRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, "docs", "cart"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "cart", "staged-spec.md"), []byte("# spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitInTest(t, repo, "add", "docs/cart/staged-spec.md")
+
+	planSrc := []byte(`
+def plan(root):
+    return node(
+        id="n1",
+        base=root,
+        goal="read staged spec",
+        inputs=["docs/cart/staged-spec.md", "docs/cart/nonexistent-spec.md"],
+        allow_write=["a/**"],
+        executor="mock",
+        oracle=cmd("true"),
+        retries=0,
+    )
+`)
+
+	// EvalPlan remains pure and succeeds even when inputs do not exist on disk.
+	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+		Filename: "plan.star",
+		Source:   planSrc,
+	})
+	if err != nil || evalResp.GetGraph().GetDigest() == "" {
+		t.Fatalf("EvalPlan failed on missing inputs: resp=%+v err=%v", evalResp, err)
+	}
+
+	// ApproveAndStartRun must fail fast with FailedPrecondition and create zero runs.
+	_, err = client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+		RepoDir:        repo,
+		Filename:       "plan.star",
+		Source:         planSrc,
+		ExpectedDigest: evalResp.GetGraph().GetDigest(),
+		IncludeDirty:   false,
+	})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ApproveAndStartRun(missing inputs) code=%v (err=%v), want FailedPrecondition", status.Code(err), err)
+	}
+	if !strings.Contains(err.Error(), "docs/cart/staged-spec.md") || !strings.Contains(err.Error(), "docs/cart/nonexistent-spec.md") {
+		t.Fatalf("ApproveAndStartRun error missing expected input diagnostics: %v", err)
+	}
+
+	runsResp, err := client.ListRuns(ctx, &cartv1.ListRunsRequest{})
+	if err != nil {
+		t.Fatalf("ListRuns: %v", err)
+	}
+	if len(runsResp.GetRuns()) != 0 {
+		t.Fatalf("expected 0 runs after failed ApproveAndStartRun, got %d: %+v", len(runsResp.GetRuns()), runsResp.GetRuns())
+	}
 }
