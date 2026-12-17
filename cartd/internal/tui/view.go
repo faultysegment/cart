@@ -11,6 +11,7 @@ import (
 var (
 	styleHeader      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("229")).Background(lipgloss.Color("57")).Padding(0, 1)
 	styleStatusOK    = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	styleStatusWarn  = lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Bold(true)
 	styleStatusErr   = lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Bold(true)
 	stylePane        = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("240")).Padding(0, 1)
 	stylePaneFocused = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
@@ -414,17 +415,31 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch analysis PTY  •  Esc: cancel"))
 
 	case ModalSpecReview:
-		b.WriteString(styleTitle.Render(truncate("Spec Review: "+m.specReviewPath, innerW)) + "\n\n")
+		b.WriteString(styleTitle.Render(truncate("Spec Review: "+m.specReviewPath, innerW)) + "\n")
 		if m.specReviewErr != "" {
-			b.WriteString(styleStatusErr.Render("Failed to load spec:\n"+m.specReviewErr) + "\n\n")
+			b.WriteString("\n" + styleStatusErr.Render("Failed to load spec:\n"+m.specReviewErr) + "\n\n")
 			m.appendModalError(&b, innerW)
 			b.WriteString(styleMuted.Render("s: Re-open Analysis  •  e: Edit in $EDITOR  •  Esc: close"))
 		} else if strings.TrimSpace(m.specReviewContent) == "" {
-			b.WriteString(styleStatusErr.Render("Spec file is empty.") + "\n\n")
+			b.WriteString("\n" + styleStatusErr.Render("Spec file is empty.") + "\n\n")
 			m.appendModalError(&b, innerW)
 			b.WriteString(styleMuted.Render("s: Re-open Analysis  •  e: Edit in $EDITOR  •  Esc: close"))
 		} else {
+			gitLine := ""
+			gitLines := 0
+			if !m.cfg.IsRemote {
+				gitLine = renderSpecGitStatusLine(m.specGitStatus, innerW)
+			}
+			if gitLine != "" {
+				b.WriteString(gitLine + "\n")
+				gitLines = 1
+			}
+			b.WriteString("\n")
+
 			footer := "Enter: Proceed to Plan  •  e: Edit in $EDITOR  •  s: Re-open Analysis  •  Esc: close"
+			if !m.cfg.IsRemote && m.specGitStatus.NeedsCommit() {
+				footer = "Enter: Commit & Proceed to Plan  •  e: Edit in $EDITOR  •  s: Re-open Analysis  •  Esc: close"
+			}
 			wrapW := modalW - 4
 			if wrapW < innerW {
 				wrapW = innerW
@@ -434,8 +449,8 @@ func (m *Model) renderModal(lay uiLayout) string {
 			if m.statusMsg != "" && m.statusErr {
 				errLines = 2
 			}
-			// Overhead: 4 (modal border+padding) + 2 (title+blank) + 1 (blank after preview) + errLines + footerLines.
-			availPreview := lay.h - (7 + errLines + footerLines)
+			// Overhead: 4 (modal border+padding) + 2 (title+blank) + gitLines + 1 (blank after preview) + errLines + footerLines.
+			availPreview := lay.h - (7 + gitLines + errLines + footerLines)
 			if availPreview < 2 {
 				availPreview = 2
 			}
@@ -494,25 +509,88 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(styleMuted.Render("Enter: evaluate plan  •  Esc: cancel"))
 
 	case ModalPlanReview:
-		b.WriteString(styleTitle.Render(truncate("Plan Review: "+m.planReviewPath, innerW)) + "\n\n")
+		b.WriteString(styleTitle.Render(truncate("Plan Review: "+m.planReviewPath, innerW)) + "\n")
 		if m.planReviewErr != "" {
-			b.WriteString(styleStatusErr.Render("Evaluation failed:\n"+m.planReviewErr) + "\n\n")
+			b.WriteString("\n" + styleStatusErr.Render("Evaluation failed:\n"+m.planReviewErr) + "\n\n")
 			m.appendModalError(&b, innerW)
 			b.WriteString(styleMuted.Render("p: Re-open Planner  •  e: Edit in $EDITOR  •  Esc: close"))
 		} else if m.planEval != nil {
-			preview := m.planEval.GetPreview()
-			maxPreviewLines := lay.h - 13
-			if maxPreviewLines < 3 {
-				maxPreviewLines = 3
+			footer := "Enter: Approve & Run  •  r: Re-check  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
+			if len(m.planPreflight.GetMissingInputs()) > 0 {
+				footer = "r: Re-check  •  d: Toggle include-dirty  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
 			}
-			pLines := strings.Split(strings.TrimSpace(preview), "\n")
-			if len(pLines) > maxPreviewLines {
-				pLines = append(pLines[:maxPreviewLines], "... (truncated)")
+			wrapW := modalW - 4
+			if wrapW < innerW {
+				wrapW = innerW
 			}
-			b.WriteString(strings.Join(pLines, "\n") + "\n\n")
-			b.WriteString(fmt.Sprintf("Options: [d] include-dirty=%v   [v] revalidate=%v\n\n", m.planIncludeDirty, m.planRevalidate))
-			m.appendModalError(&b, innerW)
-			b.WriteString(styleMuted.Render("Enter: Approve & Run  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"))
+			footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(footer))
+			hasErr := m.statusMsg != "" && m.statusErr
+			errLines := 0
+			if hasErr {
+				errLines = 2
+			}
+			// Check whether airy double-newline gaps fit; fall back to compact single-newline gaps on very short terminals.
+			tight := lay.h-(9+errLines+footerLines) < 3
+			gap := "\n\n"
+			baseOverhead := 9 // 4(chrome) + 2(title+gap) + 1(preview gap) + 2(options+gap)
+			if tight {
+				gap = "\n"
+				baseOverhead = 6 // 4(chrome) + 1(title) + 1(options)
+				if hasErr {
+					errLines = 1
+				}
+			}
+
+			maxPreflight := lay.h - (baseOverhead + errLines + footerLines) - 1
+			if !tight {
+				maxPreflight-- // reserve blank line after preflight block
+			}
+			if maxPreflight < 1 {
+				maxPreflight = 1
+			}
+			preflightBlock := m.renderPlanPreflightBlock(innerW, maxPreflight)
+			preflightLines := 0
+			if preflightBlock != "" {
+				preflightLines = lipgloss.Height(preflightBlock)
+				if !tight {
+					preflightLines++
+				}
+			}
+
+			availPreview := lay.h - (baseOverhead + preflightLines + errLines + footerLines)
+			if availPreview < 1 {
+				availPreview = 1
+			}
+			rawLines := strings.Split(strings.TrimRight(strings.TrimSpace(m.planEval.GetPreview()), "\r\n"), "\n")
+			maxPreviewLines := availPreview
+			if len(rawLines) > availPreview {
+				maxPreviewLines = availPreview - 1
+				if maxPreviewLines < 1 {
+					maxPreviewLines = 1
+				}
+			}
+			clamped := make([]string, 0, availPreview)
+			for i := 0; i < len(rawLines) && i < maxPreviewLines; i++ {
+				line := strings.ReplaceAll(strings.TrimRight(rawLines[i], "\r"), "\t", "  ")
+				clamped = append(clamped, truncate(line, innerW))
+			}
+			if len(rawLines) > maxPreviewLines && availPreview >= 2 {
+				clamped = append(clamped, styleMuted.Render(truncate("... (truncated)", innerW)))
+			}
+
+			if !tight {
+				b.WriteString("\n")
+			}
+			b.WriteString(strings.Join(clamped, "\n") + gap)
+			optLine := fmt.Sprintf("Options: [d] include-dirty=%v   [v] revalidate=%v", m.planIncludeDirty, m.planRevalidate)
+			b.WriteString(truncate(optLine, innerW) + gap)
+			if preflightBlock != "" {
+				b.WriteString(preflightBlock + gap)
+			}
+			if hasErr {
+				b.WriteString(styleStatusErr.Render("! "+truncate(sanitizeSingleLine(m.statusMsg), innerW-2)) + gap)
+			}
+			b.WriteString(styleMuted.Render(footer))
 		}
 
 	case ModalRetryHint:
@@ -594,6 +672,81 @@ func (m *Model) appendModalError(b *strings.Builder, innerW int) {
 	if m.statusMsg != "" && m.statusErr {
 		b.WriteString(styleStatusErr.Render("! "+truncate(sanitizeSingleLine(m.statusMsg), innerW-2)) + "\n\n")
 	}
+}
+
+func renderSpecGitStatusLine(status SpecGitStatus, innerW int) string {
+	switch status {
+	case SpecGitCommitted:
+		return styleMuted.Render(truncate("Git: committed", innerW))
+	case SpecGitStaged:
+		return styleStatusWarn.Render(truncate("Git: staged (not committed) — pressing Enter will auto-commit this spec", innerW))
+	case SpecGitUntracked:
+		return styleStatusWarn.Render(truncate("Git: untracked — pressing Enter will auto-commit this spec", innerW))
+	case SpecGitModified:
+		return styleStatusWarn.Render(truncate("Git: modified (uncommitted) — pressing Enter will auto-commit this spec", innerW))
+	case SpecGitIgnored:
+		return styleStatusWarn.Render(truncate("Git: ignored by .gitignore — clean HEAD runs will not see this spec", innerW))
+	case SpecGitOutsideRepo:
+		return styleStatusWarn.Render(truncate("Git: outside repository — runs will not see this spec", innerW))
+	default:
+		return ""
+	}
+}
+
+func (m *Model) renderPlanPreflightBlock(innerW, maxLines int) string {
+	if m.planPreflightLoading {
+		return styleMuted.Render(truncate("Pre-flight: checking inputs...", innerW))
+	}
+	if m.planPreflightErr != "" {
+		msg := fmt.Sprintf("Pre-flight check failed: %s (press [r] to retry)", sanitizeSingleLine(m.planPreflightErr))
+		return styleStatusErr.Render(truncate(msg, innerW))
+	}
+	if missing := m.planPreflight.GetMissingInputs(); len(missing) > 0 {
+		return renderInputIssues(missing, "•", 4, maxLines, innerW, styleStatusErr)
+	}
+	if dirty := m.planPreflight.GetDirtyInputs(); len(dirty) > 0 {
+		return renderInputIssues(dirty, "!", 3, maxLines, innerW, styleStatusWarn)
+	}
+	return ""
+}
+
+func renderInputIssues(issues []*cartv1.InputIssue, bullet string, defaultCap, maxLines, innerW int, style lipgloss.Style) string {
+	if len(issues) == 0 {
+		return ""
+	}
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	capItems := defaultCap
+	if len(issues) > capItems {
+		if maxLines == 1 {
+			capItems = 0
+		} else if capItems+1 > maxLines {
+			capItems = maxLines - 1
+		}
+	} else if len(issues) > maxLines {
+		if maxLines == 1 {
+			capItems = 0
+		} else {
+			capItems = maxLines - 1
+		}
+	}
+	lines := make([]string, 0, capItems+1)
+	for i := 0; i < len(issues) && i < capItems; i++ {
+		iss := issues[i]
+		text := fmt.Sprintf("%s %s: %s", bullet, iss.GetNodeId(), sanitizeSingleLine(iss.GetDetail()))
+		lines = append(lines, style.Render(truncate(text, innerW)))
+	}
+	if rem := len(issues) - capItems; rem > 0 {
+		if capItems == 0 {
+			iss := issues[0]
+			text := fmt.Sprintf("%s %s: %s (+%d more)", bullet, iss.GetNodeId(), sanitizeSingleLine(iss.GetDetail()), len(issues)-1)
+			lines = append(lines, style.Render(truncate(text, innerW)))
+		} else {
+			lines = append(lines, style.Render(truncate(fmt.Sprintf("... (+%d more)", rem), innerW)))
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func sanitizeSingleLine(s string) string {

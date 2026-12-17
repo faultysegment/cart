@@ -66,20 +66,26 @@ type Model struct {
 	specReviewPath      string
 	specReviewContent   string
 	specReviewErr       string
+	specGitStatus       SpecGitStatus
+	specCommitting      bool
 	lastSessionSpecPath string
 
 	// Plan modal fields
-	planPathInput    textinput.Model
-	planFocusField   int // 0=goal, 1=spec_path, 2=plan_path, 3=harness
-	planHarnesses    []string
-	planHarnessIdx   int
-	lastPlanSpecPath string
-	planReviewPath   string
-	planReviewSource []byte
-	planEval         *cartv1.EvalPlanResponse
-	planReviewErr    string
-	planIncludeDirty bool
-	planRevalidate   bool
+	planPathInput        textinput.Model
+	planFocusField       int // 0=goal, 1=spec_path, 2=plan_path, 3=harness
+	planHarnesses        []string
+	planHarnessIdx       int
+	lastPlanSpecPath     string
+	planReviewPath       string
+	planReviewSource     []byte
+	planEval             *cartv1.EvalPlanResponse
+	planReviewErr        string
+	planIncludeDirty     bool
+	planRevalidate       bool
+	planPreflightSeq     uint64
+	planPreflightLoading bool
+	planPreflight        *cartv1.PreflightPlanResponse
+	planPreflightErr     string
 
 	// Intervention modal fields
 	interventionRunID     string
@@ -335,28 +341,48 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setStatus("Analysis PTY error: "+msg.err.Error(), true)
 		}
 		m.specReviewPath = msg.specPath
-		return m, loadSpecFileCmd(m.cfg.RepoDir, msg.specPath)
+		return m, loadSpecFileCmd(m.cfg.RepoDir, msg.specPath, m.cfg.IsRemote)
 
 	case specEditorExitedMsg:
 		if msg.err != nil {
 			m.setStatus("Editor error: "+msg.err.Error(), true)
 		}
 		m.specReviewPath = msg.specPath
-		return m, loadSpecFileCmd(m.cfg.RepoDir, msg.specPath)
+		return m, loadSpecFileCmd(m.cfg.RepoDir, msg.specPath, m.cfg.IsRemote)
 
 	case specLoadedMsg:
 		m.modal = ModalSpecReview
 		m.specReviewPath = msg.specPath
+		m.specCommitting = false
 		if msg.err != nil {
 			m.specReviewContent = ""
 			m.specReviewErr = msg.err.Error()
+			m.specGitStatus = SpecGitUnknown
 		} else {
 			m.specReviewContent = msg.content
 			m.specReviewErr = ""
+			m.specGitStatus = msg.gitStatus
 			if strings.TrimSpace(msg.content) != "" && strings.TrimSpace(msg.specPath) != "" {
 				m.lastSessionSpecPath = strings.TrimSpace(msg.specPath)
 			}
 		}
+		return m, nil
+
+	case specCommittedMsg:
+		m.specCommitting = false
+		if msg.err != nil {
+			m.modal = ModalSpecReview
+			m.specGitStatus = msg.gitStatus
+			m.setStatus("Auto-commit spec failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.specGitStatus = SpecGitCommitted
+		m.openPlanModal(msg.specPath)
+		rel := msg.relPath
+		if rel == "" {
+			rel = msg.specPath
+		}
+		m.setStatus("Committed spec "+rel, false)
 		return m, nil
 
 	case planPTYStartedMsg:
@@ -394,10 +420,31 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.planEval = nil
 			m.planReviewErr = msg.err.Error()
-		} else {
-			m.planEval = msg.resp
-			m.planReviewErr = ""
+			m.planPreflightSeq++
+			m.planPreflightLoading = false
+			m.planPreflight = nil
+			m.planPreflightErr = ""
+			return m, nil
 		}
+		m.planEval = msg.resp
+		m.planReviewErr = ""
+		return m, m.startPlanPreflight()
+
+	case planPreflightMsg:
+		if m.modal != ModalPlanReview ||
+			msg.seq != m.planPreflightSeq ||
+			msg.includeDirty != m.planIncludeDirty ||
+			msg.planPath != m.planReviewPath {
+			return m, nil
+		}
+		m.planPreflightLoading = false
+		if msg.err != nil {
+			m.planPreflight = nil
+			m.planPreflightErr = msg.err.Error()
+			return m, nil
+		}
+		m.planPreflight = msg.resp
+		m.planPreflightErr = ""
 		return m, nil
 
 	case runStartedMsg:
@@ -790,6 +837,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ModalSpecReview:
 		switch k {
 		case "esc":
+			m.specCommitting = false
 			m.modal = ModalNone
 			return m, nil
 		case "s":
@@ -797,6 +845,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec file is disabled.", true)
 				return m, nil
 			}
+			m.specCommitting = false
 			m.openAnalyzeModal(m.specReviewPath)
 			return m, nil
 		case "e":
@@ -804,6 +853,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
 				return m, nil
 			}
+			m.specCommitting = false
 			m.setStatus("", false)
 			specPath := m.fallbackSpecPath(m.specReviewPath)
 			fullPath := resolveSpecPath(m.cfg.RepoDir, specPath)
@@ -822,7 +872,15 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
 				return m, nil
 			}
+			if m.specCommitting {
+				return m, nil
+			}
 			specPath := m.fallbackSpecPath(m.specReviewPath)
+			if m.specGitStatus.NeedsCommit() {
+				m.specCommitting = true
+				m.setStatus("", false)
+				return m, commitSpecFileCmd(m.cfg.RepoDir, specPath, m.specGitStatus)
+			}
 			m.openPlanModal(specPath)
 			return m, nil
 		}
@@ -900,9 +958,21 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch k {
 		case "esc":
 			m.modal = ModalNone
+			m.planPreflightSeq++
+			m.planPreflightLoading = false
 			return m, nil
 		case "d":
 			m.planIncludeDirty = !m.planIncludeDirty
+			m.setStatus("", false)
+			if m.planReviewErr == "" && m.planEval != nil {
+				return m, m.startPlanPreflight()
+			}
+			return m, nil
+		case "r":
+			if m.planReviewErr == "" && m.planEval != nil {
+				m.setStatus("", false)
+				return m, m.startPlanPreflight()
+			}
 			return m, nil
 		case "v":
 			m.planRevalidate = !m.planRevalidate
@@ -912,6 +982,8 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
 				return m, nil
 			}
+			m.planPreflightSeq++
+			m.planPreflightLoading = false
 			m.openPlanModal(m.lastPlanSpecPath)
 			return m, nil
 		case "e":
@@ -927,6 +999,18 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			})
 		case "enter":
 			if m.planReviewErr != "" || m.planEval == nil {
+				return m, nil
+			}
+			if m.planPreflightLoading {
+				m.setStatus("Pre-flight check still running; wait a moment.", true)
+				return m, nil
+			}
+			if m.planPreflightErr != "" {
+				m.setStatus("Pre-flight check failed; press [r] to retry.", true)
+				return m, nil
+			}
+			if len(m.planPreflight.GetMissingInputs()) > 0 {
+				m.setStatus("Cannot start run: resolve missing inputs first (commit & press [r] to re-check, or toggle [d] include-dirty).", true)
 				return m, nil
 			}
 			return m, approveAndStartRunCmd(
@@ -1142,6 +1226,21 @@ func (m *Model) syncAnalyzeModalFocus() {
 		m.specPathInput.Blur()
 	}
 	m.planPathInput.Blur()
+}
+
+func (m *Model) startPlanPreflight() tea.Cmd {
+	m.planPreflightSeq++
+	m.planPreflightLoading = true
+	m.planPreflight = nil
+	m.planPreflightErr = ""
+	return preflightPlanCmd(
+		m.client,
+		m.cfg.RepoDir,
+		m.planReviewPath,
+		m.planReviewSource,
+		m.planIncludeDirty,
+		m.planPreflightSeq,
+	)
 }
 
 func (m *Model) openPlanModal(specPath string) {
