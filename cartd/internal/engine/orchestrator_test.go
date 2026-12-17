@@ -2,10 +2,13 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/runner"
+	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"github.com/faultysegment/cart/cartd/internal/store"
 )
 
@@ -575,6 +579,630 @@ def plan(root):
 
 	if mergeCalls.Load() != 2 {
 		t.Fatalf("expected merge node to re-run when candidate changed, got %d calls", mergeCalls.Load())
+	}
+}
+
+func TestValidateGraphInputsClassificationOrderingAndDAGClosure(t *testing.T) {
+	// Construct a GraphIR exercising:
+	// - custom topological Order (z-first before a-second) for ordering test
+	// - duplicate patterns on same node for deduplication test
+	// - all 5 missing-input priorities: DIRECTORY > STAGED > UNTRACKED > IGNORED > ABSENT
+	// - absent literal directory with uncommitted files note
+	// - dirty inputs: literal modified + glob matching >3 dirty paths (+N more truncation)
+	// - ancestor closure across node, join, gate, and merge (BaseID only, NOT CandidateIDs)
+	// - node's own allow_write NOT excusing its own missing inputs
+	// - gate.inspect ignored
+	graph := &plan.GraphIR{
+		Digest:   "digest-123",
+		RootID:   "root",
+		TargetID: "after-merge",
+		Order:    []string{"z-first", "cand-a", "cand-b", "a-merge", "after-merge", "j-left", "j-right", "j-join", "after-join", "g1", "after-gate"},
+		Nodes: map[string]plan.NodeIR{
+			"z-first": {
+				ID:         "z-first",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				Inputs:     []string{"absent.md", "docs/cart", "docs/cart", "docs/staged.md", "docs/untracked.md", "ignored.tmp", "uncommitted_dir", "a/file.txt", "docs/many/**"},
+				AllowWrite: []string{"absent.md"}, // own allow_write MUST NOT excuse own missing input
+			},
+			"cand-a": {
+				ID:         "cand-a",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				AllowWrite: []string{"cand/**"},
+			},
+			"cand-b": {
+				ID:         "cand-b",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				AllowWrite: []string{"cand/**"},
+			},
+			"a-merge": {
+				ID:           "a-merge",
+				Kind:         plan.KindMerge,
+				BaseID:       "root",
+				CandidateIDs: []string{"cand-a", "cand-b"},
+				// cand/foo.go is in cand-a's allow_write, NOT BaseID's closure -> MUST be flagged missing!
+				Inputs:     []string{"cand/foo.go"},
+				AllowWrite: []string{"merged/**"},
+			},
+			"after-merge": {
+				ID:     "after-merge",
+				Kind:   plan.KindNode,
+				BaseID: "a-merge",
+				// merged/out.go covered by a-merge.AllowWrite (allowed); cand/bar.go NOT covered (BaseID followed, not CandidateIDs).
+				Inputs: []string{"merged/out.go", "cand/bar.go"},
+			},
+			"j-left": {
+				ID:         "j-left",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				AllowWrite: []string{"left/**"},
+			},
+			"j-right": {
+				ID:         "j-right",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				AllowWrite: []string{"right/**"},
+			},
+			"j-join": {
+				ID:        "j-join",
+				Kind:      plan.KindJoin,
+				ParentIDs: []string{"j-left", "j-right"},
+				LCAID:     "root",
+			},
+			"after-join": {
+				ID:     "after-join",
+				Kind:   plan.KindNode,
+				BaseID: "j-join",
+				// Both left/a.go and right/b.go covered via KindJoin ParentIDs closure.
+				Inputs: []string{"left/a.go", "right/b.go"},
+			},
+			"g1": {
+				ID:      "g1",
+				Kind:    plan.KindGate,
+				BaseID:  "root",
+				Inspect: []string{"nonexistent-gate-inspect.md"},
+			},
+			"after-gate": {
+				ID:     "after-gate",
+				Kind:   plan.KindNode,
+				BaseID: "g1",
+				// Gate ancestor excuses missing input during preflight.
+				Inputs: []string{"human/added-at-gate.md"},
+			},
+		},
+	}
+
+	snapFiles := []string{
+		"a/file.txt",
+		"docs/cart/existing.md",
+		"docs/many/0.md",
+	}
+	st := &snapshot.WorktreeStatus{
+		StagedAdded: []string{"docs/staged.md", "docs/many/1.md", "uncommitted_dir/draft.md"},
+		Untracked:   []string{"docs/untracked.md", "docs/many/2.md", "docs/many/3.md"},
+		Ignored:     []string{"ignored.tmp"},
+		Modified:    []string{"a/file.txt", "docs/many/0.md"},
+	}
+
+	res := ValidateGraphInputs(graph, snapFiles, st, false)
+	if res.GraphDigest != "digest-123" {
+		t.Fatalf("expected GraphDigest digest-123, got %q", res.GraphDigest)
+	}
+
+	// Verify exact missing issues order: (graph.Order index, Pattern), deduplicated.
+	type wantIssue struct {
+		nodeID string
+		pat    string
+		kind   InputIssueKind
+		substr string
+	}
+	wantMissing := []wantIssue{
+		{"z-first", "absent.md", InputIssueAbsent, `input "absent.md" matches no files in the snapshot and no upstream node can create it`},
+		{"z-first", "docs/cart", InputIssueDirectory, `input "docs/cart" is a directory in the snapshot; use "docs/cart/**" to match files inside it`},
+		{"z-first", "docs/staged.md", InputIssueStaged, `git commit --only -- docs/staged.md`},
+		{"z-first", "docs/untracked.md", InputIssueUntracked, `exists as an untracked file in your working tree`},
+		{"z-first", "ignored.tmp", InputIssueIgnored, `ignored by .gitignore/.cartignore`},
+		{"z-first", "uncommitted_dir", InputIssueAbsent, `uncommitted_dir/**`},
+		{"a-merge", "cand/foo.go", InputIssueAbsent, `matches no files in the snapshot`},
+		{"after-merge", "cand/bar.go", InputIssueAbsent, `matches no files in the snapshot`},
+	}
+	if len(res.MissingInputs) != len(wantMissing) {
+		t.Fatalf("missing count mismatch: got %d (%+v), want %d", len(res.MissingInputs), res.MissingInputs, len(wantMissing))
+	}
+	for i, w := range wantMissing {
+		got := res.MissingInputs[i]
+		if got.NodeID != w.nodeID || got.Pattern != w.pat || got.Kind != w.kind {
+			t.Errorf("missing[%d] mismatch: got (%s, %s, %s), want (%s, %s, %s)", i, got.NodeID, got.Pattern, got.Kind, w.nodeID, w.pat, w.kind)
+		}
+		if !strings.Contains(got.Detail, w.substr) {
+			t.Errorf("missing[%d] detail %q missing expected substring %q", i, got.Detail, w.substr)
+		}
+	}
+
+	// Verify dirty warnings (non-blocking), including (+1 more) truncation for 4 matched paths.
+	if len(res.DirtyInputs) != 2 {
+		t.Fatalf("expected 2 dirty warnings, got %d: %+v", len(res.DirtyInputs), res.DirtyInputs)
+	}
+	if res.DirtyInputs[0].Pattern != "a/file.txt" || res.DirtyInputs[0].Kind != InputIssueModified {
+		t.Fatalf("unexpected dirty[0]: %+v", res.DirtyInputs[0])
+	}
+	if res.DirtyInputs[1].Pattern != "docs/many/**" || res.DirtyInputs[1].Kind != InputIssueModified {
+		t.Fatalf("unexpected dirty[1]: %+v", res.DirtyInputs[1])
+	}
+	wantDirtyPaths := []string{"docs/many/0.md", "docs/many/1.md", "docs/many/2.md", "docs/many/3.md"}
+	if !reflect.DeepEqual(res.DirtyInputs[1].MatchedPaths, wantDirtyPaths) {
+		t.Fatalf("dirty[1] MatchedPaths=%v, want %v", res.DirtyInputs[1].MatchedPaths, wantDirtyPaths)
+	}
+	if !strings.Contains(res.DirtyInputs[1].Detail, "docs/many/0.md, docs/many/1.md, docs/many/2.md (+1 more)") {
+		t.Fatalf("expected (+1 more) truncation in dirty detail, got: %q", res.DirtyInputs[1].Detail)
+	}
+
+	// Verify nil WorktreeStatus falls back cleanly to DIRECTORY / ABSENT without panicking or skipping.
+	resNilStatus := ValidateGraphInputs(graph, snapFiles, nil, false)
+	if len(resNilStatus.MissingInputs) != len(wantMissing) {
+		t.Fatalf("expected same missing count with nil status, got %d vs %d", len(resNilStatus.MissingInputs), len(wantMissing))
+	}
+	if len(resNilStatus.DirtyInputs) != 0 {
+		t.Fatalf("expected 0 dirty warnings with nil status, got %+v", resNilStatus.DirtyInputs)
+	}
+}
+
+func TestOrchestratorStartRunPreflightRejectsMissingInputsFailFast(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+	// Commit .gitignore and .cartignore into HEAD.
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.gitignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".cartignore"), []byte("*.cartignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, repo, "git", "add", ".gitignore", ".cartignore")
+	runCmd(t, repo, "git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add ignores")
+
+	// Prepare working-tree states: staged-not-committed, untracked, gitignored, cartignored.
+	if err := os.MkdirAll(filepath.Join(repo, "docs", "cart"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs", "cart", "staged-spec.md"), []byte("# staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, repo, "git", "add", "docs/cart/staged-spec.md")
+	if err := os.WriteFile(filepath.Join(repo, "docs", "cart", "untracked-spec.md"), []byte("# untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "secret.gitignored"), []byte("gi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "local.cartignored"), []byte("ci\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+	var execCalls atomic.Int32
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			execCalls.Add(1)
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	cases := []struct {
+		name         string
+		input        string
+		includeDirty bool
+		wantErr      bool
+		wantSubstrs  []string
+	}{
+		{
+			name:         "staged_clean_fails",
+			input:        "docs/cart/staged-spec.md",
+			includeDirty: false,
+			wantErr:      true,
+			wantSubstrs:  []string{"staged in your Git index", "git commit --only -- docs/cart/staged-spec.md", "--include-dirty"},
+		},
+		{
+			name:         "untracked_clean_fails",
+			input:        "docs/cart/untracked-spec.md",
+			includeDirty: false,
+			wantErr:      true,
+			wantSubstrs:  []string{"untracked file in your working tree", "git add & commit", "--include-dirty"},
+		},
+		{
+			name:         "gitignored_clean_fails",
+			input:        "secret.gitignored",
+			includeDirty: false,
+			wantErr:      true,
+			wantSubstrs:  []string{"ignored by .gitignore/.cartignore"},
+		},
+		{
+			name:         "cartignored_clean_fails",
+			input:        "local.cartignored",
+			includeDirty: false,
+			wantErr:      true,
+			wantSubstrs:  []string{"ignored by .gitignore/.cartignore"},
+		},
+		{
+			name:         "absent_clean_fails",
+			input:        "docs/cart/does-not-exist.md",
+			includeDirty: false,
+			wantErr:      true,
+			wantSubstrs:  []string{"matches no files in the snapshot and no upstream node can create it"},
+		},
+		{
+			name:         "bare_directory_fails",
+			input:        "a",
+			includeDirty: false,
+			wantErr:      true,
+			wantSubstrs:  []string{`input "a" is a directory in the snapshot`, `"a/**"`},
+		},
+		{
+			name:         "gitignored_dirty_still_fails",
+			input:        "secret.gitignored",
+			includeDirty: true,
+			wantErr:      true,
+			wantSubstrs:  []string{"ignored by .gitignore/.cartignore"},
+		},
+		{
+			name:         "cartignored_dirty_still_fails",
+			input:        "local.cartignored",
+			includeDirty: true,
+			wantErr:      true,
+			wantSubstrs:  []string{"ignored by .gitignore/.cartignore"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g, err := plan.Eval(tc.name+".star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="x", inputs=["`+tc.input+`"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, err := orch.StartRun(ctx, repo, g, StartOptions{IncludeDirty: tc.includeDirty})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected StartRun to fail for %s, succeeded with runID=%s", tc.name, runID)
+				}
+				for _, sub := range tc.wantSubstrs {
+					if !strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q missing expected substring %q", err.Error(), sub)
+					}
+				}
+			}
+		})
+	}
+
+	// Verify ZERO runs created in CART_RUNS and ZERO executor calls across all failed StartRun calls.
+	runs, err := orch.ListRuns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 persisted runs after failed StartRun calls, got %d: %+v", len(runs), runs)
+	}
+	if execCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor calls after failed StartRun calls, got %d", execCalls.Load())
+	}
+
+	// Now verify include_dirty=true SUCCEEDS for both staged and untracked inputs!
+	gDirtyOK, err := plan.Eval("dirty_ok.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="x", inputs=["docs/cart/staged-spec.md", "docs/cart/untracked-spec.md"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := orch.StartRun(ctx, repo, gDirtyOK, StartOptions{IncludeDirty: true})
+	if err != nil {
+		t.Fatalf("expected StartRun(IncludeDirty=true) to succeed for staged+untracked inputs, got: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Status == RunCompleted
+	}, "dirty run completion")
+}
+
+func TestOrchestratorStartRunAllowsUpstreamAndGateAndPreDispatchBlocksWithoutExecutor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+	var s1Calls, s2Calls, afterGateCalls, dirConsumerCalls atomic.Int32
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			goal := req.Command[2]
+			switch goal {
+			case "s1-skip-creating-output":
+				s1Calls.Add(1)
+				// Succeeds without creating gen/output.txt!
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+			case "s2-needs-output":
+				s2Calls.Add(1)
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("should never run")}, nil
+			case "after-gate-needs-file":
+				afterGateCalls.Add(1)
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("should never run")}, nil
+			case "make-subdir":
+				_ = os.MkdirAll(filepath.Join(req.Dir, "gen", "sub"), 0o755)
+				_ = os.WriteFile(filepath.Join(req.Dir, "gen", "sub", "item.txt"), []byte("x\n"), 0o644)
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+			case "dir-consumer":
+				dirConsumerCalls.Add(1)
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("should never run")}, nil
+			}
+		}
+		return realRunner.Run(ctx, req)
+	}}
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	// Case 1: Upstream node s1 has allow_write=["gen/**"], downstream s2 has inputs=["gen/output.txt"].
+	// StartRun MUST pass preflight, s1 succeeds without creating gen/output.txt,
+	// and s2 MUST transition to StatusPausedBlocked with EventAttemptBlocked and ZERO executor calls.
+	g1, err := plan.Eval("upstream.star", []byte(`
+def plan(root):
+    s1 = node(id="s1", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["gen/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s2", base=s1, goal="s2-needs-output", inputs=["gen/output.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run1, err := orch.StartRun(ctx, repo, g1, StartOptions{})
+	if err != nil {
+		t.Fatalf("expected StartRun to allow upstream-covered input, got: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, run1)
+		return err == nil && rs.Status == RunPaused && rs.Nodes["s2"].Status == StatusPausedBlocked
+	}, "s2 paused blocked on pre-dispatch input check")
+
+	if s1Calls.Load() != 1 {
+		t.Fatalf("expected s1 to run once, got %d", s1Calls.Load())
+	}
+	if s2Calls.Load() != 0 {
+		t.Fatalf("expected s2 executor to NEVER be invoked when pre-dispatch fails, got %d calls", s2Calls.Load())
+	}
+	rs1, err := orch.GetRunState(ctx, run1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := "Pre-dispatch input check failed: required focus input(s) missing from base snapshot ("
+	if !strings.HasPrefix(rs1.Nodes["s2"].LastError, wantPrefix) ||
+		!strings.Contains(rs1.Nodes["s2"].LastError, `"gen/output.txt"`) ||
+		!strings.Contains(rs1.Nodes["s2"].LastError, "Intervene to add the missing file(s) or reject to replan.") {
+		t.Fatalf("unexpected pre-dispatch blocked summary: %q", rs1.Nodes["s2"].LastError)
+	}
+	// Verify zero attempt worktrees exist for s2 in attempts dir.
+	attemptEntries, _ := os.ReadDir(filepath.Join(cfg.StateDir, "attempts"))
+	for _, entry := range attemptEntries {
+		if strings.Contains(entry.Name(), run1+"-s2-") {
+			t.Fatalf("expected zero worktree created for blocked s2, found %s", entry.Name())
+		}
+	}
+
+	// Case 2: Gate ancestor allows StartRun; approving gate without adding file causes pre-dispatch block.
+	g2, err := plan.Eval("gate.star", []byte(`
+def plan(root):
+    g = gate(id="g1", base=root, prompt="maybe add file")
+    return node(id="n1", base=g, goal="after-gate-needs-file", inputs=["human/spec.md"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run2, err := orch.StartRun(ctx, repo, g2, StartOptions{})
+	if err != nil {
+		t.Fatalf("expected StartRun to allow missing input downstream of gate, got: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, run2)
+		return err == nil && rs.Nodes["g1"].Status == StatusAwaitingHuman
+	}, "gate awaiting human")
+	if err := orch.HandleHumanAction(ctx, run2, "g1", HumanAction{Kind: ActionApproveGate}); err != nil {
+		t.Fatalf("approve gate: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, run2)
+		return err == nil && rs.Status == RunPaused && rs.Nodes["n1"].Status == StatusPausedBlocked
+	}, "n1 blocked after gate approved without adding input")
+	if afterGateCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor calls for n1 after gate, got %d", afterGateCalls.Load())
+	}
+
+	// Case 3: Upstream creates gen/sub/item.txt while downstream specifies bare dir inputs=["gen/sub"].
+	// Pre-dispatch summary must include directory hint.
+	g3, err := plan.Eval("dirhint.star", []byte(`
+def plan(root):
+    s1 = node(id="s1", base=root, goal="make-subdir", inputs=[], allow_write=["gen/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s2", base=s1, goal="dir-consumer", inputs=["gen/sub"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run3, err := orch.StartRun(ctx, repo, g3, StartOptions{})
+	if err != nil {
+		t.Fatalf("expected StartRun to allow upstream-covered dir pattern, got: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, run3)
+		return err == nil && rs.Nodes["s2"].Status == StatusPausedBlocked
+	}, "s2 blocked with directory hint")
+	if dirConsumerCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor calls for dir-consumer, got %d", dirConsumerCalls.Load())
+	}
+	rs3, err := orch.GetRunState(ctx, run3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rs3.Nodes["s2"].LastError, `"gen/sub" (directory in snapshot; use "gen/sub/**")`) {
+		t.Fatalf("expected directory hint in pre-dispatch summary, got: %q", rs3.Nodes["s2"].LastError)
+	}
+
+	// Case 4: Merge ancestor allow_write covers downstream input in StartRun, while merge node itself
+	// follows BaseID (NOT CandidateIDs) so an input only covered by a candidate fails StartRun.
+	gMergeBad, err := plan.Eval("merge_bad.star", []byte(`
+def plan(root):
+    ca = node(id="ca", base=root, goal="ca", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
+    cb = node(id="cb", base=root, goal="cb", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return merge(id="m1", base=root, candidates=[ca, cb], goal="m1", inputs=["cand/only.txt"], allow_write=["merged/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.StartRun(ctx, repo, gMergeBad, StartOptions{}); err == nil {
+		t.Fatal("expected StartRun to reject merge node requiring input only written by candidate (not BaseID)")
+	}
+
+	gMergeOK, err := plan.Eval("merge_ok.star", []byte(`
+def plan(root):
+    ca = node(id="ca", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
+    cb = node(id="cb", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
+    m1 = merge(id="m1", base=root, candidates=[ca, cb], goal="s1-skip-creating-output", inputs=[], allow_write=["merged/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="after-m1", base=m1, goal="s2-needs-output", inputs=["merged/out.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run4, err := orch.StartRun(ctx, repo, gMergeOK, StartOptions{})
+	if err != nil {
+		t.Fatalf("expected StartRun to allow input covered by ancestor merge allow_write, got: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, run4)
+		return err == nil && rs.Nodes["after-m1"].Status == StatusPausedBlocked
+	}, "after-m1 blocked when merge did not create merged/out.txt")
+}
+
+func TestOrchestratorPreflightPlanDirtyWarningsAndZeroMutation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+	// Modify tracked file locally so HEAD differs from working tree.
+	if err := os.WriteFile(filepath.Join(repo, "a", "file.txt"), []byte("locally-modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+
+	g, err := plan.Eval("dirty_warn.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="read a", inputs=["a/file.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	headBefore := runCmd(t, repo, "git", "rev-parse", "HEAD")
+	idxRawBefore, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxHashBefore := sha256.Sum256(idxRawBefore)
+
+	// includeDirty=false -> 0 missing, 1 non-blocking dirty warning.
+	resClean, err := orch.PreflightPlan(ctx, repo, g, false)
+	if err != nil {
+		t.Fatalf("PreflightPlan(false): %v", err)
+	}
+	if len(resClean.MissingInputs) != 0 {
+		t.Fatalf("expected 0 missing inputs, got %+v", resClean.MissingInputs)
+	}
+	if len(resClean.DirtyInputs) != 1 {
+		t.Fatalf("expected 1 dirty input warning, got %+v", resClean.DirtyInputs)
+	}
+	if resClean.DirtyInputs[0].Kind != InputIssueModified ||
+		resClean.DirtyInputs[0].NodeID != "s1" ||
+		resClean.DirtyInputs[0].Pattern != "a/file.txt" ||
+		!strings.Contains(resClean.DirtyInputs[0].Detail, "HEAD version will be used unless committed or --include-dirty is enabled") {
+		t.Fatalf("unexpected dirty input warning: %+v", resClean.DirtyInputs[0])
+	}
+
+	// includeDirty=true -> 0 missing, 0 dirty warnings.
+	resDirty, err := orch.PreflightPlan(ctx, repo, g, true)
+	if err != nil {
+		t.Fatalf("PreflightPlan(true): %v", err)
+	}
+	if len(resDirty.MissingInputs) != 0 || len(resDirty.DirtyInputs) != 0 {
+		t.Fatalf("expected clean preflight with includeDirty=true, got missing=%+v dirty=%+v", resDirty.MissingInputs, resDirty.DirtyInputs)
+	}
+
+	// Verify zero mutation of user repo HEAD, .git/index, and bare store.
+	headAfter := runCmd(t, repo, "git", "rev-parse", "HEAD")
+	idxRawAfter, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxHashAfter := sha256.Sum256(idxRawAfter)
+	if headBefore != headAfter {
+		t.Fatalf("HEAD mutated: before=%s after=%s", headBefore, headAfter)
+	}
+	if hex.EncodeToString(idxHashBefore[:]) != hex.EncodeToString(idxHashAfter[:]) {
+		t.Fatalf(".git/index mutated by PreflightPlan")
+	}
+	if entries, err := os.ReadDir(filepath.Join(cfg.StateDir, "repos")); err == nil && len(entries) > 0 {
+		t.Fatalf("expected PreflightPlan not to create or mutate bareDir, found %d entries", len(entries))
+	}
+
+	// Also verify zero bareDir ref/commit mutation when snapStore is already cached in Orchestrator.
+	snapStore, err := orch.snapshotStoreFor(repo)
+	if err != nil {
+		t.Fatalf("snapshotStoreFor: %v", err)
+	}
+	bareRefsBefore := runCmd(t, "", "git", "--git-dir", snapStore.BareDir(), "for-each-ref")
+	resCached, err := orch.PreflightPlan(ctx, repo, g, false)
+	if err != nil {
+		t.Fatalf("PreflightPlan with cached snapStore: %v", err)
+	}
+	if len(resCached.MissingInputs) != 0 || len(resCached.DirtyInputs) != 1 {
+		t.Fatalf("unexpected cached PreflightPlan result: %+v", resCached)
+	}
+	bareRefsAfter := runCmd(t, "", "git", "--git-dir", snapStore.BareDir(), "for-each-ref")
+	if bareRefsBefore != bareRefsAfter {
+		t.Fatalf("bareDir refs mutated by PreflightPlan: before=%q after=%q", bareRefsBefore, bareRefsAfter)
 	}
 }
 

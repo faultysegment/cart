@@ -151,6 +151,16 @@ func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan
 		return "", fmt.Errorf("capture root snapshot: %w", err)
 	}
 
+	rootFiles, err := snapStore.ListTreeFiles(ctx, rootTree)
+	if err != nil {
+		return "", fmt.Errorf("list root snapshot files: %w", err)
+	}
+	wtStatus, _ := snapStore.InspectWorktreeStatus(ctx)
+	preflight := ValidateGraphInputs(graph, rootFiles, wtStatus, opts.IncludeDirty)
+	if len(preflight.MissingInputs) > 0 {
+		return "", fmt.Errorf("%s", FormatMissingInputsError(preflight.MissingInputs))
+	}
+
 	runID := newRunID()
 	ev := Event{
 		Type:          EventPlanFrozen,
@@ -527,6 +537,23 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		Executor:  nodeIR.Executor,
 		Timestamp: time.Now().UTC(),
 	})
+
+	if len(nodeIR.Inputs) > 0 {
+		baseFiles, err := snapStore.ListTreeFiles(ctx, baseTree)
+		if err != nil {
+			return fmt.Errorf("list base snapshot files for node %q: %w", cmd.NodeID, err)
+		}
+		if summary, ok := checkBaseTreeInputs(baseTree, baseFiles, nodeIR.Inputs); !ok {
+			return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:blocked", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+				Type:      EventAttemptBlocked,
+				RunID:     cmd.RunID,
+				NodeID:    cmd.NodeID,
+				Attempt:   cmd.Attempt,
+				Summary:   summary,
+				Timestamp: time.Now().UTC(),
+			})
+		}
+	}
 
 	orphan, err := snapStore.CreateOrphanBase(ctx, baseTree)
 	if err != nil {
