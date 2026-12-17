@@ -49,24 +49,26 @@ When connecting locally, `cart` automatically starts `cartd` if the Unix socket 
 Launch the dogfooding TUI to drive the entire workflow from one terminal screen:
 
 ```bash
-./bin/cart tui [--repo <dir>] [--plan <path>]
+./bin/cart tui [--repo <dir>] [--plan <path>] [--spec <path>]
 ```
 
 - `--repo <dir>`: Target Git repository directory (defaults to the current working directory).
 - `--plan <path>`: Default plan file path for Plan and Run modals (defaults to `plan.star`).
+- `--spec <path>`: Optional explicit default specification file path for Analyze actions (defaults to auto-generated unique paths under `docs/cart/YYYY-MM-DD-<slug>-spec.md`).
 
-For interactive tasks—LLM planning, vendor CLI login, and paused-node shell intervention—`cart tui` temporarily suspends itself and hands your real terminal directly to the PTY session, then resumes automatically when the session exits.
+For interactive tasks—interactive requirements analysis, LLM planning, vendor CLI login, and paused-node shell intervention—`cart tui` temporarily suspends itself and hands your real terminal directly to the PTY session, then resumes automatically when the session exits.
 
 | Workflow | Keys | Action |
 | --- | --- | --- |
-| **Interactive planning** | `p` | Launch a full-screen planning session (`agy`, `claude`, `mock`, or `$SHELL`) seeded with `cart`'s Plan DSL prompt, then evaluate `plan.star` on exit. |
+| **Interactive analysis** | `s` | Launch a full-screen "grill-with-doc" analysis session (`agy`, `claude`, `mock`, or `$SHELL`) producing a unique Markdown spec under `docs/cart/` (or `--spec`), then review/edit the spec and proceed directly to planning (`p`). |
+| **Interactive planning** | `p` | Launch a full-screen planning session (`agy`, `claude`, `mock`, or `$SHELL`) seeded with `cart`'s Plan DSL prompt and an optional approved spec (automatically carrying forward the active session's spec), then evaluate `plan.star` on exit. |
 | **Evaluate, edit & run** | `n` | Open the plan review modal to inspect the compiled graph digest and preview, edit `plan.star` in `$VISUAL`/`$EDITOR` (`e`), toggle `--include-dirty` (`d`) or `--revalidate` (`v`), and approve/start (`Enter`). |
 | **Monitor & inspect** | `1`, `2`, `3` | Follow live run and node status updates; switch inspector tabs between Events (`1`), executor/oracle Log blobs (`2`), and branch Diffs or `plan.star` (`3`). |
 | **Gates & recovery** | `a`, `t`, `i`, `x` | Approve an awaiting gate (`a`), retry a paused node with a hint (`t`), open a paused-node shell (`i`) and verify or reopen the preserved worktree on failure, or reject a run to replan (`x`). |
 | **Harnesses** | `d` | Open the Doctor modal to check harness readiness, acknowledge legal/ToS risk (`k`), or run a vendor CLI's native login (`l`). |
 | **Apply & clean up** | `m`, `c` | Safely integrate a completed run's final branch (`m`, with `Ctrl+F` to toggle `--ff-only`), or remove exported `cart/<run-id>/*` branches (`c`). |
 
-> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`p`, `e`, local diff, `m`) are cleanly disabled with a notice.
+> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`s`, `p`, `e`, local diff, `m`) are cleanly disabled with a notice.
 
 ### 3. Headless CLI Workflow
 
@@ -85,6 +87,22 @@ Before executing nodes with a harness, explicitly acknowledge legal/ToS responsi
 ```bash
 ./bin/cart ack <harness>
 ./bin/cart login <harness>   # Optional: opens the unmodified vendor CLI login in a PTY
+```
+
+#### Analyze requirements and draft a plan interactively (optional)
+
+Launch an interactive requirements analysis session (saving a unique Markdown spec under `docs/cart/` by default) and then draft a spec-aware Starlark plan:
+
+```bash
+./bin/cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]
+./bin/cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]
+```
+
+For example:
+
+```bash
+./bin/cart analyze --harness claude --spec docs/cart/2026-12-17-feature-spec.md "Design the new CLI flag"
+./bin/cart plan --harness claude --spec docs/cart/2026-12-17-feature-spec.md --plan plan.star "Implement the approved spec"
 ```
 
 #### Write and evaluate a Starlark plan
@@ -215,7 +233,7 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 - **Embedded Event Store & Blobs:** Runs NATS JetStream strictly in-process (no external port) with file-backed persistence for the append-only run log, concurrency-bounded work queues, hermetic oracle cache, and prefix-replay index. Large logs, diffs, and oracle outputs are stored on disk as content-addressed `blobs/<sha256>` files, readable via `cart blob <sha256>`.
 - **Two-Layer Git Snapshots:** Detects whether the target repository uses SHA-1 or SHA-256 objects, maintains a private internal bare Git store (`core.hooksPath=/dev/null`, no `origin` remotes), and launches each attempt in a detached `git worktree` created from an orphan 1-commit base snapshot. Accepted steps export as local branches (`cart/<run-id>/<node-id>`) without modifying your active branch or working tree; failed attempts are discarded.
 - **Executors & Zero Auth Ownership:** Invokes unmodified vendor CLIs behind a pluggable `Runner` interface with per-harness concurrency limits and explicit legal/ToS risk acknowledgment (`cart ack`). `cart` relies on the user's native local CLI authentication and never implements OAuth or extracts/proxies vendor tokens.
-- **Workflow-Scoped PTYs & Shared Protocol:** Manages PTY sessions strictly for interactive planning, native vendor login, and paused-node intervention shells. If verification fails after a manual intervention, reopening the shell reuses the preserved intervention worktree instead of discarding your edits. All clients share [`proto/cart/v1/cart.proto`](proto/cart/v1/cart.proto) as the single Protobuf/gRPC contract.
+- **Workflow-Scoped PTYs & Shared Protocol:** Manages PTY sessions strictly for interactive requirements analysis (`PTY_KIND_ANALYSIS`), interactive planning, native vendor login, and paused-node intervention shells. If verification fails after a manual intervention, reopening the shell reuses the preserved intervention worktree instead of discarding your edits. All clients share [`proto/cart/v1/cart.proto`](proto/cart/v1/cart.proto) as the single Protobuf/gRPC contract.
 
 ---
 
@@ -224,8 +242,9 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 | Milestone | Status | Scope |
 | --- | --- | --- |
 | **Milestone 1** | Implemented | Pure-Go `cartd`, root `proto/` gRPC contract, Starlark Plan DSL, Git worktree snapshots (SHA-1 & SHA-256), embedded NATS JetStream run log / work queues / hermetic cache, and headless `cart` CLI with `agy`, `claude`, and `mock` adapters. |
-| **Milestone 2** | Implemented | Pure-Go dogfooding TUI (`cart tui` with Bubble Tea / Bubbles / Lip Gloss), planning PTY prompt injection, preserved intervention worktree reuse, `cart blob`, and safe local branch integration via `cart apply`. |
-| **Milestone 3** | Planned next | Skills and MCP management. |
+| **Milestone 2** | Implemented | Pure-Go dogfooding TUI (`cart tui` with Bubble Tea / Bubbles / Lip Gloss), interactive requirements analysis (`cart analyze` / `s:Spec` generating unique specs under `docs/cart/`), spec-aware interactive planning (`cart plan` / `p`) with planning PTY prompt injection, preserved intervention worktree reuse, `cart blob`, and safe local branch integration via `cart apply`. |
+| **Milestone 3** | Planned next | Agent isolation from the host agent. |
+| **Milestone 4** | Planned | Skills and MCP provisioning and management for isolated agents. |
 | **Post-Prototype** | Deferred | Minimalist native Rust GPU GUI (`cart-gui` with GPUI + `libghostty-vt` for Linux Vulkan / macOS Metal). Not yet scaffolded. |
 
 ---
@@ -257,8 +276,9 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 │   │   ├── store/                   # Embedded NATS JetStream persistence & content-addressed blobs
 │   │   └── tui/                     # Milestone 2 Bubble Tea / Bubbles / Lip Gloss dogfooding TUI
 │   └── e2e_test.go                  # End-to-end daemon/orchestrator tests
-└── docs/superpowers/
-    ├── specs/                       # Approved architectural design specifications
+├── docs/cart/                       # `cart`-generated specifications and roadmap updates
+└── docs/superpowers/                # Historical architectural design specifications and prototype implementation plans
+    ├── specs/                       # Historical architectural design specifications
     └── plans/                       # Prototype implementation plans
 ```
 
@@ -270,7 +290,9 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 
 | Command | Description |
 | --- | --- |
-| `cart tui [--repo <dir>] [--plan <path>]` | Launch the interactive dogfooding TUI. |
+| `cart tui [--repo <dir>] [--plan <path>] [--spec <path>]` | Launch the interactive dogfooding TUI. |
+| `cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]` | Launch an interactive requirements/design analysis session saving a Markdown specification (auto-generated under `docs/cart/` by default). |
+| `cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]` | Launch an interactive LLM planning session to draft `plan.star`, optionally grounded in an approved `--spec`. |
 | `cart eval <plan.star>` | Evaluate a Starlark plan and print the compiled graph preview. |
 | `cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>` | Evaluate a plan, and with `--approve`, freeze and execute it. |
 | `cart status [run-id]` | List runs, or show node states and exported branches for a specific run. |
