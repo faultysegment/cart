@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -302,6 +304,7 @@ func cmdAnalyze(ctx context.Context, args []string) {
 		fatalf("start analysis PTY: %v", err)
 	}
 	attachSession(context.Background(), client, startResp.GetSessionId())
+	postAnalyzeSpecCheck(targetRepo, targetSpec, os.Stderr)
 }
 
 func cmdPlan(ctx context.Context, args []string) {
@@ -370,40 +373,66 @@ func cmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string
 }
 
 func cmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string) {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	if code := runCmdRun(ctx, client, args, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runCmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	approve := fs.Bool("approve", false, "approve and freeze the evaluated plan immediately")
 	revalidate := fs.Bool("revalidate", false, "bypass prefix replay and hermetic cache")
 	includeDirty := fs.Bool("include-dirty", false, "include uncommitted working tree edits in root snapshot")
 	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	if fs.NArg() < 1 {
-		fatalf("usage: cart run [--approve] [--revalidate] <plan.star>")
+		fmt.Fprintln(stderr, "error: usage: cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>")
+		return 1
 	}
 	planPath := fs.Arg(0)
 	src, err := os.ReadFile(planPath)
 	if err != nil {
-		fatalf("read plan: %v", err)
+		fmt.Fprintf(stderr, "error: read plan: %v\n", err)
+		return 1
 	}
 	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
 		Filename: filepath.Base(planPath),
 		Source:   src,
 	})
 	if err != nil {
-		fatalf("eval failed: %v", err)
+		fmt.Fprintf(stderr, "error: eval failed: %v\n", err)
+		return 1
 	}
-	fmt.Print(evalResp.GetPreview())
+	fmt.Fprint(stdout, evalResp.GetPreview())
+
+	targetRepo := resolveRepoDir(*repoDir)
+	preflightResp, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+		RepoDir:      targetRepo,
+		Filename:     filepath.Base(planPath),
+		Source:       src,
+		IncludeDirty: *includeDirty,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: pre-flight failed: %v\n", err)
+		return 1
+	}
+
+	printPreflightWarnings(stderr, preflightResp.GetDirtyInputs())
+	if missing := preflightResp.GetMissingInputs(); len(missing) > 0 {
+		printPreflightMissing(stderr, missing)
+		return 1
+	}
+
 	if !*approve {
-		fmt.Println("Plan evaluated. Re-run with --approve to freeze and execute.")
-		return
-	}
-	targetRepo := *repoDir
-	if targetRepo == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			fatalf("getwd: %v", err)
-		}
-		targetRepo = wd
+		fmt.Fprintln(stdout, "Plan evaluated. Re-run with --approve to freeze and execute.")
+		return 0
 	}
 	resp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
 		RepoDir:        targetRepo,
@@ -414,9 +443,197 @@ func cmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string)
 		Revalidate:     *revalidate,
 	})
 	if err != nil {
-		fatalf("start run: %v", err)
+		fmt.Fprintf(stderr, "error: start run: %v\n", err)
+		return 1
 	}
-	fmt.Printf("run_id=%s\ndigest=%s\n", resp.GetRunId(), resp.GetGraphDigest())
+	fmt.Fprintf(stdout, "run_id=%s\ndigest=%s\n", resp.GetRunId(), resp.GetGraphDigest())
+	return 0
+}
+
+func printPreflightWarnings(w io.Writer, dirty []*cartv1.InputIssue) {
+	if len(dirty) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "warning: pre-flight found %d input(s) with uncommitted local changes:\n", len(dirty))
+	for _, iss := range dirty {
+		if detail := strings.TrimSpace(iss.GetDetail()); detail != "" {
+			fmt.Fprintf(w, "  ! [%s] %s: %s\n", iss.GetNodeId(), iss.GetPattern(), detail)
+		} else {
+			fmt.Fprintf(w, "  ! [%s] %s\n", iss.GetNodeId(), iss.GetPattern())
+		}
+	}
+}
+
+func printPreflightMissing(w io.Writer, missing []*cartv1.InputIssue) {
+	if len(missing) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "error: pre-flight input validation failed (%d missing input(s)):\n", len(missing))
+	for _, iss := range missing {
+		if detail := strings.TrimSpace(iss.GetDetail()); detail != "" {
+			fmt.Fprintf(w, "  - [%s] %s: %s\n", iss.GetNodeId(), iss.GetPattern(), detail)
+		} else {
+			fmt.Fprintf(w, "  - [%s] %s\n", iss.GetNodeId(), iss.GetPattern())
+		}
+	}
+}
+
+func postAnalyzeSpecCheck(targetRepo, targetSpec string, stderr io.Writer) {
+	if os.Getenv("CART_REMOTE") != "" || strings.TrimSpace(targetSpec) == "" {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	maybePrintSpecGitReminder(checkCtx, targetRepo, targetSpec, stderr)
+}
+
+func maybePrintSpecGitReminder(ctx context.Context, repoDir, specPath string, stderr io.Writer) {
+	status, relSlash, ok := inspectSpecGitStatus(ctx, repoDir, specPath)
+	if !ok || status == "" {
+		return
+	}
+	base := filepath.Base(relSlash)
+	commitMsg := fmt.Sprintf("docs(cart): add spec %s", base)
+	quotedRel := shellQuoteIfNeeded(relSlash)
+	switch status {
+	case "ignored":
+		fmt.Fprintf(stderr, "note: spec %q is ignored by .gitignore (not committed to HEAD; even --include-dirty excludes ignored files); force-track and commit it (e.g. git add -f -- %s && git commit --only -m %q -- %s)\n",
+			relSlash, quotedRel, commitMsg, quotedRel)
+	default:
+		fmt.Fprintf(stderr, "note: spec %q is %s (not committed to HEAD); commit it (e.g. git add -- %s && git commit --only -m %q -- %s) or pass --include-dirty when running a plan\n",
+			relSlash, status, quotedRel, commitMsg, quotedRel)
+	}
+}
+
+// inspectSpecGitStatus checks a spec file's local Git status using strictly read-only git
+// commands. It returns (status, repoRelSlash, true) when the spec file exists inside a Git
+// repository and is uncommitted ("staged", "untracked", "modified", or "ignored"). If the
+// file does not exist, is outside a Git repo, is already committed and clean, or git cannot
+// be queried, it returns ("", "", false).
+func inspectSpecGitStatus(ctx context.Context, repoDir, specPath string) (string, string, bool) {
+	specPath = strings.TrimSpace(specPath)
+	if specPath == "" {
+		return "", "", false
+	}
+	absSpec := specPath
+	if !filepath.IsAbs(absSpec) {
+		absSpec = filepath.Join(repoDir, absSpec)
+	}
+	absSpec = filepath.Clean(absSpec)
+	info, err := os.Stat(absSpec)
+	if err != nil || info.IsDir() {
+		return "", "", false
+	}
+
+	queryDir := repoDir
+	if strings.TrimSpace(queryDir) == "" {
+		queryDir = filepath.Dir(absSpec)
+	}
+	topOut, err := runReadOnlyGit(ctx, "-C", queryDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", "", false
+	}
+	gitRoot := strings.TrimSpace(string(topOut))
+	if gitRoot == "" {
+		return "", "", false
+	}
+
+	resolvedRoot := evalSymlinksOrClean(gitRoot)
+	resolvedSpec := filepath.Join(evalSymlinksOrClean(filepath.Dir(absSpec)), filepath.Base(absSpec))
+	rel, err := filepath.Rel(resolvedRoot, resolvedSpec)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+
+	statusOut, err := runReadOnlyGit(ctx,
+		"-C", gitRoot,
+		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--", relSlash,
+	)
+	if err != nil {
+		return "", "", false
+	}
+	status := classifySpecPorcelainZ(statusOut, relSlash)
+	if status == "" {
+		return "", "", false
+	}
+	return status, relSlash, true
+}
+
+func runReadOnlyGit(ctx context.Context, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "--no-optional-locks"}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func classifySpecPorcelainZ(out []byte, relSlash string) string {
+	if len(out) == 0 {
+		return ""
+	}
+	tokens := bytes.Split(out, []byte{0})
+	for i := 0; i < len(tokens); i++ {
+		rec := tokens[i]
+		if len(rec) < 4 || rec[2] != ' ' {
+			continue
+		}
+		x := rec[0]
+		y := rec[1]
+		path := string(rec[3:])
+		if x == 'R' || x == 'C' {
+			if i+1 < len(tokens) {
+				i++
+			}
+		}
+
+		matched := path == relSlash || (x == '!' && y == '!' && strings.HasSuffix(path, "/") && strings.HasPrefix(relSlash, path))
+		if !matched {
+			continue
+		}
+		switch {
+		case x == '!' && y == '!':
+			return "ignored"
+		case x == '?' && y == '?':
+			return "untracked"
+		case x == 'A':
+			return "staged"
+		case (x == 'M' || x == 'R' || x == 'C' || x == 'T') && y == ' ':
+			return "staged"
+		default:
+			return "modified"
+		}
+	}
+	return ""
+}
+
+func evalSymlinksOrClean(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+func shellQuoteIfNeeded(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '/' || r == '.' || r == '_' || r == '-' || r == '+' || r == ':' {
+			continue
+		}
+		return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+	}
+	return s
 }
 
 func cmdStatus(ctx context.Context, client cartv1.CartServiceClient, args []string) {

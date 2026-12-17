@@ -180,9 +180,17 @@ type specEditorExitedMsg struct {
 }
 
 type specLoadedMsg struct {
-	specPath string
-	content  string
-	err      error
+	specPath  string
+	content   string
+	gitStatus SpecGitStatus
+	err       error
+}
+
+type specCommittedMsg struct {
+	specPath  string
+	relPath   string
+	gitStatus SpecGitStatus
+	err       error
 }
 
 type planPTYStartedMsg struct {
@@ -207,6 +215,14 @@ type planEvaluatedMsg struct {
 	source   []byte
 	resp     *cartv1.EvalPlanResponse
 	err      error
+}
+
+type planPreflightMsg struct {
+	seq          uint64
+	planPath     string
+	includeDirty bool
+	resp         *cartv1.PreflightPlanResponse
+	err          error
 }
 
 type runStartedMsg struct {

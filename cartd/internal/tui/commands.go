@@ -82,6 +82,33 @@ func evalPlanFileCmd(client cartv1.CartServiceClient, repoDir, planPath string) 
 	}
 }
 
+func preflightPlanCmd(
+	client cartv1.CartServiceClient,
+	repoDir, planPath string,
+	source []byte,
+	includeDirty bool,
+	seq uint64,
+) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		fullPath := resolvePlanPath(repoDir, planPath)
+		resp, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+			RepoDir:      repoDir,
+			Filename:     filepath.Base(fullPath),
+			Source:       source,
+			IncludeDirty: includeDirty,
+		})
+		return planPreflightMsg{
+			seq:          seq,
+			planPath:     planPath,
+			includeDirty: includeDirty,
+			resp:         resp,
+			err:          err,
+		}
+	}
+}
+
 func approveAndStartRunCmd(
 	client cartv1.CartServiceClient,
 	repoDir, planPath string,
@@ -144,7 +171,7 @@ func cleanRunCmd(client cartv1.CartServiceClient, runID, repoDir string) tea.Cmd
 	}
 }
 
-func loadSpecFileCmd(repoDir, specPath string) tea.Cmd {
+func loadSpecFileCmd(repoDir, specPath string, isRemote bool) tea.Cmd {
 	return func() tea.Msg {
 		specPath = strings.TrimSpace(specPath)
 		if specPath == "" {
@@ -169,7 +196,34 @@ func loadSpecFileCmd(repoDir, specPath string) tea.Cmd {
 		if strings.TrimSpace(content) == "" {
 			return specLoadedMsg{specPath: specPath, err: fmt.Errorf("spec file %q is empty", fullPath)}
 		}
-		return specLoadedMsg{specPath: specPath, content: content}
+		gitStatus := SpecGitUnknown
+		if !isRemote {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			gitStatus = DetectSpecGitStatus(ctx, repoDir, specPath)
+		}
+		return specLoadedMsg{specPath: specPath, content: content, gitStatus: gitStatus}
+	}
+}
+
+func commitSpecFileCmd(repoDir, specPath string, status SpecGitStatus) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		relPath, err := CommitSpecFile(ctx, repoDir, specPath, status)
+		if err != nil {
+			freshStatus := DetectSpecGitStatus(ctx, repoDir, specPath)
+			return specCommittedMsg{
+				specPath:  specPath,
+				gitStatus: freshStatus,
+				err:       err,
+			}
+		}
+		return specCommittedMsg{
+			specPath:  specPath,
+			relPath:   relPath,
+			gitStatus: SpecGitCommitted,
+		}
 	}
 }
 

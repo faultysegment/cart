@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +33,10 @@ type fakeCartClient struct {
 	blobs              map[string][]byte
 	evalResp           *cartv1.EvalPlanResponse
 	evalErr            error
+	preflightResp      *cartv1.PreflightPlanResponse
+	preflightErr       error
+	preflightFn        func(*cartv1.PreflightPlanRequest) (*cartv1.PreflightPlanResponse, error)
+	preflightCalls     []*cartv1.PreflightPlanRequest
 	startRunResp       *cartv1.ApproveAndStartRunResponse
 	startRunErr        error
 	startPTYResp       *cartv1.StartPTYResponse
@@ -102,6 +108,25 @@ func (f *fakeCartClient) EvalPlan(_ context.Context, _ *cartv1.EvalPlanRequest, 
 		return nil, f.evalErr
 	}
 	return f.evalResp, nil
+}
+
+func (f *fakeCartClient) PreflightPlan(_ context.Context, req *cartv1.PreflightPlanRequest, _ ...grpc.CallOption) (*cartv1.PreflightPlanResponse, error) {
+	f.mu.Lock()
+	f.preflightCalls = append(f.preflightCalls, req)
+	fn := f.preflightFn
+	resp := f.preflightResp
+	err := f.preflightErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil {
+		return resp, nil
+	}
+	return &cartv1.PreflightPlanResponse{GraphDigest: "digest-new"}, nil
 }
 
 func (f *fakeCartClient) ApproveAndStartRun(_ context.Context, req *cartv1.ApproveAndStartRunRequest, _ ...grpc.CallOption) (*cartv1.ApproveAndStartRunResponse, error) {
@@ -359,7 +384,8 @@ func TestModelPlanFlowEvalSuccessAndMissingOrInvalidPlan(t *testing.T) {
 	}
 
 	// Toggle include-dirty (`d`) and approve & run (`enter`).
-	_, _ = m.Update(keyMsg("d"))
+	_, cmd = m.Update(keyMsg("d"))
+	drainCmd(m, cmd)
 	_, cmd = m.Update(keyMsg("enter"))
 	drainCmd(m, cmd)
 	if m.modal != ModalNone {
@@ -1802,11 +1828,715 @@ func TestResolveAndLoadSpecPathDefaults(t *testing.T) {
 	if err := os.WriteFile(wantFull, []byte("# Default Spec\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	msg, ok := loadSpecFileCmd(repo, "")().(specLoadedMsg)
+	msg, ok := loadSpecFileCmd(repo, "", false)().(specLoadedMsg)
 	if !ok {
 		t.Fatalf("expected specLoadedMsg, got %T", msg)
 	}
 	if msg.err != nil || msg.specPath != plan.DefaultSpecFallback || !strings.Contains(msg.content, "Default Spec") {
 		t.Fatalf("unexpected loadSpecFileCmd fallback result: %+v", msg)
+	}
+}
+
+func initTestGitRepo(t *testing.T, withIdentity bool) string {
+	t.Helper()
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	gitRun("init", "-b", "main")
+	if withIdentity {
+		gitRun("config", "user.name", "Alice Dev")
+		gitRun("config", "user.email", "alice@example.com")
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "README.md")
+	gitRun("-c", "user.name=Init", "-c", "user.email=init@example.com", "commit", "-m", "initial commit")
+	return repo
+}
+
+func runGitOutput(t *testing.T, repo string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestDetectSpecGitStatusAllStates(t *testing.T) {
+	ctx := context.Background()
+
+	// Non-Git directory and empty repoDir -> SpecGitNotRepo.
+	nonGit := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonGit, "spec.md"), []byte("# spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, nonGit, "spec.md"); got != SpecGitNotRepo {
+		t.Fatalf("expected SpecGitNotRepo for non-git dir, got %v", got)
+	}
+	if got := DetectSpecGitStatus(ctx, "", "spec.md"); got != SpecGitNotRepo {
+		t.Fatalf("expected SpecGitNotRepo for empty repoDir, got %v", got)
+	}
+
+	repo := initTestGitRepo(t, true)
+	specDir := filepath.Join(repo, "docs", "cart")
+	if err := os.MkdirAll(specDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Untracked.
+	specRel := "docs/cart/2026-12-17-states-spec.md"
+	specAbs := filepath.Join(repo, filepath.FromSlash(specRel))
+	if err := os.WriteFile(specAbs, []byte("# v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitUntracked {
+		t.Fatalf("expected SpecGitUntracked, got %v", got)
+	}
+
+	// Staged (A ).
+	runGitOutput(t, repo, "add", "--", specRel)
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitStaged {
+		t.Fatalf("expected SpecGitStaged for A, got %v", got)
+	}
+
+	// Staged + modified on disk (AM).
+	if err := os.WriteFile(specAbs, []byte("# v1 edited\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitStaged {
+		t.Fatalf("expected SpecGitStaged for AM, got %v", got)
+	}
+
+	// Committed clean.
+	runGitOutput(t, repo, "add", "--", specRel)
+	runGitOutput(t, repo, "commit", "-m", "add spec")
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitCommitted {
+		t.Fatalf("expected SpecGitCommitted, got %v", got)
+	}
+
+	// Modified in working tree ( M).
+	if err := os.WriteFile(specAbs, []byte("# v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitModified {
+		t.Fatalf("expected SpecGitModified for ' M', got %v", got)
+	}
+
+	// Modified and staged (M ) and then edited again (MM).
+	runGitOutput(t, repo, "add", "--", specRel)
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitModified {
+		t.Fatalf("expected SpecGitModified for 'M ', got %v", got)
+	}
+	if err := os.WriteFile(specAbs, []byte("# v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, specRel); got != SpecGitModified {
+		t.Fatalf("expected SpecGitModified for 'MM', got %v", got)
+	}
+
+	// Ignored by .gitignore (both file rule and directory rule).
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("docs/ignored/\n*.ignored.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ignoredFileRel := "docs/cart/secret.ignored.md"
+	if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(ignoredFileRel)), []byte("# secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, ignoredFileRel); got != SpecGitIgnored {
+		t.Fatalf("expected SpecGitIgnored for ignored file, got %v", got)
+	}
+	ignoredDirSpecRel := "docs/ignored/spec.md"
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(repo, filepath.FromSlash(ignoredDirSpecRel))), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(ignoredDirSpecRel)), []byte("# secret dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, ignoredDirSpecRel); got != SpecGitIgnored {
+		t.Fatalf("expected SpecGitIgnored for ignored dir, got %v", got)
+	}
+
+	// Outside repository (relative traversal, external abs path, and symlink escape).
+	outsideFile := filepath.Join(t.TempDir(), "outside-spec.md")
+	if err := os.WriteFile(outsideFile, []byte("# outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, outsideFile); got != SpecGitOutsideRepo {
+		t.Fatalf("expected SpecGitOutsideRepo for external abs path, got %v", got)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, "../outside-spec.md"); got != SpecGitOutsideRepo {
+		t.Fatalf("expected SpecGitOutsideRepo for .. traversal, got %v", got)
+	}
+	escapeLink := filepath.Join(specDir, "escape-spec.md")
+	if err := os.Symlink(outsideFile, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	if got := DetectSpecGitStatus(ctx, repo, "docs/cart/escape-spec.md"); got != SpecGitOutsideRepo {
+		t.Fatalf("expected SpecGitOutsideRepo for symlink escape, got %v", got)
+	}
+	if _, err := CommitSpecFile(ctx, repo, outsideFile, SpecGitUntracked); err == nil {
+		t.Fatal("expected CommitSpecFile to reject path outside repoDir")
+	}
+	if _, err := CommitSpecFile(ctx, repo, "docs/cart/escape-spec.md", SpecGitUntracked); err == nil {
+		t.Fatal("expected CommitSpecFile to reject symlink escaping repoDir")
+	}
+}
+
+func TestModelSpecReviewAutoCommitPreservesUnrelatedStagedAndIdentity(t *testing.T) {
+	repo := initTestGitRepo(t, true)
+
+	// Stage an unrelated file in .git/index; auto-commit MUST NEVER sweep it into the commit.
+	if err := os.WriteFile(filepath.Join(repo, "unrelated.txt"), []byte("keep staged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitOutput(t, repo, "add", "unrelated.txt")
+
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// 1) Untracked spec -> ModalSpecReview displays untracked status + Commit & Proceed footer, commits only spec on Enter.
+	specRel := "docs/cart/2026-12-17-feature-spec.md"
+	specAbs := filepath.Join(repo, filepath.FromSlash(specRel))
+	if err := os.MkdirAll(filepath.Dir(specAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specAbs, []byte("# Feature Spec\n\nInitial draft.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drainCmd(m, loadSpecFileCmd(repo, specRel, false))
+	if m.modal != ModalSpecReview || m.specGitStatus != SpecGitUntracked {
+		t.Fatalf("expected ModalSpecReview with SpecGitUntracked, got modal=%v status=%v", m.modal, m.specGitStatus)
+	}
+	v := m.View()
+	if !strings.Contains(v, "Git: untracked") || !strings.Contains(v, "Enter: Commit & Proceed to Plan") {
+		t.Fatalf("expected untracked git status line and Commit & Proceed footer, got:\n%s", v)
+	}
+
+	_, cmd := m.Update(keyMsg("enter"))
+	if cmd == nil {
+		t.Fatal("expected async commitSpecFileCmd on Enter for untracked spec")
+	}
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan || m.specPathInput.Value() != specRel || m.specGitStatus != SpecGitCommitted {
+		t.Fatalf("expected ModalPlan with spec committed, got modal=%v spec=%q gitStatus=%v", m.modal, m.specPathInput.Value(), m.specGitStatus)
+	}
+	if !strings.Contains(m.statusMsg, "Committed spec "+specRel) || m.statusErr {
+		t.Fatalf("expected Committed spec status message, got msg=%q err=%v", m.statusMsg, m.statusErr)
+	}
+	if gotSubj := runGitOutput(t, repo, "show", "-s", "--format=%s", "HEAD"); gotSubj != "docs(cart): add spec 2026-12-17-feature-spec.md" {
+		t.Fatalf("unexpected commit subject: %q", gotSubj)
+	}
+	if gotIdent := runGitOutput(t, repo, "show", "-s", "--format=%an <%ae> | %cn <%ce>", "HEAD"); gotIdent != "Alice Dev <alice@example.com> | Alice Dev <alice@example.com>" {
+		t.Fatalf("expected configured Git identity preserved, got %q", gotIdent)
+	}
+	if gotFiles := runGitOutput(t, repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"); gotFiles != specRel {
+		t.Fatalf("expected HEAD commit to contain only %q, got %q", specRel, gotFiles)
+	}
+	if st := runGitOutput(t, repo, "status", "--porcelain"); st != "A  unrelated.txt" {
+		t.Fatalf("expected unrelated.txt to remain staged in index, got status:\n%s", st)
+	}
+
+	// 2) Staged + edited in $EDITOR (AM) -> stages latest content and commits only spec with "add spec".
+	stagedRel := "docs/cart/2026-12-17-staged-spec.md"
+	stagedAbs := filepath.Join(repo, filepath.FromSlash(stagedRel))
+	if err := os.WriteFile(stagedAbs, []byte("# Staged v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitOutput(t, repo, "add", "--", stagedRel)
+	drainCmd(m, loadSpecFileCmd(repo, stagedRel, false))
+	if m.modal != ModalSpecReview || m.specGitStatus != SpecGitStaged {
+		t.Fatalf("expected SpecGitStaged, got modal=%v status=%v", m.modal, m.specGitStatus)
+	}
+	if !strings.Contains(m.View(), "Git: staged (not committed)") {
+		t.Fatalf("expected staged status line in view:\n%s", m.View())
+	}
+	fe.onEditHook = func(path string) {
+		_ = os.WriteFile(path, []byte("# Staged v2 edited in $EDITOR\n"), 0o644)
+	}
+	_, cmd = m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if m.specGitStatus != SpecGitStaged {
+		t.Fatalf("expected SpecGitStaged after editing staged spec (AM), got %v", m.specGitStatus)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan after committing AM spec, got %v", m.modal)
+	}
+	if gotBody := runGitOutput(t, repo, "show", "HEAD:"+stagedRel); !strings.Contains(gotBody, "Staged v2 edited in $EDITOR") {
+		t.Fatalf("expected committed AM spec to contain post-editor content, got %q", gotBody)
+	}
+	if gotSubj := runGitOutput(t, repo, "show", "-s", "--format=%s", "HEAD"); gotSubj != "docs(cart): add spec 2026-12-17-staged-spec.md" {
+		t.Fatalf("unexpected AM commit subject: %q", gotSubj)
+	}
+	if st := runGitOutput(t, repo, "status", "--porcelain"); st != "A  unrelated.txt" {
+		t.Fatalf("expected unrelated.txt still staged after AM commit, got:\n%s", st)
+	}
+
+	// 3) Modified committed spec -> commit message uses "update spec".
+	if err := os.WriteFile(specAbs, []byte("# Feature Spec\n\nUpdated section.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drainCmd(m, loadSpecFileCmd(repo, specRel, false))
+	if m.modal != ModalSpecReview || m.specGitStatus != SpecGitModified {
+		t.Fatalf("expected SpecGitModified, got modal=%v status=%v", m.modal, m.specGitStatus)
+	}
+	if !strings.Contains(m.View(), "Git: modified (uncommitted)") {
+		t.Fatalf("expected modified status line in view:\n%s", m.View())
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan after updating spec, got %v", m.modal)
+	}
+	if gotSubj := runGitOutput(t, repo, "show", "-s", "--format=%s", "HEAD"); gotSubj != "docs(cart): update spec 2026-12-17-feature-spec.md" {
+		t.Fatalf("expected update spec commit subject, got %q", gotSubj)
+	}
+	if st := runGitOutput(t, repo, "status", "--porcelain"); st != "A  unrelated.txt" {
+		t.Fatalf("expected unrelated.txt still staged after modified spec commit, got:\n%s", st)
+	}
+
+	// 4) Already committed clean spec -> shows "Git: committed", "Enter: Proceed to Plan", proceeds synchronously without new commit.
+	headBefore := runGitOutput(t, repo, "rev-parse", "HEAD")
+	drainCmd(m, loadSpecFileCmd(repo, specRel, false))
+	if m.modal != ModalSpecReview || m.specGitStatus != SpecGitCommitted {
+		t.Fatalf("expected SpecGitCommitted, got modal=%v status=%v", m.modal, m.specGitStatus)
+	}
+	v = m.View()
+	if !strings.Contains(v, "Git: committed") || !strings.Contains(v, "Enter: Proceed to Plan") || strings.Contains(v, "Commit & Proceed") {
+		t.Fatalf("unexpected committed view:\n%s", v)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	if cmd != nil || m.modal != ModalPlan {
+		t.Fatalf("expected synchronous transition to ModalPlan for committed spec, got modal=%v cmdNil=%v", m.modal, cmd == nil)
+	}
+	if headAfter := runGitOutput(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
+		t.Fatalf("expected no new commit for already committed spec: before=%s after=%s", headBefore, headAfter)
+	}
+}
+
+func TestModelSpecReviewAutoCommitFallbackIdentityNoConfigMutation(t *testing.T) {
+	repo := initTestGitRepo(t, false)
+	emptyGlobal := filepath.Join(t.TempDir(), "empty-gitconfig")
+	if err := os.WriteFile(emptyGlobal, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyGlobal)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+	t.Setenv("GIT_COMMITTER_NAME", "")
+	t.Setenv("GIT_COMMITTER_EMAIL", "")
+
+	gitConfigPath := filepath.Join(repo, ".git", "config")
+	cfgBefore, err := os.ReadFile(gitConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	specRel := "docs/cart/2026-12-17-fallback-spec.md"
+	specAbs := filepath.Join(repo, filepath.FromSlash(specRel))
+	if err := os.MkdirAll(filepath.Dir(specAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specAbs, []byte("# Fallback Identity Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	drainCmd(m, loadSpecFileCmd(repo, specRel, false))
+
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected auto-commit with fallback identity to succeed and open ModalPlan, got modal=%v status=%q", m.modal, m.statusMsg)
+	}
+
+	gotIdent := runGitOutput(t, repo, "show", "-s", "--format=%an <%ae> | %cn <%ce>", "HEAD")
+	wantIdent := "cart:spec <cart@local> | cart:spec <cart@local>"
+	if gotIdent != wantIdent {
+		t.Fatalf("expected fallback identity %q, got %q", wantIdent, gotIdent)
+	}
+
+	cfgAfter, err := os.ReadFile(gitConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(cfgBefore, cfgAfter) {
+		t.Fatalf(".git/config was mutated during fallback identity commit!\nbefore:\n%s\nafter:\n%s", string(cfgBefore), string(cfgAfter))
+	}
+
+	// Verify GIT_AUTHOR_* / GIT_COMMITTER_* env vars are preserved verbatim when set without .git/config user.*.
+	t.Setenv("GIT_AUTHOR_NAME", "Env Author")
+	t.Setenv("GIT_AUTHOR_EMAIL", "env@author.local")
+	t.Setenv("GIT_COMMITTER_NAME", "Env Committer")
+	t.Setenv("GIT_COMMITTER_EMAIL", "env@committer.local")
+
+	specRel2 := "docs/cart/2026-12-17-env-ident-spec.md"
+	if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(specRel2)), []byte("# Env Identity Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drainCmd(m, loadSpecFileCmd(repo, specRel2, false))
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected env identity commit to succeed, got modal=%v status=%q", m.modal, m.statusMsg)
+	}
+	gotEnvIdent := runGitOutput(t, repo, "show", "-s", "--format=%an <%ae> | %cn <%ce>", "HEAD")
+	wantEnvIdent := "Env Author <env@author.local> | Env Committer <env@committer.local>"
+	if gotEnvIdent != wantEnvIdent {
+		t.Fatalf("expected env identity %q preserved, got %q", wantEnvIdent, gotEnvIdent)
+	}
+}
+
+func TestModelSpecReviewAutoCommitFailureStaysInModalAndRechecksStatus(t *testing.T) {
+	repo := initTestGitRepo(t, true)
+	hookPath := filepath.Join(repo, ".git", "hooks", "pre-commit")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho 'pre-commit hook rejected spec' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	specRel := "docs/cart/2026-12-17-hook-fail-spec.md"
+	specAbs := filepath.Join(repo, filepath.FromSlash(specRel))
+	if err := os.MkdirAll(filepath.Dir(specAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specAbs, []byte("# Hook Test Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	drainCmd(m, loadSpecFileCmd(repo, specRel, false))
+
+	if m.specGitStatus != SpecGitUntracked {
+		t.Fatalf("expected SpecGitUntracked before failed commit, got %v", m.specGitStatus)
+	}
+
+	// Pressing Enter runs git add + git commit --only; pre-commit hook fails -> stays in ModalSpecReview with error banner and re-checked status.
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalSpecReview {
+		t.Fatalf("expected to stay in ModalSpecReview on commit failure, got %v", m.modal)
+	}
+	if !m.statusErr || !strings.Contains(m.statusMsg, "Auto-commit spec failed:") || !strings.Contains(m.statusMsg, "pre-commit hook rejected spec") {
+		t.Fatalf("expected Auto-commit spec failed error banner with hook detail, got err=%v msg=%q", m.statusErr, m.statusMsg)
+	}
+	// git add succeeded before pre-commit failed, so re-checked status is now SpecGitStaged.
+	if m.specGitStatus != SpecGitStaged {
+		t.Fatalf("expected re-checked status SpecGitStaged after failed hook, got %v", m.specGitStatus)
+	}
+	v := m.View()
+	if !strings.Contains(v, "Auto-commit spec failed:") || !strings.Contains(v, "Git: staged (not committed)") {
+		t.Fatalf("expected ModalSpecReview view to render commit error and refreshed staged status:\n%s", v)
+	}
+
+	// Fixing the hook and pressing Enter again succeeds and advances to ModalPlan.
+	if err := os.Remove(hookPath); err != nil {
+		t.Fatal(err)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan || m.specGitStatus != SpecGitCommitted {
+		t.Fatalf("expected retry Enter after fixing hook to commit and open ModalPlan, got modal=%v status=%v err=%q", m.modal, m.specGitStatus, m.statusMsg)
+	}
+}
+
+func TestModelSpecReviewNonGitIgnoredOutsideAndRemote(t *testing.T) {
+	// 1) Non-Git directory: omits Git line, footer says "Enter: Proceed to Plan", Enter proceeds synchronously.
+	nonGit := t.TempDir()
+	specFile := filepath.Join(nonGit, "spec.md")
+	if err := os.WriteFile(specFile, []byte("# Non-Git Spec\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: nonGit, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	drainCmd(m, loadSpecFileCmd(nonGit, "spec.md", false))
+
+	if m.specGitStatus != SpecGitNotRepo {
+		t.Fatalf("expected SpecGitNotRepo, got %v", m.specGitStatus)
+	}
+	v := m.View()
+	if strings.Contains(v, "Git:") || !strings.Contains(v, "Enter: Proceed to Plan") || strings.Contains(v, "Commit & Proceed") {
+		t.Fatalf("expected Git line omitted in non-Git repo, got:\n%s", v)
+	}
+	_, cmd := m.Update(keyMsg("enter"))
+	if cmd != nil || m.modal != ModalPlan {
+		t.Fatalf("expected synchronous Enter -> ModalPlan in non-Git dir, got modal=%v cmdNil=%v", m.modal, cmd == nil)
+	}
+
+	// 2) Ignored spec and outside-repo spec inside Git repo: show warnings, Enter proceeds synchronously without committing.
+	repo := initTestGitRepo(t, true)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored-spec.md\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "ignored-spec.md"), []byte("# Ignored\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	headBefore := runGitOutput(t, repo, "rev-parse", "HEAD")
+
+	mGit := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	mGit.exec = &fakeExecFactory{}
+	drainCmd(mGit, mGit.Init())
+	_, _ = mGit.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	drainCmd(mGit, loadSpecFileCmd(repo, "ignored-spec.md", false))
+	if mGit.specGitStatus != SpecGitIgnored {
+		t.Fatalf("expected SpecGitIgnored, got %v", mGit.specGitStatus)
+	}
+	v = mGit.View()
+	if !strings.Contains(v, "Git: ignored by .gitignore") || !strings.Contains(v, "Enter: Proceed to Plan") {
+		t.Fatalf("expected ignored status warning and Proceed to Plan footer, got:\n%s", v)
+	}
+	_, cmd = mGit.Update(keyMsg("enter"))
+	if cmd != nil || mGit.modal != ModalPlan {
+		t.Fatalf("expected synchronous Enter -> ModalPlan for ignored spec, got modal=%v cmdNil=%v", mGit.modal, cmd == nil)
+	}
+
+	outsideSpec := filepath.Join(t.TempDir(), "external-spec.md")
+	if err := os.WriteFile(outsideSpec, []byte("# External\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drainCmd(mGit, loadSpecFileCmd(repo, outsideSpec, false))
+	if mGit.specGitStatus != SpecGitOutsideRepo {
+		t.Fatalf("expected SpecGitOutsideRepo, got %v", mGit.specGitStatus)
+	}
+	v = mGit.View()
+	if !strings.Contains(v, "Git: outside repository") || !strings.Contains(v, "Enter: Proceed to Plan") {
+		t.Fatalf("expected outside-repo status warning and Proceed to Plan footer, got:\n%s", v)
+	}
+	_, cmd = mGit.Update(keyMsg("enter"))
+	if cmd != nil || mGit.modal != ModalPlan {
+		t.Fatalf("expected synchronous Enter -> ModalPlan for outside-repo spec, got modal=%v cmdNil=%v", mGit.modal, cmd == nil)
+	}
+	if headAfter := runGitOutput(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
+		t.Fatalf("expected no commit for ignored/outside specs: before=%s after=%s", headBefore, headAfter)
+	}
+
+	// 3) Remote mode skips Git status inspection and omits Git line.
+	msg, ok := loadSpecFileCmd(repo, "ignored-spec.md", true)().(specLoadedMsg)
+	if !ok || msg.err != nil || msg.gitStatus != SpecGitUnknown {
+		t.Fatalf("expected SpecGitUnknown in remote mode, got %+v", msg)
+	}
+}
+
+func TestModelPlanReviewPreflightBlockingDirtyToggleRefreshAndStaleDrop(t *testing.T) {
+	repo := t.TempDir()
+	planFile := filepath.Join(repo, "plan.star")
+	if err := os.WriteFile(planFile, []byte("def plan(root):\n    return root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	missingFive := []*cartv1.InputIssue{
+		{NodeId: "n1", Pattern: "docs/s1.md", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_STAGED, Detail: "staged in index s1"},
+		{NodeId: "n2", Pattern: "docs/s2.md", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_UNTRACKED, Detail: "untracked s2"},
+		{NodeId: "n3", Pattern: "docs/s3.md", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_ABSENT, Detail: "absent s3"},
+		{NodeId: "n4", Pattern: "docs/s4.md", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_IGNORED, Detail: "ignored s4"},
+		{NodeId: "n5", Pattern: "docs/s5.md", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_DIRECTORY, Detail: "directory s5"},
+	}
+	dirtyFour := []*cartv1.InputIssue{
+		{NodeId: "d1", Pattern: "a.go", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_MODIFIED, Detail: "dirty a.go"},
+		{NodeId: "d2", Pattern: "b.go", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_MODIFIED, Detail: "dirty b.go"},
+		{NodeId: "d3", Pattern: "c.go", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_MODIFIED, Detail: "dirty c.go"},
+		{NodeId: "d4", Pattern: "d.go", Kind: cartv1.InputIssueKind_INPUT_ISSUE_KIND_MODIFIED, Detail: "dirty d.go"},
+	}
+
+	var mu sync.Mutex
+	mode := "missing"
+	fc := newFakeCartClient()
+	fc.evalResp = &cartv1.EvalPlanResponse{
+		Graph: &cartv1.GraphIR{Digest: "digest-pf", RootId: "root", TargetId: "n1", Order: []string{"n1"}},
+		Preview: strings.Join([]string{
+			"Graph Digest: digest-pf",
+			"Target: n1 (1 nodes)",
+			"Line 3", "Line 4", "Line 5", "Line 6", "Line 7", "Line 8", "Line 9", "Line 10",
+		}, "\n"),
+	}
+	fc.preflightFn = func(req *cartv1.PreflightPlanRequest) (*cartv1.PreflightPlanResponse, error) {
+		mu.Lock()
+		cur := mode
+		mu.Unlock()
+		switch cur {
+		case "error":
+			return nil, errors.New("daemon git failure")
+		case "missing":
+			if !req.GetIncludeDirty() {
+				return &cartv1.PreflightPlanResponse{GraphDigest: "digest-pf", MissingInputs: missingFive}, nil
+			}
+			return &cartv1.PreflightPlanResponse{GraphDigest: "digest-pf"}, nil
+		case "dirty":
+			return &cartv1.PreflightPlanResponse{GraphDigest: "digest-pf", DirtyInputs: dirtyFour}, nil
+		default:
+			return &cartv1.PreflightPlanResponse{GraphDigest: "digest-pf"}, nil
+		}
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// 1) Evaluate plan -> triggers PreflightPlan(include_dirty=false) -> 5 missing inputs block Enter locally.
+	_, _ = m.Update(keyMsg("n"))
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+
+	if m.modal != ModalPlanReview {
+		t.Fatalf("expected ModalPlanReview, got %v", m.modal)
+	}
+	if len(fc.preflightCalls) != 1 || fc.preflightCalls[0].GetIncludeDirty() {
+		t.Fatalf("expected 1 PreflightPlan call with include_dirty=false, got %+v", fc.preflightCalls)
+	}
+	v := m.View()
+	for _, want := range []string{"• n1: staged in index s1", "• n4: ignored s4", "... (+1 more)", "r: Re-check", "d: Toggle include-dirty"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("expected missing inputs view to contain %q, got:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "• n5:") || strings.Contains(v, "Enter: Approve & Run") {
+		t.Fatalf("expected 5th missing input capped and Enter omitted while blocked, got:\n%s", v)
+	}
+
+	// Pressing Enter while blocked must NOT call ApproveAndStartRun and sets exact inline error.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.approveStartCalls) != 0 {
+		t.Fatalf("expected 0 ApproveAndStartRun calls while missing inputs exist, got %d", len(fc.approveStartCalls))
+	}
+	wantMissingErr := "Cannot start run: resolve missing inputs first (commit & press [r] to re-check, or toggle [d] include-dirty)."
+	if !m.statusErr || m.statusMsg != wantMissingErr {
+		t.Fatalf("unexpected blocked Enter error: err=%v msg=%q, want %q", m.statusErr, m.statusMsg, wantMissingErr)
+	}
+
+	// Small terminal sizes MUST NOT overflow vertically even with 5 missing inputs + error banner.
+	for _, sz := range [][2]int{{40, 16}, {60, 18}, {80, 24}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		sv := m.View()
+		if gotLines := len(strings.Split(sv, "\n")); gotLines > sz[1] {
+			t.Fatalf("ModalPlanReview overflowed at %dx%d: %d > %d:\n%s", sz[0], sz[1], gotLines, sz[1], sv)
+		}
+	}
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// 2) Press [d] -> flips include_dirty=true and enters loading state; Enter while loading is guarded locally.
+	oldSeq := m.planPreflightSeq
+	_, cmdToggle := m.Update(keyMsg("d"))
+	if !m.planIncludeDirty || !m.planPreflightLoading || m.planPreflightSeq != oldSeq+1 {
+		t.Fatalf("expected [d] to toggle includeDirty=true and start loading preflight, got dirty=%v loading=%v seq=%d",
+			m.planIncludeDirty, m.planPreflightLoading, m.planPreflightSeq)
+	}
+	if !strings.Contains(m.View(), "Pre-flight: checking inputs...") {
+		t.Fatalf("expected loading indicator in ModalPlanReview:\n%s", m.View())
+	}
+	_, cmdBlockedLoading := m.Update(keyMsg("enter"))
+	drainCmd(m, cmdBlockedLoading)
+	if len(fc.approveStartCalls) != 0 || m.statusMsg != "Pre-flight check still running; wait a moment." {
+		t.Fatalf("expected Enter blocked while loading, calls=%d msg=%q", len(fc.approveStartCalls), m.statusMsg)
+	}
+
+	// Complete [d] preflight -> clean response clears block.
+	drainCmd(m, cmdToggle)
+	if m.planPreflightLoading || len(m.planPreflight.GetMissingInputs()) != 0 {
+		t.Fatalf("expected clean preflight after [d], loading=%v missing=%v", m.planPreflightLoading, m.planPreflight.GetMissingInputs())
+	}
+	if len(fc.preflightCalls) != 2 || !fc.preflightCalls[1].GetIncludeDirty() {
+		t.Fatalf("expected 2nd PreflightPlan call with include_dirty=true, got %+v", fc.preflightCalls)
+	}
+
+	// 3) Stale out-of-order pre-flight responses (old seq, mismatched includeDirty, mismatched planPath) MUST be dropped.
+	curSeq := m.planPreflightSeq
+	_, _ = m.Update(planPreflightMsg{
+		seq:          oldSeq,
+		planPath:     m.planReviewPath,
+		includeDirty: true,
+		resp:         &cartv1.PreflightPlanResponse{MissingInputs: missingFive},
+	})
+	_, _ = m.Update(planPreflightMsg{
+		seq:          curSeq,
+		planPath:     m.planReviewPath,
+		includeDirty: false,
+		resp:         &cartv1.PreflightPlanResponse{MissingInputs: missingFive},
+	})
+	_, _ = m.Update(planPreflightMsg{
+		seq:          curSeq,
+		planPath:     "other.star",
+		includeDirty: true,
+		resp:         &cartv1.PreflightPlanResponse{MissingInputs: missingFive},
+	})
+	if len(m.planPreflight.GetMissingInputs()) != 0 {
+		t.Fatalf("stale pre-flight response polluted current ModalPlanReview state: %+v", m.planPreflight)
+	}
+
+	// 4) Pre-flight RPC error -> displays error, blocks Enter locally; [r] re-checks and recovers.
+	mu.Lock()
+	mode = "error"
+	mu.Unlock()
+	_, cmd = m.Update(keyMsg("r"))
+	drainCmd(m, cmd)
+	if m.planPreflightErr == "" || !strings.Contains(m.View(), "Pre-flight check failed:") || !strings.Contains(m.View(), "(press [r] to retry)") {
+		t.Fatalf("expected preflight RPC error rendered, err=%q view:\n%s", m.planPreflightErr, m.View())
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.approveStartCalls) != 0 || m.statusMsg != "Pre-flight check failed; press [r] to retry." {
+		t.Fatalf("expected Enter blocked on preflight error, calls=%d msg=%q", len(fc.approveStartCalls), m.statusMsg)
+	}
+
+	// 5) Non-blocking dirty_inputs warnings (4 items -> 3 rendered + "... (+1 more)") still allow Enter.
+	mu.Lock()
+	mode = "dirty"
+	mu.Unlock()
+	_, cmd = m.Update(keyMsg("r"))
+	drainCmd(m, cmd)
+	v = m.View()
+	for _, want := range []string{"! d1: dirty a.go", "! d3: dirty c.go", "... (+1 more)", "Enter: Approve & Run"} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("expected dirty warning view to contain %q, got:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "! d4:") {
+		t.Fatalf("expected dirty warnings capped at 3 items, got:\n%s", v)
+	}
+
+	// Pressing Enter with only non-blocking dirty_inputs warnings MUST call ApproveAndStartRun.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalNone || len(fc.approveStartCalls) != 1 || !fc.approveStartCalls[0].GetIncludeDirty() {
+		t.Fatalf("expected ApproveAndStartRun allowed with non-blocking dirty warnings, modal=%v calls=%+v", m.modal, fc.approveStartCalls)
+	}
+
+	// Verify SpecGitStatus.String() coverage.
+	for _, st := range []SpecGitStatus{
+		SpecGitUnknown, SpecGitNotRepo, SpecGitOutsideRepo, SpecGitCommitted,
+		SpecGitStaged, SpecGitUntracked, SpecGitModified, SpecGitIgnored,
+	} {
+		if fmt.Sprint(st) == "" {
+			t.Fatalf("empty String() for SpecGitStatus(%d)", st)
+		}
 	}
 }
