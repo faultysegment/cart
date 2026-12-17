@@ -2,11 +2,17 @@ package snapshot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func initUserRepo(t *testing.T) string {
@@ -428,5 +434,467 @@ func TestOpenAndCaptureSupportsSHA256UserRepo(t *testing.T) {
 	}
 	if got := runGit(t, dir, "show", branch+":README.md"); !strings.Contains(got, "sha256 updated") {
 		t.Fatalf("exported sha256 branch missing update: %q", got)
+	}
+}
+
+func sha256File(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func listFilesRecursive(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil {
+			return relErr
+		}
+		out = append(out, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestListTreeFiles(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	mustWrite(t, filepath.Join(userRepo, "docs", "my spaced spec.md"), "spec\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "café résumé.md"), "utf8\n")
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add utf8 and spaced")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+
+	got, err := st.ListTreeFiles(ctx, rootTree)
+	if err != nil {
+		t.Fatalf("ListTreeFiles: %v", err)
+	}
+	want := []string{
+		".gitignore",
+		"README.md",
+		"docs/café résumé.md",
+		"docs/my spaced spec.md",
+		"pkg/auth/auth.go",
+		"pkg/billing/bill.go",
+	}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ListTreeFiles mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+
+	if _, err := st.ListTreeFiles(ctx, ""); err == nil {
+		t.Fatalf("expected error for empty treeSHA")
+	}
+	if _, err := st.ListTreeFiles(ctx, "deadbeef"); err == nil {
+		t.Fatalf("expected error for invalid treeSHA")
+	}
+}
+
+func TestListPreflightFilesParityWithCaptureRoot(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+
+	// Commit rich baseline with .gitignore, .cartignore, tracked-ignored, spaced, and UTF-8 files.
+	mustWrite(t, filepath.Join(userRepo, ".gitignore"), "ignored.tmp\nignored_dir/\n")
+	mustWrite(t, filepath.Join(userRepo, ".cartignore"), "*.cartignored\ncart_scratch/\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "staged_mod.md"), "v1\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "deleted_disk.md"), "del disk\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "deleted_staged.md"), "del staged\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "rm_cached.md"), "keep on disk\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "old name.md"), "rename me content\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "rename_del_src.md"), "rename then delete\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "café résumé.md"), "tracked utf8\n")
+	mustWrite(t, filepath.Join(userRepo, "pkg", "billing", "ignored.tmp"), "force tracked ignored\n")
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "add", "-f", "pkg/billing/ignored.tmp")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "baseline")
+
+	// 1. Modified unstaged (tracked)
+	mustWrite(t, filepath.Join(userRepo, "pkg", "billing", "bill.go"), "package billing\n// dirty\n")
+	// 2. Modified staged (tracked)
+	mustWrite(t, filepath.Join(userRepo, "docs", "staged_mod.md"), "v2\n")
+	runGit(t, userRepo, "add", "docs/staged_mod.md")
+	// 3. Deleted on disk only (working-tree D)
+	if err := os.Remove(filepath.Join(userRepo, "docs", "deleted_disk.md")); err != nil {
+		t.Fatal(err)
+	}
+	// 4. Staged deletion (git rm -> deleted in index and on disk)
+	runGit(t, userRepo, "rm", "docs/deleted_staged.md")
+	// 5. Staged removal from index only (git rm --cached -> file remains on disk)
+	runGit(t, userRepo, "rm", "--cached", "docs/rm_cached.md")
+	// 6. Renamed with spaces and UTF-8 destination
+	runGit(t, userRepo, "mv", "docs/old name.md", "docs/new name café.md")
+	// 7. Renamed then deleted on disk (RD)
+	runGit(t, userRepo, "mv", "docs/rename_del_src.md", "docs/rename_del_dst.md")
+	if err := os.Remove(filepath.Join(userRepo, "docs", "rename_del_dst.md")); err != nil {
+		t.Fatal(err)
+	}
+	// 8. Staged-added files (normal, spaced+UTF-8, then-deleted, cartignored, force-gitignored)
+	mustWrite(t, filepath.Join(userRepo, "docs", "cart", "2026-12-17-spec.md"), "# spec\n")
+	runGit(t, userRepo, "add", "docs/cart/2026-12-17-spec.md")
+	mustWrite(t, filepath.Join(userRepo, "docs", "staged 日本語 file.md"), "jp\n")
+	runGit(t, userRepo, "add", "docs/staged 日本語 file.md")
+	mustWrite(t, filepath.Join(userRepo, "docs", "staged_then_deleted.md"), "gone\n")
+	runGit(t, userRepo, "add", "docs/staged_then_deleted.md")
+	if err := os.Remove(filepath.Join(userRepo, "docs", "staged_then_deleted.md")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(userRepo, "staged_secret.cartignored"), "secret\n")
+	runGit(t, userRepo, "add", "staged_secret.cartignored")
+	mustWrite(t, filepath.Join(userRepo, "force_staged", "ignored.tmp"), "forced\n")
+	runGit(t, userRepo, "add", "-f", "force_staged/ignored.tmp")
+
+	// 9. Untracked files (normal, spaced+UTF-8)
+	mustWrite(t, filepath.Join(userRepo, "docs", "untracked.md"), "u\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "untracked café note.md"), "u utf8\n")
+
+	// 10. .gitignore-ignored file & ignored directory
+	mustWrite(t, filepath.Join(userRepo, "sub", "ignored.tmp"), "gi\n")
+	mustWrite(t, filepath.Join(userRepo, "ignored_dir", "deep", "secret.txt"), "gid\n")
+
+	// 11. .cartignore-ignored untracked file & directory
+	mustWrite(t, filepath.Join(userRepo, "local.cartignored"), "ci\n")
+	mustWrite(t, filepath.Join(userRepo, "cart_scratch", "temp.txt"), "cid\n")
+
+	// 12. Untrusted local edit to .cartignore MUST NOT override trusted HEAD:.cartignore.
+	mustWrite(t, filepath.Join(userRepo, ".cartignore"), "*.cartignored\ncart_scratch/\n*.uncommitted_ignore\n")
+	mustWrite(t, filepath.Join(userRepo, "kept.uncommitted_ignore"), "must be kept\n")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Preflight with includeDirty=false
+	cleanPreflight, headFiles, statusFalse, err := st.ListPreflightFiles(ctx, false)
+	if err != nil {
+		t.Fatalf("ListPreflightFiles(false): %v", err)
+	}
+	// Preflight with includeDirty=true
+	dirtyPreflight, headFilesTrue, statusTrue, err := st.ListPreflightFiles(ctx, true)
+	if err != nil {
+		t.Fatalf("ListPreflightFiles(true): %v", err)
+	}
+	if !reflect.DeepEqual(headFiles, headFilesTrue) {
+		t.Fatalf("headFiles differed between includeDirty=false and true:\nfalse: %q\ntrue:  %q", headFiles, headFilesTrue)
+	}
+	if !reflect.DeepEqual(statusFalse, statusTrue) {
+		t.Fatalf("WorktreeStatus differed between includeDirty=false and true:\nfalse: %+v\ntrue:  %+v", statusFalse, statusTrue)
+	}
+
+	// Verify exact parity with CaptureRoot(false) and CaptureRoot(true).
+	_, cleanTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot(false): %v", err)
+	}
+	cleanCaptured, err := st.ListTreeFiles(ctx, cleanTree)
+	if err != nil {
+		t.Fatalf("ListTreeFiles(cleanTree): %v", err)
+	}
+	if !reflect.DeepEqual(cleanPreflight, cleanCaptured) {
+		t.Fatalf("includeDirty=false parity mismatch:\npreflight: %q\ncaptured:  %q", cleanPreflight, cleanCaptured)
+	}
+	if !reflect.DeepEqual(headFiles, cleanCaptured) {
+		t.Fatalf("headFiles mismatch with clean CaptureRoot:\nhead:     %q\ncaptured: %q", headFiles, cleanCaptured)
+	}
+
+	_, dirtyTree, err := st.CaptureRoot(ctx, true)
+	if err != nil {
+		t.Fatalf("CaptureRoot(true): %v", err)
+	}
+	dirtyCaptured, err := st.ListTreeFiles(ctx, dirtyTree)
+	if err != nil {
+		t.Fatalf("ListTreeFiles(dirtyTree): %v", err)
+	}
+	if !reflect.DeepEqual(dirtyPreflight, dirtyCaptured) {
+		t.Fatalf("includeDirty=true parity mismatch:\npreflight: %q\ncaptured:  %q", dirtyPreflight, dirtyCaptured)
+	}
+
+	// Verify WorktreeStatus classifications and lookup helpers.
+	stRes := statusFalse
+	for _, wantStaged := range []string{
+		"docs/cart/2026-12-17-spec.md",
+		"docs/new name café.md",
+		"docs/staged 日本語 file.md",
+	} {
+		if !stRes.HasStagedAdded(wantStaged) {
+			t.Errorf("expected %q in StagedAdded, got %q", wantStaged, stRes.StagedAdded)
+		}
+	}
+	for _, wantUntracked := range []string{
+		"docs/untracked.md",
+		"docs/untracked café note.md",
+		"kept.uncommitted_ignore",
+	} {
+		if !stRes.HasUntracked(wantUntracked) {
+			t.Errorf("expected %q in Untracked, got %q", wantUntracked, stRes.Untracked)
+		}
+	}
+	// .cartignore'd untracked files must be moved out of Untracked into Ignored.
+	for _, movedToIgnored := range []string{
+		"local.cartignored",
+		"cart_scratch/temp.txt",
+	} {
+		if stRes.HasUntracked(movedToIgnored) {
+			t.Errorf("expected %q removed from Untracked, still in %q", movedToIgnored, stRes.Untracked)
+		}
+		if !stRes.HasIgnored(movedToIgnored) {
+			t.Errorf("expected %q in Ignored, got %q", movedToIgnored, stRes.Ignored)
+		}
+	}
+	for _, wantIgnored := range []string{
+		"sub/ignored.tmp",
+		"ignored_dir/",
+		"ignored_dir/deep/secret.txt",
+		"staged_secret.cartignored",
+		"force_staged/ignored.tmp",
+	} {
+		if !stRes.HasIgnored(wantIgnored) {
+			t.Errorf("expected HasIgnored(%q)=true, Ignored=%q", wantIgnored, stRes.Ignored)
+		}
+	}
+	if matches := stRes.MatchIgnored("ignored_dir/deep/secret.txt"); len(matches) == 0 {
+		t.Errorf("expected MatchIgnored to match ignored directory entry for ignored_dir/deep/secret.txt, Ignored=%q", stRes.Ignored)
+	}
+	for _, wantModified := range []string{
+		".cartignore",
+		"docs/deleted_disk.md",
+		"docs/deleted_staged.md",
+		"docs/old name.md",
+		"docs/rename_del_src.md",
+		"docs/rm_cached.md",
+		"docs/staged_mod.md",
+		"pkg/billing/bill.go",
+	} {
+		if !stRes.HasModified(wantModified) {
+			t.Errorf("expected %q in Modified, got %q", wantModified, stRes.Modified)
+		}
+	}
+}
+
+func TestListPreflightFilesZeroMutation(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	bareDir := filepath.Join(t.TempDir(), "bare.git")
+
+	// Create uncommitted changes + .cartignore to exercise all preflight code paths.
+	mustWrite(t, filepath.Join(userRepo, ".cartignore"), "*.secret\n")
+	runGit(t, userRepo, "add", ".cartignore")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add cartignore")
+
+	mustWrite(t, filepath.Join(userRepo, "docs", "staged.md"), "staged\n")
+	runGit(t, userRepo, "add", "docs/staged.md")
+	mustWrite(t, filepath.Join(userRepo, "docs", "untracked.md"), "untracked\n")
+	mustWrite(t, filepath.Join(userRepo, "token.secret"), "secret\n")
+	mustWrite(t, filepath.Join(userRepo, "pkg", "auth", "auth.go"), "package auth\n// modified\n")
+
+	// Touch a clean tracked file's mtime so a naive `git status` without
+	// GIT_OPTIONAL_LOCKS=0 / --no-optional-locks would rewrite .git/index!
+	readmePath := filepath.Join(userRepo, "README.md")
+	future := time.Now().Add(30 * time.Second)
+	if err := os.Chtimes(readmePath, future, future); err != nil {
+		t.Fatalf("chtimes README.md: %v", err)
+	}
+
+	st, err := Open(bareDir, userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	headBefore := runGit(t, userRepo, "rev-parse", "HEAD")
+	indexPath := filepath.Join(userRepo, ".git", "index")
+	indexHashBefore := sha256File(t, indexPath)
+	userObjectsBefore := listFilesRecursive(t, filepath.Join(userRepo, ".git", "objects"))
+	bareRefsBefore := runGit(t, "", "--git-dir", bareDir, "for-each-ref")
+	bareObjectsBefore := listFilesRecursive(t, filepath.Join(bareDir, "objects"))
+
+	for i := 0; i < 3; i++ {
+		if _, _, _, err := st.ListPreflightFiles(ctx, false); err != nil {
+			t.Fatalf("ListPreflightFiles(false) iter %d: %v", i, err)
+		}
+		if _, _, _, err := st.ListPreflightFiles(ctx, true); err != nil {
+			t.Fatalf("ListPreflightFiles(true) iter %d: %v", i, err)
+		}
+		if _, err := st.InspectWorktreeStatus(ctx); err != nil {
+			t.Fatalf("InspectWorktreeStatus iter %d: %v", i, err)
+		}
+	}
+
+	headAfter := runGit(t, userRepo, "rev-parse", "HEAD")
+	indexHashAfter := sha256File(t, indexPath)
+	userObjectsAfter := listFilesRecursive(t, filepath.Join(userRepo, ".git", "objects"))
+	bareRefsAfter := runGit(t, "", "--git-dir", bareDir, "for-each-ref")
+	bareObjectsAfter := listFilesRecursive(t, filepath.Join(bareDir, "objects"))
+
+	if headBefore != headAfter {
+		t.Fatalf("HEAD mutated: before=%q after=%q", headBefore, headAfter)
+	}
+	if indexHashBefore != indexHashAfter {
+		t.Fatalf(".git/index mutated: before=%s after=%s", indexHashBefore, indexHashAfter)
+	}
+	if !reflect.DeepEqual(userObjectsBefore, userObjectsAfter) {
+		t.Fatalf("user repo .git/objects mutated:\nbefore=%q\nafter=%q", userObjectsBefore, userObjectsAfter)
+	}
+	if bareRefsBefore != bareRefsAfter {
+		t.Fatalf("bareDir refs mutated: before=%q after=%q", bareRefsBefore, bareRefsAfter)
+	}
+	if !reflect.DeepEqual(bareObjectsBefore, bareObjectsAfter) {
+		t.Fatalf("bareDir objects mutated:\nbefore=%q\nafter=%q", bareObjectsBefore, bareObjectsAfter)
+	}
+}
+
+func TestParsePorcelainV1ZRenameCopyAlignment(t *testing.T) {
+	raw := strings.Join([]string{
+		"R  docs/dest file.md",
+		"docs/src file.md",
+		"C  docs/copy café.md",
+		"docs/orig café.md",
+		"RM docs/rm dest.md",
+		"docs/rm src.md",
+		"A   leading space.md",
+		" M pkg/auth/auth.go",
+		"?? untracked 日本語.txt",
+		"!! ignored_dir/",
+		"",
+	}, "\x00")
+
+	got := parsePorcelainV1Z([]byte(raw))
+	want := []porcelainEntry{
+		{x: 'R', y: ' ', path: "docs/dest file.md", origPath: "docs/src file.md"},
+		{x: 'C', y: ' ', path: "docs/copy café.md", origPath: "docs/orig café.md"},
+		{x: 'R', y: 'M', path: "docs/rm dest.md", origPath: "docs/rm src.md"},
+		{x: 'A', y: ' ', path: " leading space.md"},
+		{x: ' ', y: 'M', path: "pkg/auth/auth.go"},
+		{x: '?', y: '?', path: "untracked 日本語.txt"},
+		{x: '!', y: '!', path: "ignored_dir/"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("parsePorcelainV1Z mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestCartIgnoreFallbackWhenAbsentFromHEAD(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Regular file .cartignore when absent from HEAD is honored.
+	mustWrite(t, filepath.Join(userRepo, ".cartignore"), "*.local_secret\n")
+	mustWrite(t, filepath.Join(userRepo, "dev.local_secret"), "secret\n")
+	mustWrite(t, filepath.Join(userRepo, "dev.normal"), "ok\n")
+
+	snapDirty, _, status, err := st.ListPreflightFiles(ctx, true)
+	if err != nil {
+		t.Fatalf("ListPreflightFiles(true): %v", err)
+	}
+	if status.HasUntracked("dev.local_secret") || !status.HasIgnored("dev.local_secret") {
+		t.Fatalf("expected dev.local_secret moved from Untracked to Ignored, got status=%+v", status)
+	}
+	if !status.HasUntracked("dev.normal") {
+		t.Fatalf("expected dev.normal in Untracked, got status=%+v", status)
+	}
+	if sortedContains(snapDirty, "dev.local_secret") {
+		t.Fatalf("expected dev.local_secret excluded from dirty snapshotFiles, got %q", snapDirty)
+	}
+	if !sortedContains(snapDirty, "dev.normal") {
+		t.Fatalf("expected dev.normal included in dirty snapshotFiles, got %q", snapDirty)
+	}
+
+	// Symlink .cartignore when absent from HEAD must NOT be trusted.
+	if err := os.Remove(filepath.Join(userRepo, ".cartignore")); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "external-ignore")
+	mustWrite(t, target, "*.local_secret\n")
+	if err := os.Symlink(target, filepath.Join(userRepo, ".cartignore")); err != nil {
+		t.Fatal(err)
+	}
+	_, _, symStatus, err := st.ListPreflightFiles(ctx, true)
+	if err != nil {
+		t.Fatalf("ListPreflightFiles(true) with symlink .cartignore: %v", err)
+	}
+	if !symStatus.HasUntracked("dev.local_secret") {
+		t.Fatalf("expected symlink .cartignore to be ignored (dev.local_secret stays Untracked), got %+v", symStatus)
+	}
+}
+
+func TestIsLiteralDirectory(t *testing.T) {
+	files := []string{
+		"README.md",
+		"docs/cart/2026-12-17-spec.md",
+		"pkg/auth/auth.go",
+	}
+
+	cases := []struct {
+		pat  string
+		want bool
+	}{
+		{"docs", true},
+		{"docs/cart", true},
+		{"docs/cart/", true},
+		{"pkg/auth", true},
+		{"docs/car", false},
+		{"docs/cart/2026-12-17-spec.md", false},
+		{"README.md", false},
+		{"docs/**", false},
+		{"docs/*", false},
+		{"docs/c?rt", false},
+		{"docs/[c]art", false},
+		{"nonexistent", false},
+		{"", false},
+		{".", false},
+		{"../docs", false},
+	}
+	for _, tc := range cases {
+		if got := IsLiteralDirectory(files, tc.pat); got != tc.want {
+			t.Errorf("IsLiteralDirectory(files, %q) = %v, want %v", tc.pat, got, tc.want)
+		}
+	}
+	if IsLiteralDirectory(nil, "docs") {
+		t.Errorf("expected IsLiteralDirectory(nil, \"docs\") = false")
+	}
+}
+
+func TestListPreflightFilesUnbornHeadReturnsError(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "empty-repo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init", "-b", "main")
+	mustWrite(t, filepath.Join(dir, "README.md"), "uncommitted\n")
+
+	snap, head, status, err := ListRepoPreflightFiles(ctx, dir, false)
+	if err == nil {
+		t.Fatalf("expected error on unborn HEAD, got snap=%q head=%q status=%+v", snap, head, status)
+	}
+	if len(snap) != 0 || len(head) != 0 {
+		t.Fatalf("expected empty slices on unborn HEAD error, got snap=%q head=%q", snap, head)
 	}
 }

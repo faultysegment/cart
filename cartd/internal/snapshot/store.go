@@ -3,12 +3,16 @@ package snapshot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+
+	"github.com/faultysegment/cart/cartd/internal/plan"
 )
 
 // Store manages cartd's private bare Git repository and exports accepted per-step branches
@@ -92,6 +96,10 @@ func (s *Store) runGit(ctx context.Context, dir string, extraEnv []string, args 
 }
 
 func (s *Store) runGitRaw(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
+	return runGitRaw(ctx, dir, extraEnv, args...)
+}
+
+func runGitRaw(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
 	fullArgs := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	if dir != "" {
@@ -107,6 +115,12 @@ func (s *Store) runGitRaw(ctx context.Context, dir string, extraEnv []string, ar
 		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+func runGitReadOnlyRaw(ctx context.Context, dir string, extraEnv []string, args ...string) ([]byte, error) {
+	roArgs := append([]string{"--no-optional-locks"}, args...)
+	roEnv := append([]string{"GIT_OPTIONAL_LOCKS=0"}, extraEnv...)
+	return runGitRaw(ctx, dir, roEnv, roArgs...)
 }
 
 // CaptureRoot imports the user's HEAD (or dirty working tree if includeDirty) into the private bare store.
@@ -299,4 +313,467 @@ func (s *Store) CleanRunBranches(ctx context.Context, runID string) error {
 // DiffText returns a unified diff between two trees inside the private bare store.
 func (s *Store) DiffText(ctx context.Context, baseTreeSHA, candTreeSHA string) (string, error) {
 	return s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "diff-tree", "--no-renames", "-p", baseTreeSHA, candTreeSHA)
+}
+
+// WorktreeStatus classifies uncommitted working-tree and index paths reported by Git
+// into deterministic, lexicographically sorted buckets for pre-flight diagnostics.
+type WorktreeStatus struct {
+	StagedAdded []string // new paths staged in index (A, or R/C destination not in HEAD)
+	Untracked   []string // untracked paths (??) not excluded by .gitignore or trusted .cartignore
+	Ignored     []string // paths ignored by .gitignore / excludes (!!) or trusted .cartignore
+	Modified    []string // HEAD-tracked paths with staged/unstaged edits (M, R, C, T, or deletion D)
+}
+
+// HasStagedAdded reports whether relPath is present in StagedAdded.
+func (w *WorktreeStatus) HasStagedAdded(relPath string) bool {
+	return w != nil && sortedContains(w.StagedAdded, relPath)
+}
+
+// HasUntracked reports whether relPath is present in Untracked.
+func (w *WorktreeStatus) HasUntracked(relPath string) bool {
+	return w != nil && sortedContains(w.Untracked, relPath)
+}
+
+// HasIgnored reports whether relPath is present in Ignored or resides under an ignored directory entry.
+func (w *WorktreeStatus) HasIgnored(relPath string) bool {
+	if w == nil || relPath == "" {
+		return false
+	}
+	if sortedContains(w.Ignored, relPath) {
+		return true
+	}
+	for _, entry := range w.Ignored {
+		if strings.HasSuffix(entry, "/") && strings.HasPrefix(relPath, entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasModified reports whether relPath is present in Modified.
+func (w *WorktreeStatus) HasModified(relPath string) bool {
+	return w != nil && sortedContains(w.Modified, relPath)
+}
+
+// MatchIgnored returns all sorted entries in Ignored that match pat, including ignored
+// directory entries (ending with "/") returned by `git status --ignored=matching`.
+func (w *WorktreeStatus) MatchIgnored(pat string) []string {
+	if w == nil || len(w.Ignored) == 0 || pat == "" {
+		return nil
+	}
+	var matched []string
+	for _, entry := range w.Ignored {
+		if strings.HasSuffix(entry, "/") {
+			dir := strings.TrimSuffix(entry, "/")
+			if dir != "" && (plan.MatchAny([]string{pat}, dir) || plan.PatternsMayOverlap(pat, dir+"/**")) {
+				matched = append(matched, entry)
+			}
+			continue
+		}
+		if plan.MatchAny([]string{pat}, entry) {
+			matched = append(matched, entry)
+		}
+	}
+	return matched
+}
+
+// ListTreeFiles lists all repository-relative forward-slash paths in treeSHA inside the
+// private bare store, sorted lexicographically.
+func (s *Store) ListTreeFiles(ctx context.Context, treeSHA string) ([]string, error) {
+	if strings.TrimSpace(treeSHA) == "" {
+		return nil, fmt.Errorf("treeSHA is required")
+	}
+	out, err := runGitReadOnlyRaw(ctx, "", nil, "--git-dir", s.bareDir, "ls-tree", "-r", "--name-only", "-z", treeSHA)
+	if err != nil {
+		return nil, fmt.Errorf("list tree files %q: %w", treeSHA, err)
+	}
+	return parseNulPaths(out), nil
+}
+
+// ListPreflightFiles inspects the user's repository in strictly read-only mode (writing zero
+// objects, commits, index edits, or refs to either userRepoDir/.git or bareDir) and returns:
+//   - snapshotFiles: the sorted paths that CaptureRoot(ctx, includeDirty) would capture,
+//   - headFiles: the sorted paths tracked in HEAD,
+//   - status: classified working-tree/index status honoring .gitignore and trusted .cartignore.
+func (s *Store) ListPreflightFiles(ctx context.Context, includeDirty bool) (snapshotFiles []string, headFiles []string, status *WorktreeStatus, err error) {
+	return ListRepoPreflightFiles(ctx, s.userRepoDir, includeDirty)
+}
+
+// InspectWorktreeStatus returns read-only working-tree/index classification for s.userRepoDir,
+// suitable for best-effort diagnostics in StartRun without mutating repository state.
+func (s *Store) InspectWorktreeStatus(ctx context.Context) (*WorktreeStatus, error) {
+	return InspectWorktreeStatus(ctx, s.userRepoDir)
+}
+
+// ListRepoPreflightFiles inspects userRepoDir in strictly read-only mode without requiring or
+// mutating a private bare store.
+func ListRepoPreflightFiles(ctx context.Context, userRepoDir string, includeDirty bool) (snapshotFiles []string, headFiles []string, status *WorktreeStatus, err error) {
+	if strings.TrimSpace(userRepoDir) == "" {
+		return nil, nil, nil, fmt.Errorf("userRepoDir is required")
+	}
+	headFiles, err = listHeadFiles(ctx, userRepoDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	headSet := make(map[string]bool, len(headFiles))
+	for _, p := range headFiles {
+		headSet[p] = true
+	}
+
+	insp, err := inspectWorktree(ctx, userRepoDir, headSet)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if !includeDirty {
+		snapshotFiles = append([]string(nil), headFiles...)
+		return snapshotFiles, headFiles, insp.status, nil
+	}
+
+	snapSet := make(map[string]bool, len(headFiles)+len(insp.status.StagedAdded)+len(insp.status.Untracked))
+	for _, p := range headFiles {
+		if insp.deletedOnDisk[p] {
+			continue
+		}
+		if insp.deleteCheck[p] {
+			if _, statErr := os.Lstat(filepath.Join(userRepoDir, filepath.FromSlash(p))); os.IsNotExist(statErr) {
+				continue
+			}
+		}
+		snapSet[p] = true
+	}
+	for _, p := range insp.status.StagedAdded {
+		if insp.deletedOnDisk[p] || insp.stagedIgnored[p] {
+			continue
+		}
+		if _, statErr := os.Lstat(filepath.Join(userRepoDir, filepath.FromSlash(p))); os.IsNotExist(statErr) {
+			continue
+		}
+		snapSet[p] = true
+	}
+	for _, p := range insp.status.Untracked {
+		snapSet[p] = true
+	}
+
+	return mapKeysSorted(snapSet), headFiles, insp.status, nil
+}
+
+// InspectWorktreeStatus returns read-only working-tree/index status for userRepoDir, honoring
+// .gitignore and trusted .cartignore without mutating .git/index or creating refs/objects.
+func InspectWorktreeStatus(ctx context.Context, userRepoDir string) (*WorktreeStatus, error) {
+	if strings.TrimSpace(userRepoDir) == "" {
+		return nil, fmt.Errorf("userRepoDir is required")
+	}
+	var headSet map[string]bool
+	if headFiles, err := listHeadFiles(ctx, userRepoDir); err == nil {
+		headSet = make(map[string]bool, len(headFiles))
+		for _, p := range headFiles {
+			headSet[p] = true
+		}
+	}
+	insp, err := inspectWorktree(ctx, userRepoDir, headSet)
+	if err != nil {
+		return nil, err
+	}
+	return insp.status, nil
+}
+
+// IsLiteralDirectory reports whether pat is a literal path (containing no glob metacharacters
+// '*', '?', '[') that matches a non-empty directory in files (i.e. at least one path in files
+// has prefix pat + "/").
+func IsLiteralDirectory(files []string, pat string) bool {
+	if pat == "" || strings.ContainsAny(pat, "*?[") {
+		return false
+	}
+	norm, err := plan.NormalizePattern(pat)
+	if err != nil {
+		return false
+	}
+	prefix := norm + "/"
+	for _, f := range files {
+		if strings.HasPrefix(f, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+type porcelainEntry struct {
+	x        byte
+	y        byte
+	path     string
+	origPath string
+}
+
+type worktreeInspection struct {
+	status        *WorktreeStatus
+	deletedOnDisk map[string]bool
+	deleteCheck   map[string]bool
+	stagedIgnored map[string]bool
+}
+
+func listHeadFiles(ctx context.Context, userRepoDir string) ([]string, error) {
+	out, err := runGitReadOnlyRaw(ctx, "", nil, "-C", userRepoDir, "ls-tree", "-r", "--name-only", "-z", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("list HEAD files: %w", err)
+	}
+	return parseNulPaths(out), nil
+}
+
+func inspectWorktree(ctx context.Context, userRepoDir string, headSet map[string]bool) (*worktreeInspection, error) {
+	out, err := runGitReadOnlyRaw(ctx, "", nil,
+		"-C", userRepoDir,
+		"status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("git status: %w", err)
+	}
+
+	entries := parsePorcelainV1Z(out)
+
+	inHead := make(map[string]bool, len(headSet))
+	for p := range headSet {
+		inHead[p] = true
+	}
+	for _, e := range entries {
+		switch e.x {
+		case 'D', 'M', 'T':
+			inHead[e.path] = true
+		case 'R', 'C':
+			if e.origPath != "" {
+				inHead[e.origPath] = true
+			}
+		}
+	}
+
+	stagedAddedSet := make(map[string]bool)
+	untrackedSet := make(map[string]bool)
+	ignoredSet := make(map[string]bool)
+	modifiedSet := make(map[string]bool)
+	deletedOnDisk := make(map[string]bool)
+	deleteCheck := make(map[string]bool)
+
+	for _, e := range entries {
+		switch {
+		case e.x == '?' && e.y == '?':
+			if !inHead[e.path] {
+				untrackedSet[e.path] = true
+			}
+		case e.x == '!' && e.y == '!':
+			if !inHead[e.path] {
+				ignoredSet[e.path] = true
+			}
+		case e.x == 'R' || e.x == 'C':
+			if e.x == 'R' && e.origPath != "" {
+				modifiedSet[e.origPath] = true
+				deleteCheck[e.origPath] = true
+			}
+			if inHead[e.path] {
+				modifiedSet[e.path] = true
+			} else {
+				stagedAddedSet[e.path] = true
+			}
+			if e.y == 'D' {
+				deletedOnDisk[e.path] = true
+			}
+		case e.x == 'A':
+			if inHead[e.path] {
+				modifiedSet[e.path] = true
+			} else {
+				stagedAddedSet[e.path] = true
+			}
+			if e.y == 'D' {
+				deletedOnDisk[e.path] = true
+			}
+		case e.x == 'D':
+			modifiedSet[e.path] = true
+			deleteCheck[e.path] = true
+			if e.y == 'D' {
+				deletedOnDisk[e.path] = true
+			}
+		default:
+			if e.y == 'A' && !inHead[e.path] {
+				stagedAddedSet[e.path] = true
+			} else {
+				modifiedSet[e.path] = true
+			}
+			if e.y == 'D' {
+				deletedOnDisk[e.path] = true
+			}
+		}
+	}
+
+	// Honor trusted .cartignore from HEAD (falling back to regular file .cartignore only if absent from HEAD).
+	var tmpCartIgnore string
+	if rawCartIgnore, ok := loadTrustedCartIgnore(ctx, userRepoDir); ok && len(bytes.TrimSpace(rawCartIgnore)) > 0 {
+		tmpDir, mkErr := os.MkdirTemp("", "cart-preflight-*")
+		if mkErr != nil {
+			return nil, fmt.Errorf("create temp cartignore dir: %w", mkErr)
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpCartIgnore = filepath.Join(tmpDir, ".cartignore")
+		if wErr := os.WriteFile(tmpCartIgnore, rawCartIgnore, 0o600); wErr != nil {
+			return nil, fmt.Errorf("write temp cartignore: %w", wErr)
+		}
+	}
+
+	if tmpCartIgnore != "" && len(untrackedSet) > 0 {
+		cartIgnored, ciErr := runGitCheckIgnore(ctx, userRepoDir, tmpCartIgnore, false, mapKeysSorted(untrackedSet))
+		if ciErr != nil {
+			return nil, ciErr
+		}
+		for p := range cartIgnored {
+			delete(untrackedSet, p)
+			ignoredSet[p] = true
+		}
+	}
+
+	stagedIgnored := make(map[string]bool)
+	if len(stagedAddedSet) > 0 {
+		si, ciErr := runGitCheckIgnore(ctx, userRepoDir, tmpCartIgnore, true, mapKeysSorted(stagedAddedSet))
+		if ciErr != nil {
+			return nil, ciErr
+		}
+		for p := range si {
+			stagedIgnored[p] = true
+			ignoredSet[p] = true
+		}
+	}
+
+	return &worktreeInspection{
+		status: &WorktreeStatus{
+			StagedAdded: mapKeysSorted(stagedAddedSet),
+			Untracked:   mapKeysSorted(untrackedSet),
+			Ignored:     mapKeysSorted(ignoredSet),
+			Modified:    mapKeysSorted(modifiedSet),
+		},
+		deletedOnDisk: deletedOnDisk,
+		deleteCheck:   deleteCheck,
+		stagedIgnored: stagedIgnored,
+	}, nil
+}
+
+func loadTrustedCartIgnore(ctx context.Context, userRepoDir string) ([]byte, bool) {
+	if raw, err := runGitReadOnlyRaw(ctx, "", nil, "-C", userRepoDir, "show", "HEAD:.cartignore"); err == nil {
+		return raw, true
+	}
+	diskPath := filepath.Join(userRepoDir, ".cartignore")
+	info, err := os.Lstat(diskPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	raw, err := os.ReadFile(diskPath)
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+func runGitCheckIgnore(ctx context.Context, userRepoDir string, excludesFile string, noIndex bool, paths []string) (map[string]bool, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	args := []string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"--no-optional-locks",
+		"-C", userRepoDir,
+	}
+	if excludesFile != "" {
+		args = append(args, "-c", "core.excludesFile="+excludesFile)
+	}
+	args = append(args, "check-ignore")
+	if noIndex {
+		args = append(args, "--no-index")
+	}
+	args = append(args, "-z", "--stdin")
+
+	var stdin bytes.Buffer
+	for _, p := range paths {
+		stdin.WriteString(p)
+		stdin.WriteByte(0)
+	}
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Stdin = &stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("git check-ignore: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	ignored := make(map[string]bool)
+	for _, p := range parseNulPaths(stdout.Bytes()) {
+		ignored[p] = true
+	}
+	return ignored, nil
+}
+
+func parsePorcelainV1Z(out []byte) []porcelainEntry {
+	if len(out) == 0 {
+		return nil
+	}
+	tokens := bytes.Split(out, []byte{0})
+	entries := make([]porcelainEntry, 0, len(tokens))
+	for i := 0; i < len(tokens); i++ {
+		rec := tokens[i]
+		if len(rec) < 4 || rec[2] != ' ' {
+			continue
+		}
+		e := porcelainEntry{
+			x:    rec[0],
+			y:    rec[1],
+			path: string(rec[3:]),
+		}
+		if e.x == 'R' || e.x == 'C' {
+			if i+1 < len(tokens) {
+				i++
+				e.origPath = string(tokens[i])
+			}
+		}
+		entries = append(entries, e)
+	}
+	return entries
+}
+
+func parseNulPaths(out []byte) []string {
+	if len(out) == 0 {
+		return nil
+	}
+	parts := bytes.Split(out, []byte{0})
+	paths := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
+		paths = append(paths, string(part))
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func mapKeysSorted(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedContains(slice []string, target string) bool {
+	if len(slice) == 0 {
+		return false
+	}
+	i := sort.SearchStrings(slice, target)
+	return i < len(slice) && slice[i] == target
 }
