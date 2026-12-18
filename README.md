@@ -300,10 +300,7 @@ Architecture decisions (current state and planned changes) live in `docs/adr/` a
 │   │   ├── store/                   # Embedded NATS JetStream persistence & content-addressed blobs
 │   │   └── tui/                     # Milestone 2 Bubble Tea / Bubbles / Lip Gloss dogfooding TUI
 │   └── e2e_test.go                  # End-to-end daemon/orchestrator tests
-├── docs/cart/                       # `cart`-generated specifications and roadmap updates
-└── docs/superpowers/                # Historical architectural design specifications and prototype implementation plans
-    ├── specs/                       # Historical architectural design specifications
-    └── plans/                       # Prototype implementation plans
+└── docs/cart/                       # Feature specifications, historical design specs, and roadmap updates
 ```
 
 ---
