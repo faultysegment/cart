@@ -21,6 +21,7 @@ const (
 	KindAnalysis        Kind = "analysis"
 	KindVendorLogin     Kind = "vendor_login"
 	KindPausedNodeShell Kind = "paused_node_shell"
+	KindADRPropose      Kind = "adr_propose"
 )
 
 // DefaultReplayBytes is the per-session bounded raw output ring-buffer size (256 KB).
@@ -86,9 +87,9 @@ func NewManager(maxReplayBytes int) *Manager {
 // StartSession launches a workflow-scoped OS PTY and begins buffering output immediately.
 func (m *Manager) StartSession(_ context.Context, req StartPTYRequest) (string, error) {
 	switch req.Kind {
-	case KindPlanning, KindAnalysis, KindVendorLogin, KindPausedNodeShell:
+	case KindPlanning, KindAnalysis, KindVendorLogin, KindPausedNodeShell, KindADRPropose:
 	default:
-		return "", fmt.Errorf("unsupported PTY kind %q (only planning, analysis, vendor_login, paused_node_shell allowed)", req.Kind)
+		return "", fmt.Errorf("unsupported PTY kind %q (only planning, analysis, vendor_login, paused_node_shell, adr_propose allowed)", req.Kind)
 	}
 	if len(req.Command) == 0 {
 		return "", fmt.Errorf("PTY command is empty")
