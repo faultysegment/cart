@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/runner"
@@ -1226,4 +1228,1031 @@ func (c *customMockAdapter) BuildExecCommand(_, prompt, _ string) []string {
 		}
 	}
 	return []string{"mock-exec", c.name, goal}
+}
+
+type fullPromptMockAdapter struct {
+	name string
+}
+
+func (c *fullPromptMockAdapter) Name() string { return c.name }
+func (c *fullPromptMockAdapter) CheckReady(_ context.Context, bin string) runner.ReadinessStatus {
+	return runner.ReadinessStatus{Name: c.name, Binary: bin, Installed: true, Ready: true}
+}
+func (c *fullPromptMockAdapter) LoginCommand(bin string) []string   { return []string{"true"} }
+func (c *fullPromptMockAdapter) PlanCommand(bin, _ string) []string { return []string{"true"} }
+func (c *fullPromptMockAdapter) BuildExecCommand(_, prompt, _ string) []string {
+	goal := prompt
+	for _, line := range strings.Split(prompt, "\n") {
+		if strings.HasPrefix(line, "Goal: ") {
+			goal = strings.TrimPrefix(line, "Goal: ")
+			break
+		}
+	}
+	return []string{"mock-exec", c.name, goal, prompt}
+}
+
+func makeTestADR(title, status, date, body string) string {
+	return "---\ntitle: " + title + "\nstatus: " + status + "\ndate: " + date + "\n---\n\n# " + title + "\n\n" + body + "\n"
+}
+
+func writeTestRepoFile(t *testing.T, repoDir, relPath, content string) {
+	t.Helper()
+	full := filepath.Join(repoDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func commitTestRepoAll(t *testing.T, repoDir, msg string) {
+	t.Helper()
+	runCmd(t, repoDir, "git", "add", "-A")
+	runCmd(t, repoDir, "git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", msg)
+}
+
+func readRunEventsForTest(t *testing.T, ctx context.Context, st *store.Store, runID string) []Event {
+	t.Helper()
+	stored, err := st.ReadEvents(ctx, runID, 1)
+	if err != nil {
+		t.Fatalf("ReadEvents(%s): %v", runID, err)
+	}
+	out := make([]Event, 0, len(stored))
+	for _, se := range stored {
+		var ev Event
+		if err := json.Unmarshal(se.Payload, &ev); err != nil {
+			t.Fatalf("unmarshal event seq %d: %v", se.Seq, err)
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func initADRRepoForEngine(t *testing.T) (repoDir string, contents map[string]string) {
+	t.Helper()
+	repoDir = initRepoForEngine(t)
+	contents = map[string]string{
+		"docs/adr/README.md":                           "# Architecture Decision Records\n",
+		"docs/adr/2026-12-17-impl-nats.md":             makeTestADR("Use Embedded NATS", "implemented", "2026-12-17", "Embedded JetStream is mandatory."),
+		"docs/adr/2026-12-17-approved-selected.md":     makeTestADR("Selected Approved ADR", "approved", "2026-12-17", "Selected for this task."),
+		"docs/adr/2026-12-17-approved-unselected.md":   makeTestADR("Unselected Approved ADR", "approved", "2026-12-17", "Secret unselected decision."),
+		"docs/adr/2026-12-17-proposed-draft.md":        makeTestADR("Proposed Draft ADR", "proposed", "2026-12-17", "Unapproved proposal content."),
+	}
+	for p, c := range contents {
+		writeTestRepoFile(t, repoDir, p, c)
+	}
+	commitTestRepoAll(t, repoDir, "add adrs")
+	return repoDir, contents
+}
+
+func TestOrchestratorADRHardWorktreeHidingPromptAndPreservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo, adrContents := initADRRepoForEngine(t)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&fullPromptMockAdapter{name: "mock"})
+
+	var (
+		mu             sync.Mutex
+		capturedPrompt string
+		execErr        string
+	)
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			mu.Lock()
+			capturedPrompt = req.Command[3]
+			mu.Unlock()
+
+			// Visible files MUST exist on disk.
+			for _, vis := range []string{
+				"docs/adr/README.md",
+				"docs/adr/2026-12-17-impl-nats.md",
+				"docs/adr/2026-12-17-approved-selected.md",
+			} {
+				if _, statErr := os.Stat(filepath.Join(req.Dir, filepath.FromSlash(vis))); statErr != nil {
+					mu.Lock()
+					execErr = "expected visible ADR missing on disk: " + vis
+					mu.Unlock()
+					return &runner.ProcessResult{ExitCode: 0, Output: []byte("err")}, nil
+				}
+			}
+			// Hidden files MUST NOT exist on disk.
+			for _, hid := range []string{
+				"docs/adr/2026-12-17-approved-unselected.md",
+				"docs/adr/2026-12-17-proposed-draft.md",
+			} {
+				if _, statErr := os.Lstat(filepath.Join(req.Dir, filepath.FromSlash(hid))); !os.IsNotExist(statErr) {
+					mu.Lock()
+					execErr = "hidden ADR leaked to worktree disk: " + hid
+					mu.Unlock()
+					return &runner.ProcessResult{ExitCode: 0, Output: []byte("err")}, nil
+				}
+			}
+			// Neither git status nor git ls-files may reveal hidden ADRs.
+			gitStatus := runCmd(t, req.Dir, "git", "status", "--porcelain")
+			if gitStatus != "" {
+				mu.Lock()
+				execErr = "expected clean git status in filtered worktree, got: " + gitStatus
+				mu.Unlock()
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("err")}, nil
+			}
+			gitFiles := runCmd(t, req.Dir, "git", "ls-files", "docs/adr")
+			if strings.Contains(gitFiles, "approved-unselected") || strings.Contains(gitFiles, "proposed-draft") {
+				mu.Lock()
+				execErr = "hidden ADR leaked into git ls-files: " + gitFiles
+				mu.Unlock()
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("err")}, nil
+			}
+
+			if wErr := os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte("updated-by-node\n"), 0o644); wErr != nil {
+				return nil, wErr
+			}
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	// Oracle verifies complete unfiltered candidate tree (including hidden ADRs) in its clean worktree.
+	oracleCmd := `test -f docs/adr/README.md && ` +
+		`test -f docs/adr/2026-12-17-impl-nats.md && ` +
+		`test -f docs/adr/2026-12-17-approved-selected.md && ` +
+		`test -f docs/adr/2026-12-17-approved-unselected.md && ` +
+		`test -f docs/adr/2026-12-17-proposed-draft.md && ` +
+		`grep -q "Unapproved proposal content." docs/adr/2026-12-17-proposed-draft.md && ` +
+		`grep -q "Secret unselected decision." docs/adr/2026-12-17-approved-unselected.md && ` +
+		`grep -q "updated-by-node" a/file.txt`
+
+	// Select approved-selected AND idempotently select already-implemented impl-nats.
+	g, err := plan.Eval("adr_hide.star", []byte(`
+def plan(root):
+    return node(
+        id="s1",
+        base=root,
+        goal="implement feature",
+        inputs=["a/file.txt"],
+        allow_write=["a/**"],
+        adrs=["2026-12-17-approved-selected", "docs/adr/2026-12-17-impl-nats.md"],
+        executor="mock",
+        oracle=cmd('`+oracleCmd+`'),
+        retries=0,
+    )
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun failed: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && (rs.Status == RunCompleted || rs.Status == RunPaused)
+	}, "adr hiding run completion")
+
+	mu.Lock()
+	gotExecErr := execErr
+	gotPrompt := capturedPrompt
+	mu.Unlock()
+	if gotExecErr != "" {
+		t.Fatalf("executor worktree assertion failed: %s", gotExecErr)
+	}
+
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Status != RunCompleted {
+		t.Fatalf("expected RunCompleted, got %s (s1=%+v)", rs.Status, rs.Nodes["s1"])
+	}
+
+	// Verify managed prompt includes ADR section right after Goal: and before Focus inputs: / Allowed write boundaries:.
+	goalIdx := strings.Index(gotPrompt, "Goal: implement feature\n")
+	implIdx := strings.Index(gotPrompt, "Implemented ADRs (binding architecture — read before making changes):")
+	selIdx := strings.Index(gotPrompt, "Selected Approved ADRs (approved, not yet implemented — relevant to this task):")
+	inputsIdx := strings.Index(gotPrompt, "Focus inputs: a/file.txt")
+	allowIdx := strings.Index(gotPrompt, "Allowed write boundaries (strictly enforced): a/**")
+	if goalIdx < 0 || implIdx < 0 || selIdx < 0 || inputsIdx < 0 || allowIdx < 0 {
+		t.Fatalf("missing expected prompt sections in:\n%s", gotPrompt)
+	}
+	if !(goalIdx < implIdx && implIdx < selIdx && selIdx < inputsIdx && inputsIdx < allowIdx) {
+		t.Fatalf("prompt section ordering wrong (goal=%d impl=%d sel=%d inputs=%d allow=%d):\n%s",
+			goalIdx, implIdx, selIdx, inputsIdx, allowIdx, gotPrompt)
+	}
+	if strings.Contains(gotPrompt, "approved-unselected") || strings.Contains(gotPrompt, "proposed-draft") {
+		t.Fatalf("hidden ADR leaked into managed prompt:\n%s", gotPrompt)
+	}
+	// Already-implemented ADR must appear once (under Implemented), never duplicated under Selected Approved.
+	if strings.Count(gotPrompt, "2026-12-17-impl-nats") != 2 { // ID + path once on its bullet line
+		t.Fatalf("expected 2026-12-17-impl-nats rendered once (ID+path), got prompt:\n%s", gotPrompt)
+	}
+
+	// Verify accepted Snapshot preserves ALL hidden and visible ADRs byte-for-byte.
+	snapStore, err := orch.snapshotStoreFor(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptedTree := rs.Nodes["s1"].AcceptedSnapshotSHA
+	entries, err := snapStore.ReadSubtreeEntries(ctx, acceptedTree, adr.DefaultDir)
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries: %v", err)
+	}
+	gotByPath := make(map[string]string, len(entries))
+	for _, e := range entries {
+		gotByPath[e.Path] = string(e.Content)
+	}
+	if !reflect.DeepEqual(gotByPath, adrContents) {
+		t.Fatalf("accepted snapshot docs/adr mismatch:\ngot:  %#v\nwant: %#v", gotByPath, adrContents)
+	}
+}
+
+func TestOrchestratorADRHiddenPathCollisionRejection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo, _ := initADRRepoForEngine(t)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+
+	var oracleRan atomic.Bool
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			targetPath := req.Command[2]
+			full := filepath.Join(req.Dir, filepath.FromSlash(targetPath))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				return nil, err
+			}
+			// Executor attempts to write a valid proposed ADR colliding with a hidden ADR path.
+			if err := os.WriteFile(full, []byte(makeTestADR("Collision", "proposed", "2026-12-17", "Colliding body.")), 0o644); err != nil {
+				return nil, err
+			}
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("wrote colliding file")}, nil
+		}
+		oracleRan.Store(true)
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	for _, tc := range []struct {
+		name       string
+		hiddenPath string
+	}{
+		{"collide_proposed", "docs/adr/2026-12-17-proposed-draft.md"},
+		{"collide_unselected_approved", "docs/adr/2026-12-17-approved-unselected.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oracleRan.Store(false)
+			g, err := plan.Eval(tc.name+".star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="`+tc.hiddenPath+`", inputs=[], allow_write=["docs/adr/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+			if err != nil {
+				t.Fatalf("StartRun: %v", err)
+			}
+			waitUntil(t, 10*time.Second, func() bool {
+				rs, err := orch.GetRunState(ctx, runID)
+				return err == nil && rs.Nodes["s1"].Status == StatusPausedFailed
+			}, "node pauses on hidden path collision")
+
+			if oracleRan.Load() {
+				t.Fatalf("Oracle MUST NOT run when hidden ADR path collision occurs")
+			}
+			rs, err := orch.GetRunState(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(rs.Nodes["s1"].LastError, "executor wrote to hidden ADR path(s):") ||
+				!strings.Contains(rs.Nodes["s1"].LastError, tc.hiddenPath) {
+				t.Fatalf("unexpected collision boundary error: %q", rs.Nodes["s1"].LastError)
+			}
+			evs := readRunEventsForTest(t, ctx, st, runID)
+			sawBoundaryFail := false
+			for _, ev := range evs {
+				if ev.Type == EventBoundaryChecked && !ev.Passed {
+					sawBoundaryFail = true
+				}
+				if ev.Type == EventOracleChecked {
+					t.Fatalf("expected no EventOracleChecked on collision failure")
+				}
+			}
+			if !sawBoundaryFail {
+				t.Fatalf("expected failed EventBoundaryChecked in event stream")
+			}
+		})
+	}
+}
+
+func TestOrchestratorADRHostTrustBoundaries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	repo, _ := initADRRepoForEngine(t)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+
+	var oracleRan atomic.Bool
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			action := req.Command[2]
+			switch action {
+			case "allow_valid_proposed":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-18-agent-draft.md")
+				_ = os.WriteFile(p, []byte(makeTestADR("Agent Draft", "proposed", "2026-12-18", "Proposed by executor.")), 0o644)
+			case "reject_create_approved":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-18-forged-approved.md")
+				_ = os.WriteFile(p, []byte(makeTestADR("Forged Approved", "approved", "2026-12-18", "Should be rejected.")), 0o644)
+			case "reject_create_implemented":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-18-forged-impl.md")
+				_ = os.WriteFile(p, []byte(makeTestADR("Forged Impl", "implemented", "2026-12-18", "Should be rejected.")), 0o644)
+			case "reject_edit_approved":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-17-approved-selected.md")
+				_ = os.WriteFile(p, []byte(makeTestADR("Tampered Approved", "approved", "2026-12-17", "Tampered.")), 0o644)
+			case "reject_delete_approved":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-17-approved-selected.md")
+				_ = os.Remove(p)
+			case "reject_edit_implemented":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-17-impl-nats.md")
+				_ = os.WriteFile(p, []byte(makeTestADR("Tampered Impl", "implemented", "2026-12-17", "Tampered.")), 0o644)
+			case "reject_delete_implemented":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-17-impl-nats.md")
+				_ = os.Remove(p)
+			case "reject_malformed_frontmatter":
+				p := filepath.Join(req.Dir, "docs", "adr", "2026-12-18-broken.md")
+				_ = os.WriteFile(p, []byte("# Missing frontmatter\n"), 0o644)
+			case "reject_nested_path":
+				p := filepath.Join(req.Dir, "docs", "adr", "sub", "2026-12-18-nested.md")
+				_ = os.MkdirAll(filepath.Dir(p), 0o755)
+				_ = os.WriteFile(p, []byte(makeTestADR("Nested", "proposed", "2026-12-18", "Nested not allowed.")), 0o644)
+			}
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("done")}, nil
+		}
+		oracleRan.Store(true)
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	cases := []struct {
+		name        string
+		wantPass    bool
+		wantErrSubs []string
+	}{
+		{name: "allow_valid_proposed", wantPass: true},
+		{name: "reject_create_approved", wantPass: false, wantErrSubs: []string{"cannot create ADR", "approved"}},
+		{name: "reject_create_implemented", wantPass: false, wantErrSubs: []string{"cannot create ADR", "implemented"}},
+		{name: "reject_edit_approved", wantPass: false, wantErrSubs: []string{"cannot modify existing approved ADR"}},
+		{name: "reject_delete_approved", wantPass: false, wantErrSubs: []string{"cannot delete existing approved ADR"}},
+		{name: "reject_edit_implemented", wantPass: false, wantErrSubs: []string{"cannot modify existing implemented ADR"}},
+		{name: "reject_delete_implemented", wantPass: false, wantErrSubs: []string{"cannot delete existing implemented ADR"}},
+		{name: "reject_malformed_frontmatter", wantPass: false, wantErrSubs: []string{"ADR validation error", "2026-12-18-broken.md"}},
+		{name: "reject_nested_path", wantPass: false, wantErrSubs: []string{"ADR validation error", "sub/2026-12-18-nested.md"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oracleRan.Store(false)
+			g, err := plan.Eval(tc.name+".star", []byte(`
+def plan(root):
+    return node(
+        id="s1",
+        base=root,
+        goal="`+tc.name+`",
+        inputs=[],
+        allow_write=["docs/adr/**"],
+        adrs=["2026-12-17-approved-selected"],
+        executor="mock",
+        oracle=cmd("true"),
+        retries=0,
+    )
+`), plan.DefaultEvalOptions())
+			if err != nil {
+				t.Fatal(err)
+			}
+			runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+			if err != nil {
+				t.Fatalf("StartRun: %v", err)
+			}
+			waitUntil(t, 10*time.Second, func() bool {
+				rs, err := orch.GetRunState(ctx, runID)
+				if err != nil {
+					return false
+				}
+				if tc.wantPass {
+					return rs.Status == RunCompleted
+				}
+				return rs.Nodes["s1"].Status == StatusPausedFailed
+			}, "case "+tc.name)
+
+			rs, err := orch.GetRunState(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantPass {
+				if !oracleRan.Load() {
+					t.Fatalf("expected Oracle to run for valid proposed ADR")
+				}
+				snapStore, err := orch.snapshotStoreFor(repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				entries, err := snapStore.ReadSubtreeEntries(ctx, rs.Nodes["s1"].AcceptedSnapshotSHA, adr.DefaultDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				idx, valErrs := adr.LoadFromEntries(entries)
+				if len(valErrs) > 0 {
+					t.Fatalf("unexpected validation errors: %+v", valErrs)
+				}
+				got, ok := idx.ByID("2026-12-18-agent-draft")
+				if !ok || got.Status != adr.StatusProposed {
+					t.Fatalf("expected new proposed ADR in accepted snapshot, got ok=%v adr=%+v", ok, got)
+				}
+			} else {
+				if oracleRan.Load() {
+					t.Fatalf("Oracle MUST NOT run when ADR boundary fails")
+				}
+				for _, sub := range tc.wantErrSubs {
+					if !strings.Contains(rs.Nodes["s1"].LastError, sub) {
+						t.Errorf("error %q missing expected substring %q", rs.Nodes["s1"].LastError, sub)
+					}
+				}
+				evs := readRunEventsForTest(t, ctx, st, runID)
+				sawBoundaryFail := false
+				for _, ev := range evs {
+					if ev.Type == EventBoundaryChecked && !ev.Passed {
+						sawBoundaryFail = true
+					}
+					if ev.Type == EventOracleChecked {
+						t.Fatalf("expected no EventOracleChecked on ADR boundary failure")
+					}
+				}
+				if !sawBoundaryFail {
+					t.Fatalf("expected failed EventBoundaryChecked in event stream")
+				}
+			}
+		})
+	}
+}
+
+func TestOrchestratorADRStartRunFailFast(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo, _ := initADRRepoForEngine(t)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+	var execCalls atomic.Int32
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		execCalls.Add(1)
+		return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+	}}
+	orch := NewOrchestrator(cfg, st, r, reg)
+
+	// 1. Node referencing a proposed ADR must fail fast.
+	gProposed, err := plan.Eval("proposed.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-proposed-draft"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.StartRun(ctx, repo, gProposed, StartOptions{}); err == nil || !strings.Contains(err.Error(), "2026-12-17-proposed-draft") || !strings.Contains(err.Error(), "proposed") {
+		t.Fatalf("expected fail-fast error for proposed ADR, got: %v", err)
+	}
+
+	// 2. Node referencing an unknown ADR must fail fast.
+	gUnknown, err := plan.Eval("unknown.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-does-not-exist"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.StartRun(ctx, repo, gUnknown, StartOptions{}); err == nil || !strings.Contains(err.Error(), "2026-12-17-does-not-exist") {
+		t.Fatalf("expected fail-fast error for unknown ADR, got: %v", err)
+	}
+
+	// 3. Merge node referencing a proposed ADR must also fail fast.
+	gMergeProposed, err := plan.Eval("merge_prop.star", []byte(`
+def plan(root):
+    ca = node(id="ca", base=root, goal="ca", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    cb = node(id="cb", base=root, goal="cb", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return merge(id="m1", base=root, candidates=[ca, cb], goal="m", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-proposed-draft"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.StartRun(ctx, repo, gMergeProposed, StartOptions{}); err == nil || !strings.Contains(err.Error(), "m1") || !strings.Contains(err.Error(), "2026-12-17-proposed-draft") {
+		t.Fatalf("expected fail-fast error for merge referencing proposed ADR, got: %v", err)
+	}
+
+	// 4. Malformed files under docs/adr/ must fail fast listing ALL violations.
+	badRepo := initRepoForEngine(t)
+	writeTestRepoFile(t, badRepo, "docs/adr/not-a-date.md", "bad name\n")
+	writeTestRepoFile(t, badRepo, "docs/adr/2026-12-17-bad-frontmatter.md", "# No frontmatter\n")
+	commitTestRepoAll(t, badRepo, "add malformed adrs")
+
+	gSimple, err := plan.Eval("simple.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := orch.StartRun(ctx, badRepo, gSimple, StartOptions{}); err == nil {
+		t.Fatal("expected StartRun to fail on malformed docs/adr/ files")
+	} else {
+		if !strings.Contains(err.Error(), "docs/adr/not-a-date.md") || !strings.Contains(err.Error(), "docs/adr/2026-12-17-bad-frontmatter.md") {
+			t.Fatalf("expected StartRun error to list all ADR validation errors, got: %v", err)
+		}
+	}
+
+	// Zero runs persisted and zero executor calls across all failed StartRun calls.
+	runs, err := orch.ListRuns(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 persisted runs after failed StartRun calls, got %d", len(runs))
+	}
+	if execCalls.Load() != 0 {
+		t.Fatalf("expected 0 executor calls, got %d", execCalls.Load())
+	}
+}
+
+func TestOrchestratorADRMidRunProposedPropagation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+
+	midrunPath := "docs/adr/2026-12-18-midrun-prop.md"
+	midrunContent := makeTestADR("Midrun Proposal", "proposed", "2026-12-18", "Created in node 1, hidden in node 2.")
+
+	var (
+		mu       sync.Mutex
+		n2Check  string
+	)
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			goal := req.Command[2]
+			switch goal {
+			case "propose-adr":
+				full := filepath.Join(req.Dir, filepath.FromSlash(midrunPath))
+				_ = os.MkdirAll(filepath.Dir(full), 0o755)
+				_ = os.WriteFile(full, []byte(midrunContent), 0o644)
+			case "downstream-work":
+				// Node 2 MUST NOT see Node 1's proposed ADR on disk or in git ls-files.
+				if _, statErr := os.Lstat(filepath.Join(req.Dir, filepath.FromSlash(midrunPath))); !os.IsNotExist(statErr) {
+					mu.Lock()
+					n2Check = "mid-run proposed ADR leaked to downstream node worktree"
+					mu.Unlock()
+				}
+				if files := runCmd(t, req.Dir, "git", "ls-files", "docs/adr"); strings.Contains(files, "midrun-prop") {
+					mu.Lock()
+					n2Check = "mid-run proposed ADR leaked to downstream git ls-files: " + files
+					mu.Unlock()
+				}
+				_ = os.WriteFile(filepath.Join(req.Dir, "b", "file.txt"), []byte("downstream-ok\n"), 0o644)
+			}
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("midrun.star", []byte(`
+def plan(root):
+    n1 = node(id="n1", base=root, goal="propose-adr", inputs=[], allow_write=["docs/adr/**"], executor="mock", oracle=cmd("test -f docs/adr/2026-12-18-midrun-prop.md"), retries=0)
+    return node(id="n2", base=n1, goal="downstream-work", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("test -f docs/adr/2026-12-18-midrun-prop.md && grep -q downstream-ok b/file.txt"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && (rs.Status == RunCompleted || rs.Status == RunPaused)
+	}, "midrun propagation run")
+
+	mu.Lock()
+	gotErr := n2Check
+	mu.Unlock()
+	if gotErr != "" {
+		t.Fatal(gotErr)
+	}
+
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Status != RunCompleted {
+		t.Fatalf("expected RunCompleted, got %s (n1=%+v n2=%+v)", rs.Status, rs.Nodes["n1"], rs.Nodes["n2"])
+	}
+
+	// Verify Node 2's accepted snapshot preserves Node 1's proposed ADR byte-for-byte.
+	snapStore, err := orch.snapshotStoreFor(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := snapStore.ReadSubtreeEntries(ctx, rs.Nodes["n2"].AcceptedSnapshotSHA, adr.DefaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Path != midrunPath || string(entries[0].Content) != midrunContent {
+		t.Fatalf("expected mid-run proposed ADR preserved byte-for-byte in n2 snapshot, got: %+v", entries)
+	}
+}
+
+func TestOrchestratorADRReplayKeySensitivity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Unit check on replayKey directly.
+	nA := plan.NodeIR{ID: "s1", Kind: plan.KindNode, Goal: "g", AllowWrite: []string{"a/**"}, ADRs: []string{"2026-12-17-a"}, Executor: "mock"}
+	nB := plan.NodeIR{ID: "s1", Kind: plan.KindNode, Goal: "g", AllowWrite: []string{"a/**"}, ADRs: []string{"2026-12-17-b"}, Executor: "mock"}
+	nEmpty := plan.NodeIR{ID: "s1", Kind: plan.KindNode, Goal: "g", AllowWrite: []string{"a/**"}, Executor: "mock"}
+	if replayKey(nil, "tree1", nA) == replayKey(nil, "tree1", nB) {
+		t.Fatal("replayKey must differ when node.ADRs changes")
+	}
+	if replayKey(nil, "tree1", nA) == replayKey(nil, "tree1", nEmpty) {
+		t.Fatal("replayKey must differ between empty and non-empty node.ADRs")
+	}
+	if replayKey(nil, "tree1", nA) == replayKey(nil, "tree2", nA) {
+		t.Fatal("replayKey must differ when baseTree changes")
+	}
+
+	// End-to-end replay sensitivity check.
+	repo := initRepoForEngine(t)
+	writeTestRepoFile(t, repo, "docs/adr/2026-12-17-approved-a.md", makeTestADR("Approved A", "approved", "2026-12-17", "Body A v1."))
+	writeTestRepoFile(t, repo, "docs/adr/2026-12-17-approved-b.md", makeTestADR("Approved B", "approved", "2026-12-17", "Body B v1."))
+	commitTestRepoAll(t, repo, "add two approved adrs")
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+
+	var execs atomic.Int32
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			execs.Add(1)
+			_ = os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte("done\n"), 0o644)
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	evalWithADR := func(adrID string) *plan.GraphIR {
+		g, err := plan.Eval("replay.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="do-work", inputs=[], allow_write=["a/**"], adrs=["`+adrID+`"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	runAndWait := func(g *plan.GraphIR, label string) {
+		id, err := orch.StartRun(ctx, repo, g, StartOptions{})
+		if err != nil {
+			t.Fatalf("%s StartRun: %v", label, err)
+		}
+		waitUntil(t, 10*time.Second, func() bool {
+			rs, err := orch.GetRunState(ctx, id)
+			return err == nil && rs.Status == RunCompleted
+		}, label)
+	}
+
+	// Run 1: executes once.
+	runAndWait(evalWithADR("2026-12-17-approved-a"), "run1")
+	if execs.Load() != 1 {
+		t.Fatalf("after run1 expected 1 exec, got %d", execs.Load())
+	}
+
+	// Run 2: identical plan & baseTree -> replays (still 1 exec).
+	runAndWait(evalWithADR("2026-12-17-approved-a"), "run2-replay")
+	if execs.Load() != 1 {
+		t.Fatalf("after run2 expected replay (1 exec), got %d", execs.Load())
+	}
+
+	// Run 3: changed node.adrs -> MUST re-execute (2 execs).
+	runAndWait(evalWithADR("2026-12-17-approved-b"), "run3-changed-adr-selection")
+	if execs.Load() != 2 {
+		t.Fatalf("after run3 expected re-execution on adrs change (2 execs), got %d", execs.Load())
+	}
+
+	// Run 4: updated ADR content in baseTree -> MUST re-execute (3 execs).
+	writeTestRepoFile(t, repo, "docs/adr/2026-12-17-approved-b.md", makeTestADR("Approved B", "approved", "2026-12-17", "Body B v2 updated."))
+	commitTestRepoAll(t, repo, "update approved-b")
+	runAndWait(evalWithADR("2026-12-17-approved-b"), "run4-updated-adr-in-base")
+	if execs.Load() != 3 {
+		t.Fatalf("after run4 expected re-execution on baseTree ADR edit (3 execs), got %d", execs.Load())
+	}
+}
+
+func TestOrchestratorADRPausedGateAndNodeIntervention(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+
+	repo, adrContents := initADRRepoForEngine(t)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+
+	var (
+		mu              sync.Mutex
+		downstreamSawOK bool
+	)
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			goal := req.Command[2]
+			switch goal {
+			case "fail-once-for-hand":
+				// Fail oracle intentionally (do not create a/ok.txt) so s1 pauses for human intervention.
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("needs human")}, nil
+			case "after-gate-check":
+				// After human edited ADR at gate (promoting proposed-draft -> implemented), verify it's now visible!
+				raw, rErr := os.ReadFile(filepath.Join(req.Dir, "docs", "adr", "2026-12-17-proposed-draft.md"))
+				if rErr == nil && strings.Contains(string(raw), "status: implemented") {
+					mu.Lock()
+					downstreamSawOK = true
+					mu.Unlock()
+				}
+				_ = os.WriteFile(filepath.Join(req.Dir, "b", "file.txt"), []byte("after-gate-done\n"), 0o644)
+				return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+			}
+		}
+		return realRunner.Run(ctx, req)
+	}}
+
+	orch := NewOrchestrator(cfg, st, r, reg)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	// Graph: s1 (pauses on oracle) -> g1 (human gate) -> s2 (downstream after gate).
+	g, err := plan.Eval("intervene_adr.star", []byte(`
+def plan(root):
+    s1 = node(
+        id="s1",
+        base=root,
+        goal="fail-once-for-hand",
+        inputs=[],
+        allow_write=["a/**", "docs/adr/**"],
+        adrs=["2026-12-17-approved-selected"],
+        executor="mock",
+        oracle=cmd("test -f a/ok.txt && test -f docs/adr/2026-12-17-proposed-draft.md && test -f docs/adr/2026-12-17-approved-unselected.md"),
+        retries=0,
+    )
+    g1 = gate(id="g1", base=s1, prompt="review and update ADRs")
+    return node(
+        id="s2",
+        base=g1,
+        goal="after-gate-check",
+        inputs=[],
+        allow_write=["b/**"],
+        executor="mock",
+        oracle=cmd("grep -q after-gate-done b/file.txt"),
+        retries=0,
+    )
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Nodes["s1"].Status == StatusPausedFailed
+	}, "s1 pauses for intervention")
+
+	// --- Part A: Paused KindNode intervention ---
+	nodeWT, err := orch.PreparePausedNodeWorktree(ctx, runID, "s1")
+	if err != nil {
+		t.Fatalf("PreparePausedNodeWorktree(s1): %v", err)
+	}
+	// Hidden ADRs MUST NOT exist in paused node worktree; visible ADRs MUST exist.
+	if _, err := os.Stat(filepath.Join(nodeWT, "docs/adr/2026-12-17-impl-nats.md")); err != nil {
+		t.Fatalf("expected implemented ADR in paused node worktree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(nodeWT, "docs/adr/2026-12-17-approved-selected.md")); err != nil {
+		t.Fatalf("expected selected approved ADR in paused node worktree: %v", err)
+	}
+	for _, hid := range []string{"docs/adr/2026-12-17-proposed-draft.md", "docs/adr/2026-12-17-approved-unselected.md"} {
+		if _, err := os.Lstat(filepath.Join(nodeWT, filepath.FromSlash(hid))); !os.IsNotExist(err) {
+			t.Fatalf("hidden ADR %s leaked into paused node worktree", hid)
+		}
+	}
+
+	// 1. Collision with hidden ADR path must be rejected and preserve nodeWT.
+	collPath := filepath.Join(nodeWT, "docs/adr/2026-12-17-proposed-draft.md")
+	if err := os.WriteFile(collPath, []byte(makeTestADR("Collide", "proposed", "2026-12-17", "Collision.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "s1", nodeWT); err == nil || !strings.Contains(err.Error(), "hidden ADR path") {
+		t.Fatalf("expected hidden ADR collision error in CompletePausedNodeByHand, got: %v", err)
+	}
+	if _, err := os.Stat(nodeWT); err != nil {
+		t.Fatalf("expected nodeWT preserved on collision failure: %v", err)
+	}
+	_ = os.Remove(collPath)
+
+	// 2. Editing existing implemented ADR must be rejected by VerifyADRBoundaries and preserve nodeWT.
+	implPath := filepath.Join(nodeWT, "docs/adr/2026-12-17-impl-nats.md")
+	if err := os.WriteFile(implPath, []byte(makeTestADR("Tampered", "implemented", "2026-12-17", "Tampered.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "s1", nodeWT); err == nil || !strings.Contains(err.Error(), "cannot modify existing implemented ADR") {
+		t.Fatalf("expected ADR trust boundary error in CompletePausedNodeByHand, got: %v", err)
+	}
+	if _, err := os.Stat(nodeWT); err != nil {
+		t.Fatalf("expected nodeWT preserved on ADR boundary failure: %v", err)
+	}
+	// Restore implemented ADR to original content.
+	if err := os.WriteFile(implPath, []byte(adrContents["docs/adr/2026-12-17-impl-nats.md"]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Valid human fix (create a/ok.txt + a valid new proposed ADR) succeeds, preserves hidden ADRs, and advances to gate g1.
+	if err := os.WriteFile(filepath.Join(nodeWT, "a", "ok.txt"), []byte("human-fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newPropPath := "docs/adr/2026-12-18-hand-prop.md"
+	if err := os.WriteFile(filepath.Join(nodeWT, filepath.FromSlash(newPropPath)), []byte(makeTestADR("Hand Proposed", "proposed", "2026-12-18", "Drafted by hand.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "s1", nodeWT); err != nil {
+		t.Fatalf("CompletePausedNodeByHand(s1) valid fix failed: %v", err)
+	}
+	if _, err := os.Stat(nodeWT); !os.IsNotExist(err) {
+		t.Fatalf("expected nodeWT removed after accepted CompletePausedNodeByHand(s1)")
+	}
+
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Nodes["g1"].Status == StatusAwaitingHuman
+	}, "g1 awaiting human")
+
+	// --- Part B: Paused KindGate intervention ---
+	gateWT, err := orch.PreparePausedNodeWorktree(ctx, runID, "g1")
+	if err != nil {
+		t.Fatalf("PreparePausedNodeWorktree(g1): %v", err)
+	}
+	// Gate worktree MUST be full unfiltered baseTree: ALL ADRs (including proposed & unselected approved) MUST exist!
+	for _, p := range []string{
+		"docs/adr/2026-12-17-impl-nats.md",
+		"docs/adr/2026-12-17-approved-selected.md",
+		"docs/adr/2026-12-17-approved-unselected.md",
+		"docs/adr/2026-12-17-proposed-draft.md",
+		newPropPath,
+	} {
+		if _, err := os.Stat(filepath.Join(gateWT, filepath.FromSlash(p))); err != nil {
+			t.Fatalf("expected full unfiltered ADR %s in gate worktree: %v", p, err)
+		}
+	}
+
+	// 1. Writing a malformed ADR at a gate must be rejected by LoadFromEntries and preserve gateWT.
+	badGateFile := filepath.Join(gateWT, "docs/adr/bad-gate-file.md")
+	if err := os.WriteFile(badGateFile, []byte("invalid\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "g1", gateWT); err == nil || !strings.Contains(err.Error(), "bad-gate-file.md") {
+		t.Fatalf("expected gate validation error on malformed ADR, got: %v", err)
+	}
+	if _, err := os.Stat(gateWT); err != nil {
+		t.Fatalf("expected gateWT preserved after malformed ADR rejection: %v", err)
+	}
+	_ = os.Remove(badGateFile)
+
+	// 2. Human freely updates docs/adr/ at gate (promoting proposed-draft -> implemented) -> accepted!
+	promoted := makeTestADR("Proposed Draft ADR", "implemented", "2026-12-17", "Promoted by human at gate.")
+	if err := os.WriteFile(filepath.Join(gateWT, "docs/adr/2026-12-17-proposed-draft.md"), []byte(promoted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "g1", gateWT); err != nil {
+		t.Fatalf("CompletePausedNodeByHand(g1) with valid human ADR edits failed: %v", err)
+	}
+	if _, err := os.Stat(gateWT); !os.IsNotExist(err) {
+		t.Fatalf("expected gateWT removed after accepted gate completion")
+	}
+
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Status == RunCompleted
+	}, "run completes after gate intervention")
+
+	mu.Lock()
+	saw := downstreamSawOK
+	mu.Unlock()
+	if !saw {
+		t.Fatalf("expected downstream node s2 after gate to see human-promoted implemented ADR")
+	}
 }

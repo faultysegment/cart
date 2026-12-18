@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/runner"
@@ -149,6 +150,28 @@ func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan
 	rootCommit, rootTree, err := snapStore.CaptureRoot(ctx, opts.IncludeDirty)
 	if err != nil {
 		return "", fmt.Errorf("capture root snapshot: %w", err)
+	}
+
+	rootADREntries, err := snapStore.ReadSubtreeEntries(ctx, rootTree, adr.DefaultDir)
+	if err != nil {
+		return "", fmt.Errorf("read %s from root snapshot: %w", adr.DefaultDir, err)
+	}
+	rootADRIdx, rootADRValErrs := adr.LoadFromEntries(rootADREntries)
+	if len(rootADRValErrs) > 0 {
+		return "", fmt.Errorf("%s", formatADRValidationErrors("ADR validation failed in root snapshot", rootADRValErrs))
+	}
+	var adrAccessErrs []string
+	for _, id := range graph.Order {
+		n := graph.Nodes[id]
+		if n.Kind != plan.KindNode && n.Kind != plan.KindMerge {
+			continue
+		}
+		if _, _, _, err := adr.ResolveAccess(rootADRIdx, n.ADRs); err != nil {
+			adrAccessErrs = append(adrAccessErrs, fmt.Sprintf("node %q: %v", n.ID, err))
+		}
+	}
+	if len(adrAccessErrs) > 0 {
+		return "", fmt.Errorf("ADR access validation failed:\n- %s", strings.Join(adrAccessErrs, "\n- "))
 	}
 
 	rootFiles, err := snapStore.ListTreeFiles(ctx, rootTree)
@@ -368,7 +391,26 @@ func (o *Orchestrator) PreparePausedNodeWorktree(ctx context.Context, runID, nod
 	if err != nil {
 		return "", err
 	}
-	orphan, err := snapStore.CreateOrphanBase(ctx, baseTree)
+	checkoutTree := baseTree
+	if nodeIR.Kind == plan.KindNode || nodeIR.Kind == plan.KindMerge {
+		baseADREntries, err := snapStore.ReadSubtreeEntries(ctx, baseTree, adr.DefaultDir)
+		if err != nil {
+			return "", fmt.Errorf("read %s from base snapshot for node %q: %w", adr.DefaultDir, nodeID, err)
+		}
+		baseADRIdx, baseADRValErrs := adr.LoadFromEntries(baseADREntries)
+		if len(baseADRValErrs) > 0 {
+			return "", fmt.Errorf("%s", formatADRValidationErrors("ADR validation failed in base snapshot", baseADRValErrs))
+		}
+		_, _, hiddenPaths, err := adr.ResolveAccess(baseADRIdx, nodeIR.ADRs)
+		if err != nil {
+			return "", fmt.Errorf("resolve ADR access for node %q: %w", nodeID, err)
+		}
+		checkoutTree, err = snapStore.CreateFilteredTree(ctx, baseTree, hiddenPaths)
+		if err != nil {
+			return "", fmt.Errorf("create filtered tree for node %q: %w", nodeID, err)
+		}
+	}
+	orphan, err := snapStore.CreateOrphanBase(ctx, checkoutTree)
 	if err != nil {
 		return "", err
 	}
@@ -379,10 +421,11 @@ func (o *Orchestrator) PreparePausedNodeWorktree(ctx context.Context, runID, nod
 	return wtDir, nil
 }
 
-// CompletePausedNodeByHand captures a human-edited worktree, enforces allow_write + external Oracle
-// (for node/merge) or records an explicit human-authored gate commit (for gate), exports the step
-// branch, and resumes the frozen graph. On boundary or Oracle failure, wtDir is preserved so the
-// human can keep editing and re-submit.
+// CompletePausedNodeByHand captures a human-edited worktree, enforces allow_write + ADR trust
+// boundaries + external Oracle (for node/merge) or records an explicit human-authored gate commit
+// with structural docs/adr/ validation (for gate), exports the step branch, and resumes the frozen
+// graph. On boundary or Oracle failure, wtDir is preserved so the human can keep editing and
+// re-submit.
 func (o *Orchestrator) CompletePausedNodeByHand(ctx context.Context, runID, nodeID, wtDir string) error {
 	rs, err := o.GetRunState(ctx, runID)
 	if err != nil {
@@ -401,12 +444,19 @@ func (o *Orchestrator) CompletePausedNodeByHand(ctx context.Context, runID, node
 	if err != nil {
 		return err
 	}
-	candTree, err := snapStore.CaptureWorkspace(ctx, wtDir, baseTree)
-	if err != nil {
-		return fmt.Errorf("capture human worktree: %w", err)
-	}
 
 	if nodeIR.Kind == plan.KindGate {
+		candTree, err := snapStore.CaptureWorkspace(ctx, wtDir, baseTree)
+		if err != nil {
+			return fmt.Errorf("capture human worktree: %w", err)
+		}
+		candADREntries, err := snapStore.ReadSubtreeEntries(ctx, candTree, adr.DefaultDir)
+		if err != nil {
+			return fmt.Errorf("read %s from candidate gate snapshot: %w", adr.DefaultDir, err)
+		}
+		if _, candADRValErrs := adr.LoadFromEntries(candADREntries); len(candADRValErrs) > 0 {
+			return fmt.Errorf("%s", formatADRValidationErrors("human gate edit produced invalid ADRs", candADRValErrs))
+		}
 		commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, runID, nodeID, []string{baseCommit}, candTree, "human:gate", "human gate approved with edits: "+nodeID)
 		if err != nil {
 			return err
@@ -427,13 +477,45 @@ func (o *Orchestrator) CompletePausedNodeByHand(ctx context.Context, runID, node
 		return nil
 	}
 
-	// For node/merge: enforce the exact same allow_write + external Oracle as automated attempts.
+	// For node/merge: resolve hidden ADRs from baseTree, capture with collision detection, and
+	// enforce the exact same allow_write + ADR trust boundaries + external Oracle as automated attempts.
+	baseADREntries, err := snapStore.ReadSubtreeEntries(ctx, baseTree, adr.DefaultDir)
+	if err != nil {
+		return fmt.Errorf("read %s from base snapshot for node %q: %w", adr.DefaultDir, nodeID, err)
+	}
+	baseADRIdx, baseADRValErrs := adr.LoadFromEntries(baseADREntries)
+	if len(baseADRValErrs) > 0 {
+		return fmt.Errorf("%s", formatADRValidationErrors("ADR validation failed in base snapshot", baseADRValErrs))
+	}
+	_, _, hiddenPaths, err := adr.ResolveAccess(baseADRIdx, nodeIR.ADRs)
+	if err != nil {
+		return fmt.Errorf("resolve ADR access for node %q: %w", nodeID, err)
+	}
+	candTree, collidedHidden, err := snapStore.CaptureFilteredWorkspace(ctx, wtDir, baseTree, hiddenPaths)
+	if err != nil {
+		return fmt.Errorf("capture human worktree: %w", err)
+	}
+	if len(collidedHidden) > 0 {
+		return fmt.Errorf("human edit wrote to hidden ADR path(s): %s", strings.Join(collidedHidden, ", "))
+	}
+
 	rep, err := snapStore.VerifyBoundaries(ctx, baseTree, candTree, nodeIR.AllowWrite)
 	if err != nil {
 		return err
 	}
+	adrViolations, err := snapStore.VerifyADRBoundaries(ctx, baseTree, candTree, rep.Changed)
+	if err != nil {
+		return err
+	}
+	if !rep.Passed && len(adrViolations) > 0 {
+		all := append(append([]string(nil), rep.Violations...), adrViolations...)
+		return fmt.Errorf("human edit violated boundaries: %s", strings.Join(all, "; "))
+	}
 	if !rep.Passed {
 		return fmt.Errorf("human edit violated allow_write: %s", strings.Join(rep.Violations, "; "))
+	}
+	if len(adrViolations) > 0 {
+		return fmt.Errorf("human edit violated ADR boundaries: %s", strings.Join(adrViolations, "; "))
 	}
 
 	oracleOutcome, err := o.runOracleInCleanWorktree(ctx, snapStore, runID, nodeID, "human", candTree, *nodeIR.Oracle, rs.Revalidate)
@@ -555,7 +637,38 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		}
 	}
 
-	orphan, err := snapStore.CreateOrphanBase(ctx, baseTree)
+	baseADREntries, err := snapStore.ReadSubtreeEntries(ctx, baseTree, adr.DefaultDir)
+	if err != nil {
+		return fmt.Errorf("read %s from base snapshot for node %q: %w", adr.DefaultDir, cmd.NodeID, err)
+	}
+	baseADRIdx, baseADRValErrs := adr.LoadFromEntries(baseADREntries)
+	if len(baseADRValErrs) > 0 {
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:blocked", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventAttemptBlocked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Summary:   formatADRValidationErrors("ADR validation failed in base snapshot", baseADRValErrs),
+			Timestamp: time.Now().UTC(),
+		})
+	}
+	implementedADRs, selectedApprovedADRs, hiddenPaths, err := adr.ResolveAccess(baseADRIdx, nodeIR.ADRs)
+	if err != nil {
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:blocked", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventAttemptBlocked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Summary:   fmt.Sprintf("ADR access check failed: %v", err),
+			Timestamp: time.Now().UTC(),
+		})
+	}
+
+	filteredTree, err := snapStore.CreateFilteredTree(ctx, baseTree, hiddenPaths)
+	if err != nil {
+		return fmt.Errorf("create filtered tree for node %q: %w", cmd.NodeID, err)
+	}
+	orphan, err := snapStore.CreateOrphanBase(ctx, filteredTree)
 	if err != nil {
 		return err
 	}
@@ -599,7 +712,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		}
 		envAllowlist = hcfg.EnvAllowlist
 	}
-	prompt := buildManagedPrompt(nodeIR, cmd.Attempt, cmd.FailureSummary, cmd.HumanHint, diffDir)
+	adrSection := adr.FormatPromptSection(implementedADRs, selectedApprovedADRs)
+	prompt := buildManagedPrompt(nodeIR, cmd.Attempt, adrSection, cmd.FailureSummary, cmd.HumanHint, diffDir)
 	execCmd := adapter.BuildExecCommand(bin, prompt, wtDir)
 
 	procRes, runErr := o.runner.Run(ctx, runner.ProcessRequest{
@@ -639,9 +753,25 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		})
 	}
 
-	candTree, err := snapStore.CaptureWorkspace(ctx, wtDir, baseTree)
+	candTree, collidedHidden, err := snapStore.CaptureFilteredWorkspace(ctx, wtDir, baseTree, hiddenPaths)
 	if err != nil {
 		return err
+	}
+	if len(collidedHidden) > 0 {
+		summary := runner.FormatBoundaryFailure(
+			[]string{fmt.Sprintf("executor wrote to hidden ADR path(s): %s", strings.Join(collidedHidden, ", "))},
+			runner.DefaultSummaryMaxBytes,
+		)
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+			Type:      EventBoundaryChecked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   cmd.Attempt,
+			Passed:    false,
+			Summary:   summary,
+			LogBlob:   logBlob,
+			Timestamp: time.Now().UTC(),
+		})
 	}
 	_ = o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:captured", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
 		Type:        EventCandidateCaptured,
@@ -653,13 +783,18 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		Timestamp:   time.Now().UTC(),
 	})
 
-	// Formal host-side allow_write & symlink check BEFORE Oracle.
+	// Formal host-side allow_write, symlink, and ADR trust boundary check BEFORE Oracle.
 	rep, err := snapStore.VerifyBoundaries(ctx, baseTree, candTree, nodeIR.AllowWrite)
 	if err != nil {
 		return err
 	}
-	if !rep.Passed {
-		summary := runner.FormatBoundaryFailure(rep.Violations, runner.DefaultSummaryMaxBytes)
+	adrViolations, err := snapStore.VerifyADRBoundaries(ctx, baseTree, candTree, rep.Changed)
+	if err != nil {
+		return err
+	}
+	if !rep.Passed || len(adrViolations) > 0 {
+		allViolations := append(append([]string(nil), rep.Violations...), adrViolations...)
+		summary := runner.FormatBoundaryFailure(allViolations, runner.DefaultSummaryMaxBytes)
 		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
 			Type:      EventBoundaryChecked,
 			RunID:     cmd.RunID,
@@ -1006,6 +1141,7 @@ func replayKey(rs *RunState, baseTree string, nodeIR plan.NodeIR) string {
 		Goal       string           `json:"goal"`
 		Inputs     []string         `json:"inputs"`
 		AllowWrite []string         `json:"allow_write"`
+		ADRs       []string         `json:"adrs,omitempty"`
 		Executor   string           `json:"executor"`
 		Oracle     *plan.OracleSpec `json:"oracle"`
 	}
@@ -1027,6 +1163,7 @@ func replayKey(rs *RunState, baseTree string, nodeIR plan.NodeIR) string {
 		Goal:       nodeIR.Goal,
 		Inputs:     nodeIR.Inputs,
 		AllowWrite: nodeIR.AllowWrite,
+		ADRs:       nodeIR.ADRs,
 		Executor:   nodeIR.Executor,
 		Oracle:     nodeIR.Oracle,
 	})
@@ -1053,10 +1190,13 @@ func (o *Orchestrator) recordReplay(ctx context.Context, rs *RunState, baseTree 
 	}
 }
 
-func buildManagedPrompt(n plan.NodeIR, attempt int, failureSummary, humanHint, diffDir string) string {
+func buildManagedPrompt(n plan.NodeIR, attempt int, adrSection, failureSummary, humanHint, diffDir string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Node: %s (attempt %d)\n", n.ID, attempt)
 	fmt.Fprintf(&b, "Goal: %s\n", n.Goal)
+	if strings.TrimSpace(adrSection) != "" {
+		fmt.Fprintf(&b, "\n%s\n\n", strings.TrimSpace(adrSection))
+	}
 	if len(n.Inputs) > 0 {
 		fmt.Fprintf(&b, "Focus inputs: %s\n", strings.Join(n.Inputs, ", "))
 	}
@@ -1072,6 +1212,14 @@ func buildManagedPrompt(n plan.NodeIR, attempt int, failureSummary, humanHint, d
 	}
 	fmt.Fprintf(&b, "\nIf this task cannot be satisfied within allow_write, print a line starting with %s explaining why.\n", runner.BlockedMarker)
 	return b.String()
+}
+
+func formatADRValidationErrors(prefix string, errs []adr.ValidationError) string {
+	lines := make([]string, 0, len(errs))
+	for _, ve := range errs {
+		lines = append(lines, ve.Error())
+	}
+	return fmt.Sprintf("%s:\n- %s", prefix, strings.Join(lines, "\n- "))
 }
 
 func newRunID() string {
