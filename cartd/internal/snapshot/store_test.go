@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/faultysegment/cart/cartd/internal/adr"
 )
 
 func initUserRepo(t *testing.T) string {
@@ -896,5 +898,902 @@ func TestListPreflightFilesUnbornHeadReturnsError(t *testing.T) {
 	}
 	if len(snap) != 0 || len(head) != 0 {
 		t.Fatalf("expected empty slices on unborn HEAD error, got snap=%q head=%q", snap, head)
+	}
+}
+
+func makeADRContent(title, status, date, body string) string {
+	return "---\ntitle: " + title + "\nstatus: " + status + "\ndate: " + date + "\n---\n\n" + body + "\n"
+}
+
+func TestReadSubtreeEntries(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Absent prefix returns empty slice and nil error.
+	_, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+	emptyEntries, err := st.ReadSubtreeEntries(ctx, rootTree, "docs/adr")
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries(absent): %v", err)
+	}
+	if len(emptyEntries) != 0 {
+		t.Fatalf("expected empty slice for absent prefix, got %+v", emptyEntries)
+	}
+
+	// Empty or invalid treeSHA returns error.
+	if _, err := st.ReadSubtreeEntries(ctx, "", "docs/adr"); err == nil {
+		t.Fatalf("expected error for empty treeSHA")
+	}
+	if _, err := st.ReadSubtreeEntries(ctx, "deadbeef", "docs/adr"); err == nil {
+		t.Fatalf("expected error for invalid treeSHA")
+	}
+
+	// Populate docs/adr with regular, executable, symlink, nested entries, plus a sibling dir docs/adr-other.
+	implContent := makeADRContent("Use Embedded NATS", "implemented", "2026-12-17", "# Implemented\nBody.")
+	propContent := makeADRContent("Draft Idea", "proposed", "2026-12-17", "# Proposed\nBody.")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "README.md"), "# ADRs\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-impl.md"), implContent)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), propContent)
+	if err := os.Chmod(filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "nested", "bad.md"), "nested\n")
+	if err := os.Symlink("README.md", filepath.Join(userRepo, "docs", "adr", "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr-other", "unrelated.md"), "ignore me\n")
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add adrs")
+
+	_, tree2, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot 2: %v", err)
+	}
+
+	entries, err := st.ReadSubtreeEntries(ctx, tree2, "docs/adr")
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries: %v", err)
+	}
+	want := []adr.TreeEntry{
+		{Path: "docs/adr/2026-12-17-impl.md", Mode: "100644", Content: []byte(implContent)},
+		{Path: "docs/adr/2026-12-17-prop.md", Mode: "100755", Content: []byte(propContent)},
+		{Path: "docs/adr/README.md", Mode: "100644", Content: []byte("# ADRs\n")},
+		{Path: "docs/adr/link.md", Mode: "120000", Content: []byte("README.md")},
+		{Path: "docs/adr/nested/bad.md", Mode: "100644", Content: []byte("nested\n")},
+	}
+	if !reflect.DeepEqual(entries, want) {
+		t.Fatalf("ReadSubtreeEntries mismatch:\ngot:  %+v\nwant: %+v", entries, want)
+	}
+
+	// Trailing slash on prefix yields the same entries.
+	entriesSlash, err := st.ReadSubtreeEntries(ctx, tree2, "docs/adr/")
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries(trailing slash): %v", err)
+	}
+	if !reflect.DeepEqual(entriesSlash, want) {
+		t.Fatalf("trailing slash mismatch:\ngot:  %+v\nwant: %+v", entriesSlash, want)
+	}
+
+	// Verify adr.LoadFromEntries parses valid ADRs and reports symlink + nested file violations.
+	idx, valErrs := adr.LoadFromEntries(entries)
+	if idx.Len() != 2 {
+		t.Fatalf("expected 2 valid ADRs, got %d", idx.Len())
+	}
+	if len(valErrs) != 2 {
+		t.Fatalf("expected 2 validation errors (link + nested), got %+v", valErrs)
+	}
+
+	// Verify docs/adr as a regular file directly is returned when prefix is "docs/adr".
+	runGit(t, userRepo, "rm", "-rf", "docs/adr")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr"), "not a directory\n")
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "file at docs/adr")
+
+	_, tree3, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot 3: %v", err)
+	}
+	fileEntries, err := st.ReadSubtreeEntries(ctx, tree3, "docs/adr")
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries(file): %v", err)
+	}
+	wantFile := []adr.TreeEntry{{Path: "docs/adr", Mode: "100644", Content: []byte("not a directory\n")}}
+	if !reflect.DeepEqual(fileEntries, wantFile) {
+		t.Fatalf("file at docs/adr mismatch:\ngot:  %+v\nwant: %+v", fileEntries, wantFile)
+	}
+}
+
+func TestCreateFilteredTree(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "README.md"), "# ADRs\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-impl.md"), makeADRContent("Impl", "implemented", "2026-12-17", "Body"))
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-app-sel.md"), makeADRContent("Selected", "approved", "2026-12-17", "Body"))
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-app-unsel.md"), makeADRContent("Unselected", "approved", "2026-12-17", "Body"))
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), makeADRContent("Proposed", "proposed", "2026-12-17", "Body"))
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add adrs")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, baseTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+
+	// Empty hiddenPaths returns baseTreeSHA directly.
+	sameTree, err := st.CreateFilteredTree(ctx, baseTree, nil)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree(nil): %v", err)
+	}
+	if sameTree != baseTree {
+		t.Fatalf("expected identical tree SHA %q, got %q", baseTree, sameTree)
+	}
+	sameTree2, err := st.CreateFilteredTree(ctx, baseTree, []string{})
+	if err != nil || sameTree2 != baseTree {
+		t.Fatalf("CreateFilteredTree(empty) = (%q, %v), want (%q, nil)", sameTree2, err, baseTree)
+	}
+
+	// Empty or invalid baseTreeSHA returns error.
+	if _, err := st.CreateFilteredTree(ctx, "", []string{"docs/adr/2026-12-17-prop.md"}); err == nil {
+		t.Fatalf("expected error for empty baseTreeSHA")
+	}
+	if _, err := st.CreateFilteredTree(ctx, "deadbeef", []string{"docs/adr/2026-12-17-prop.md"}); err == nil {
+		t.Fatalf("expected error for invalid baseTreeSHA")
+	}
+
+	// Hide proposed + unselected approved (with duplicate, unsorted, and nonexistent path).
+	hidden := []string{
+		"docs/adr/2026-12-17-prop.md",
+		"docs/adr/2026-12-17-app-unsel.md",
+		"docs/adr/2026-12-17-prop.md",
+		"docs/adr/2026-12-17-does-not-exist.md",
+	}
+	filteredTree, err := st.CreateFilteredTree(ctx, baseTree, hidden)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree: %v", err)
+	}
+	if filteredTree == baseTree {
+		t.Fatalf("expected filteredTree to differ from baseTree")
+	}
+
+	files, err := st.ListTreeFiles(ctx, filteredTree)
+	if err != nil {
+		t.Fatalf("ListTreeFiles: %v", err)
+	}
+	for _, hiddenPath := range []string{"docs/adr/2026-12-17-prop.md", "docs/adr/2026-12-17-app-unsel.md"} {
+		if sortedContains(files, hiddenPath) {
+			t.Fatalf("hidden path %q leaked into filtered tree: %q", hiddenPath, files)
+		}
+	}
+	for _, visiblePath := range []string{
+		"docs/adr/README.md",
+		"docs/adr/2026-12-17-impl.md",
+		"docs/adr/2026-12-17-app-sel.md",
+		"pkg/auth/auth.go",
+	} {
+		if !sortedContains(files, visiblePath) {
+			t.Fatalf("visible path %q missing from filtered tree: %q", visiblePath, files)
+		}
+	}
+
+	// Provisioning a worktree from filtered orphan commit gives a clean git status with hidden files absent.
+	orphan, err := st.CreateOrphanBase(ctx, filteredTree)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+	wtDir := filepath.Join(t.TempDir(), "wt-filtered")
+	if err := st.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
+		t.Fatalf("ProvisionWorktree: %v", err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtDir) }()
+
+	if status := runGit(t, wtDir, "status", "--porcelain"); status != "" {
+		t.Fatalf("expected clean git status in filtered worktree, got %q", status)
+	}
+	if _, err := os.Lstat(filepath.Join(wtDir, "docs", "adr", "2026-12-17-prop.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected hidden proposed ADR absent from worktree, stat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(wtDir, "docs", "adr", "2026-12-17-app-unsel.md")); !os.IsNotExist(err) {
+		t.Fatalf("expected hidden unselected approved ADR absent from worktree, stat err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(wtDir, "docs", "adr", "2026-12-17-impl.md")); err != nil {
+		t.Fatalf("expected visible implemented ADR present in worktree: %v", err)
+	}
+}
+
+func TestCaptureFilteredWorkspaceTransparentRestoration(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+
+	implContent := makeADRContent("Implemented Decision", "implemented", "2026-12-17", "Implemented body.")
+	appSelContent := makeADRContent("Selected Approved", "approved", "2026-12-17", "Selected approved body.")
+	appUnselContent := makeADRContent("Unselected Approved", "approved", "2026-12-17", "Unselected approved body.")
+	propContent := makeADRContent("Proposed Draft", "proposed", "2026-12-17", "Proposed body.")
+
+	mustWrite(t, filepath.Join(userRepo, ".cartignore"), "*.scratch\n")
+	mustWrite(t, filepath.Join(userRepo, "pkg", "billing", "ignored.tmp"), "tracked-ignored\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "README.md"), "# ADRs\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-impl.md"), implContent)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-app-sel.md"), appSelContent)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-app-unsel.md"), appUnselContent)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), propContent)
+	// Executable mode on a hidden file verifies exact mode restoration.
+	if err := os.Chmod(filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "add", "-f", "pkg/billing/ignored.tmp")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "baseline adrs")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, baseTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+
+	hidden := []string{
+		"docs/adr/2026-12-17-app-unsel.md",
+		"docs/adr/2026-12-17-prop.md",
+	}
+	filteredTree, err := st.CreateFilteredTree(ctx, baseTree, hidden)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree: %v", err)
+	}
+	orphan, err := st.CreateOrphanBase(ctx, filteredTree)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+	wtDir := filepath.Join(t.TempDir(), "wt-restore")
+	if err := st.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
+		t.Fatalf("ProvisionWorktree: %v", err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtDir) }()
+
+	// Simulate Executor work: edit code, create new proposed ADR, create cartignored scratch file.
+	mustWrite(t, filepath.Join(wtDir, "pkg", "auth", "auth.go"), "package auth\n// updated\n")
+	newPropContent := makeADRContent("New Proposal", "proposed", "2026-12-18", "Fresh proposal.")
+	mustWrite(t, filepath.Join(wtDir, "docs", "adr", "2026-12-18-new-prop.md"), newPropContent)
+	mustWrite(t, filepath.Join(wtDir, "temp.scratch"), "should be ignored by trusted .cartignore\n")
+
+	candTree, collided, err := st.CaptureFilteredWorkspace(ctx, wtDir, baseTree, hidden)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace: %v", err)
+	}
+	if len(collided) != 0 {
+		t.Fatalf("expected no collided hidden paths, got %q", collided)
+	}
+
+	// Verify tracked .gitignore'd file preserved and .cartignore'd scratch file omitted.
+	candFiles, err := st.ListTreeFiles(ctx, candTree)
+	if err != nil {
+		t.Fatalf("ListTreeFiles: %v", err)
+	}
+	if !sortedContains(candFiles, "pkg/billing/ignored.tmp") {
+		t.Fatalf("tracked .gitignore'd file was dropped: %q", candFiles)
+	}
+	if sortedContains(candFiles, "temp.scratch") {
+		t.Fatalf("trusted .cartignore failed to exclude temp.scratch: %q", candFiles)
+	}
+
+	// Verify hidden ADRs restored byte-for-byte with exact modes.
+	candEntries, err := st.ReadSubtreeEntries(ctx, candTree, "docs/adr")
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries: %v", err)
+	}
+	entryByPath := make(map[string]adr.TreeEntry, len(candEntries))
+	for _, e := range candEntries {
+		entryByPath[e.Path] = e
+	}
+	if got := entryByPath["docs/adr/2026-12-17-app-unsel.md"]; got.Mode != "100644" || string(got.Content) != appUnselContent {
+		t.Fatalf("unselected approved ADR not restored verbatim: %+v", got)
+	}
+	if got := entryByPath["docs/adr/2026-12-17-prop.md"]; got.Mode != "100755" || string(got.Content) != propContent {
+		t.Fatalf("proposed ADR not restored verbatim with mode 100755: %+v", got)
+	}
+	if got := entryByPath["docs/adr/2026-12-18-new-prop.md"]; got.Mode != "100644" || string(got.Content) != newPropContent {
+		t.Fatalf("new proposed ADR missing from candidate tree: %+v", got)
+	}
+
+	// VerifyBoundaries sees ONLY the Executor's actual edits — zero false deletions of hidden ADRs.
+	rep, err := st.VerifyBoundaries(ctx, baseTree, candTree, []string{"pkg/auth/**", "docs/adr/**"})
+	if err != nil {
+		t.Fatalf("VerifyBoundaries: %v", err)
+	}
+	if !rep.Passed {
+		t.Fatalf("expected VerifyBoundaries to pass, violations=%v", rep.Violations)
+	}
+	var changedPaths []string
+	for _, ch := range rep.Changed {
+		changedPaths = append(changedPaths, ch.Path)
+	}
+	sort.Strings(changedPaths)
+	wantChanged := []string{"docs/adr/2026-12-18-new-prop.md", "pkg/auth/auth.go"}
+	if !reflect.DeepEqual(changedPaths, wantChanged) {
+		t.Fatalf("unexpected changed paths:\ngot:  %q\nwant: %q", changedPaths, wantChanged)
+	}
+	adrViolations, err := st.VerifyADRBoundaries(ctx, baseTree, candTree, rep.Changed)
+	if err != nil || len(adrViolations) != 0 {
+		t.Fatalf("expected VerifyADRBoundaries clean, got violations=%v err=%v", adrViolations, err)
+	}
+
+	// Also verify hiding EVERY file in docs/adr/ (so docs/adr/ does not exist in worktree) restores all cleanly.
+	allADRPaths := []string{
+		"docs/adr/README.md",
+		"docs/adr/2026-12-17-impl.md",
+		"docs/adr/2026-12-17-app-sel.md",
+		"docs/adr/2026-12-17-app-unsel.md",
+		"docs/adr/2026-12-17-prop.md",
+	}
+	allFiltered, err := st.CreateFilteredTree(ctx, baseTree, allADRPaths)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree(all): %v", err)
+	}
+	allOrphan, err := st.CreateOrphanBase(ctx, allFiltered)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase(all): %v", err)
+	}
+	wtAll := filepath.Join(t.TempDir(), "wt-all-hidden")
+	if err := st.ProvisionWorktree(ctx, wtAll, allOrphan); err != nil {
+		t.Fatalf("ProvisionWorktree(all): %v", err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtAll) }()
+	if _, err := os.Lstat(filepath.Join(wtAll, "docs", "adr")); !os.IsNotExist(err) {
+		t.Fatalf("expected docs/adr dir absent when all files hidden, err=%v", err)
+	}
+	mustWrite(t, filepath.Join(wtAll, "pkg", "auth", "auth.go"), "package auth\n// all hidden edit\n")
+	candAll, collidedAll, err := st.CaptureFilteredWorkspace(ctx, wtAll, baseTree, allADRPaths)
+	if err != nil || len(collidedAll) != 0 {
+		t.Fatalf("CaptureFilteredWorkspace(all): collided=%q err=%v", collidedAll, err)
+	}
+	repAll, err := st.VerifyBoundaries(ctx, baseTree, candAll, []string{"pkg/auth/**"})
+	if err != nil || !repAll.Passed || len(repAll.Changed) != 1 || repAll.Changed[0].Path != "pkg/auth/auth.go" {
+		t.Fatalf("expected only pkg/auth/auth.go changed when all ADRs hidden, got rep=%+v err=%v", repAll, err)
+	}
+
+	// Empty hiddenPaths delegates cleanly.
+	candEmpty, collidedEmpty, err := st.CaptureFilteredWorkspace(ctx, wtDir, baseTree, nil)
+	if err != nil || len(collidedEmpty) != 0 || candEmpty == "" {
+		t.Fatalf("CaptureFilteredWorkspace(nil): tree=%q collided=%q err=%v", candEmpty, collidedEmpty, err)
+	}
+}
+
+func TestCaptureFilteredWorkspaceSHA256Repo(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "sha256-adr-repo")
+	mustWrite(t, filepath.Join(dir, "README.md"), "sha256\n")
+	mustWrite(t, filepath.Join(dir, "docs", "adr", "2026-12-17-hidden.md"), makeADRContent("Hidden", "proposed", "2026-12-17", "Secret draft."))
+	runGit(t, dir, "init", "--object-format=sha256", "-b", "main")
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init sha256 adr")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, baseTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+	hidden := []string{"docs/adr/2026-12-17-hidden.md"}
+	filtered, err := st.CreateFilteredTree(ctx, baseTree, hidden)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree(sha256): %v", err)
+	}
+	orphan, err := st.CreateOrphanBase(ctx, filtered)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+	wt := filepath.Join(t.TempDir(), "wt-sha256-adr")
+	if err := st.ProvisionWorktree(ctx, wt, orphan); err != nil {
+		t.Fatalf("ProvisionWorktree: %v", err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wt) }()
+
+	mustWrite(t, filepath.Join(wt, "README.md"), "sha256 edited\n")
+	candTree, collided, err := st.CaptureFilteredWorkspace(ctx, wt, baseTree, hidden)
+	if err != nil || len(collided) != 0 {
+		t.Fatalf("CaptureFilteredWorkspace(sha256): collided=%q err=%v", collided, err)
+	}
+	rep, err := st.VerifyBoundaries(ctx, baseTree, candTree, []string{"README.md"})
+	if err != nil || !rep.Passed || len(rep.Changed) != 1 || rep.Changed[0].Path != "README.md" {
+		t.Fatalf("expected clean sha256 restore, got rep=%+v err=%v", rep, err)
+	}
+}
+
+func TestCaptureFilteredWorkspaceCollisionDetection(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	propContent := makeADRContent("Proposed", "proposed", "2026-12-17", "Original proposed.")
+	unselContent := makeADRContent("Unselected", "approved", "2026-12-17", "Original unselected.")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "README.md"), "# ADRs\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), propContent)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-unsel.md"), unselContent)
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add hidden adrs")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, baseTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+
+	hiddenUnsorted := []string{
+		"docs/adr/2026-12-17-unsel.md",
+		"docs/adr/2026-12-17-prop.md",
+		"docs/adr/2026-12-17-unsel.md",
+	}
+	filteredTree, err := st.CreateFilteredTree(ctx, baseTree, hiddenUnsorted)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree: %v", err)
+	}
+	orphan, err := st.CreateOrphanBase(ctx, filteredTree)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+
+	newWT := func(name string) string {
+		wt := filepath.Join(t.TempDir(), name)
+		if err := st.ProvisionWorktree(ctx, wt, orphan); err != nil {
+			t.Fatalf("ProvisionWorktree(%s): %v", name, err)
+		}
+		t.Cleanup(func() { _ = st.RemoveWorktree(ctx, wt) })
+		return wt
+	}
+
+	// Case A: regular file collision on one hidden path; non-colliding hidden path still restored.
+	wtFile := newWT("wt-file-collision")
+	mustWrite(t, filepath.Join(wtFile, "docs", "adr", "2026-12-17-prop.md"), "executor overwrite attempt\n")
+	candFile, collidedFile, err := st.CaptureFilteredWorkspace(ctx, wtFile, baseTree, hiddenUnsorted)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace(file collision): %v", err)
+	}
+	if !reflect.DeepEqual(collidedFile, []string{"docs/adr/2026-12-17-prop.md"}) {
+		t.Fatalf("expected prop.md collision, got %q", collidedFile)
+	}
+	entriesFile, err := st.ReadSubtreeEntries(ctx, candFile, "docs/adr")
+	if err != nil {
+		t.Fatalf("ReadSubtreeEntries: %v", err)
+	}
+	foundUnsel := false
+	for _, e := range entriesFile {
+		if e.Path == "docs/adr/2026-12-17-unsel.md" && string(e.Content) == unselContent {
+			foundUnsel = true
+		}
+	}
+	if !foundUnsel {
+		t.Fatalf("expected non-colliding hidden ADR to remain restored in candTree: %+v", entriesFile)
+	}
+
+	// Case B: broken symlink collision (os.Lstat must detect even dangling symlinks).
+	wtSym := newWT("wt-symlink-collision")
+	if err := os.Symlink("nonexistent-target", filepath.Join(wtSym, "docs", "adr", "2026-12-17-unsel.md")); err != nil {
+		t.Fatal(err)
+	}
+	_, collidedSym, err := st.CaptureFilteredWorkspace(ctx, wtSym, baseTree, hiddenUnsorted)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace(symlink collision): %v", err)
+	}
+	if !reflect.DeepEqual(collidedSym, []string{"docs/adr/2026-12-17-unsel.md"}) {
+		t.Fatalf("expected symlink collision on unsel.md, got %q", collidedSym)
+	}
+
+	// Case C: directory collision + multiple collisions returned sorted.
+	wtDirCol := newWT("wt-dir-collision")
+	mustWrite(t, filepath.Join(wtDirCol, "docs", "adr", "2026-12-17-unsel.md", "nested.txt"), "dir collision\n")
+	mustWrite(t, filepath.Join(wtDirCol, "docs", "adr", "2026-12-17-prop.md"), "file collision\n")
+	_, collidedBoth, err := st.CaptureFilteredWorkspace(ctx, wtDirCol, baseTree, hiddenUnsorted)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace(dir+file collision): %v", err)
+	}
+	wantBoth := []string{"docs/adr/2026-12-17-prop.md", "docs/adr/2026-12-17-unsel.md"}
+	if !reflect.DeepEqual(collidedBoth, wantBoth) {
+		t.Fatalf("expected sorted collisions %q, got %q", wantBoth, collidedBoth)
+	}
+
+	// Case D: parent directory replaced by a regular file or symlink when all docs/adr entries were hidden.
+	allHidden := []string{"docs/adr/README.md", "docs/adr/2026-12-17-prop.md", "docs/adr/2026-12-17-unsel.md"}
+	allFiltered, err := st.CreateFilteredTree(ctx, baseTree, allHidden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allOrphan, err := st.CreateOrphanBase(ctx, allFiltered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtParentFile := filepath.Join(t.TempDir(), "wt-parent-file")
+	if err := st.ProvisionWorktree(ctx, wtParentFile, allOrphan); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtParentFile) }()
+	mustWrite(t, filepath.Join(wtParentFile, "docs", "adr"), "regular file replacing docs/adr dir\n")
+	_, collidedParentFile, err := st.CaptureFilteredWorkspace(ctx, wtParentFile, baseTree, allHidden)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace(parent file): %v", err)
+	}
+	wantAllSorted := []string{"docs/adr/2026-12-17-prop.md", "docs/adr/2026-12-17-unsel.md", "docs/adr/README.md"}
+	if !reflect.DeepEqual(collidedParentFile, wantAllSorted) {
+		t.Fatalf("expected all hidden paths collided when docs/adr is a regular file, got %q", collidedParentFile)
+	}
+
+	wtParentSym := filepath.Join(t.TempDir(), "wt-parent-sym")
+	if err := st.ProvisionWorktree(ctx, wtParentSym, allOrphan); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtParentSym) }()
+	if err := os.MkdirAll(filepath.Join(wtParentSym, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../pkg", filepath.Join(wtParentSym, "docs", "adr")); err != nil {
+		t.Fatal(err)
+	}
+	_, collidedParentSym, err := st.CaptureFilteredWorkspace(ctx, wtParentSym, baseTree, allHidden)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace(parent symlink): %v", err)
+	}
+	if !reflect.DeepEqual(collidedParentSym, wantAllSorted) {
+		t.Fatalf("expected all hidden paths collided when docs/adr is a symlink, got %q", collidedParentSym)
+	}
+}
+
+func TestVerifyADRBoundaries(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "README.md"), "# ADRs\n")
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-prop.md"), makeADRContent("Draft ADR", "proposed", "2026-12-17", "Draft body."))
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-app.md"), makeADRContent("Approved ADR", "approved", "2026-12-17", "Approved body."))
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-impl.md"), makeADRContent("Implemented ADR", "implemented", "2026-12-17", "Implemented body."))
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "seed adrs")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, baseTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+	orphan, err := st.CreateOrphanBase(ctx, baseTree)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+
+	cases := []struct {
+		name            string
+		mutate          func(t *testing.T, wt string)
+		wantViolation   bool
+		wantContainsAny []string
+	}{
+		// Allowed cases
+		{
+			name: "allow_unrelated_change_only",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "pkg", "auth", "auth.go"), "package auth\n// ok\n")
+			},
+			wantViolation: false,
+		},
+		{
+			name: "allow_create_valid_proposed_adr",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-18-new-proposal.md"),
+					makeADRContent("New Proposal", "proposed", "2026-12-18", "Detailed proposal."))
+			},
+			wantViolation: false,
+		},
+		{
+			name: "allow_edit_existing_proposed_adr",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-prop.md"),
+					makeADRContent("Draft ADR Refined", "proposed", "2026-12-17", "Updated draft body."))
+			},
+			wantViolation: false,
+		},
+		{
+			name: "allow_delete_existing_proposed_adr",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Remove(filepath.Join(wt, "docs", "adr", "2026-12-17-prop.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantViolation: false,
+		},
+		{
+			name: "allow_edit_readme_regular_file",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "README.md"), "# Updated ADR Index\n")
+			},
+			wantViolation: false,
+		},
+		{
+			name: "allow_delete_readme_regular_file",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Remove(filepath.Join(wt, "docs", "adr", "README.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantViolation: false,
+		},
+
+		// Forbidden mutations of existing approved/implemented ADRs
+		{
+			name: "reject_modify_approved_adr",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-app.md"),
+					makeADRContent("Approved ADR Tampered", "approved", "2026-12-17", "Tampered body."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"approved", "2026-12-17-app.md"},
+		},
+		{
+			name: "reject_delete_approved_adr",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Remove(filepath.Join(wt, "docs", "adr", "2026-12-17-app.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"delete", "approved", "2026-12-17-app.md"},
+		},
+		{
+			name: "reject_downgrade_approved_to_proposed",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-app.md"),
+					makeADRContent("Approved ADR", "proposed", "2026-12-17", "Downgraded."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"approved", "2026-12-17-app.md"},
+		},
+		{
+			name: "reject_promote_approved_to_implemented",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-app.md"),
+					makeADRContent("Approved ADR", "implemented", "2026-12-17", "Self-promoted."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"approved", "2026-12-17-app.md"},
+		},
+		{
+			name: "reject_modify_implemented_adr",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-impl.md"),
+					makeADRContent("Implemented ADR Tampered", "implemented", "2026-12-17", "Tampered."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"implemented", "2026-12-17-impl.md"},
+		},
+		{
+			name: "reject_delete_implemented_adr",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Remove(filepath.Join(wt, "docs", "adr", "2026-12-17-impl.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"delete", "implemented", "2026-12-17-impl.md"},
+		},
+
+		// Forbidden creation or promotion to approved/implemented
+		{
+			name: "reject_create_approved_adr",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-18-sneaky-app.md"),
+					makeADRContent("Sneaky Approved", "approved", "2026-12-18", "Body."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"approved", "2026-12-18-sneaky-app.md"},
+		},
+		{
+			name: "reject_create_implemented_adr",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-18-sneaky-impl.md"),
+					makeADRContent("Sneaky Implemented", "implemented", "2026-12-18", "Body."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"implemented", "2026-12-18-sneaky-impl.md"},
+		},
+		{
+			name: "reject_promote_proposed_to_approved",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-prop.md"),
+					makeADRContent("Draft ADR", "approved", "2026-12-17", "Self-approved."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"promote", "2026-12-17-prop.md"},
+		},
+		{
+			name: "reject_promote_proposed_to_implemented",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-17-prop.md"),
+					makeADRContent("Draft ADR", "implemented", "2026-12-17", "Self-implemented."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"promote", "2026-12-17-prop.md"},
+		},
+
+		// Structural and schema validation rejections
+		{
+			name: "reject_malformed_frontmatter",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-18-no-fm.md"), "# No frontmatter\n")
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"2026-12-18-no-fm.md"},
+		},
+		{
+			name: "reject_unknown_status",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "2026-12-18-bad-status.md"),
+					makeADRContent("Bad Status", "rejected", "2026-12-18", "Body."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"2026-12-18-bad-status.md"},
+		},
+		{
+			name: "reject_invalid_filename",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "notes.md"),
+					makeADRContent("Notes", "proposed", "2026-12-18", "Body."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"docs/adr/notes.md"},
+		},
+		{
+			name: "reject_nested_directory",
+			mutate: func(t *testing.T, wt string) {
+				mustWrite(t, filepath.Join(wt, "docs", "adr", "sub", "2026-12-18-nested.md"),
+					makeADRContent("Nested", "proposed", "2026-12-18", "Body."))
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"docs/adr/sub/2026-12-18-nested.md"},
+		},
+		{
+			name: "reject_symlink_adr",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Symlink("2026-12-17-prop.md", filepath.Join(wt, "docs", "adr", "2026-12-18-sym.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"symlink", "2026-12-18-sym.md"},
+		},
+		{
+			name: "reject_symlink_readme",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.Remove(filepath.Join(wt, "docs", "adr", "README.md")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("2026-12-17-prop.md", filepath.Join(wt, "docs", "adr", "README.md")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"symlink", "docs/adr/README.md"},
+		},
+		{
+			name: "reject_docs_adr_replaced_with_regular_file",
+			mutate: func(t *testing.T, wt string) {
+				if err := os.RemoveAll(filepath.Join(wt, "docs", "adr")); err != nil {
+					t.Fatal(err)
+				}
+				mustWrite(t, filepath.Join(wt, "docs", "adr"), "not a dir\n")
+			},
+			wantViolation:   true,
+			wantContainsAny: []string{"docs/adr"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wt := filepath.Join(t.TempDir(), "wt-"+tc.name)
+			if err := st.ProvisionWorktree(ctx, wt, orphan); err != nil {
+				t.Fatalf("ProvisionWorktree: %v", err)
+			}
+			defer func() { _ = st.RemoveWorktree(ctx, wt) }()
+
+			tc.mutate(t, wt)
+			candTree, err := st.CaptureWorkspace(ctx, wt, baseTree)
+			if err != nil {
+				t.Fatalf("CaptureWorkspace: %v", err)
+			}
+			rep, err := st.VerifyBoundaries(ctx, baseTree, candTree, []string{"**"})
+			if err != nil {
+				t.Fatalf("VerifyBoundaries: %v", err)
+			}
+			violations, err := st.VerifyADRBoundaries(ctx, baseTree, candTree, rep.Changed)
+			if err != nil {
+				t.Fatalf("VerifyADRBoundaries: %v", err)
+			}
+			if tc.wantViolation {
+				if len(violations) == 0 {
+					t.Fatalf("expected ADR boundary violation, got none (changes=%+v)", rep.Changed)
+				}
+				joined := strings.Join(violations, "\n")
+				for _, needle := range tc.wantContainsAny {
+					if !strings.Contains(strings.ToLower(joined), strings.ToLower(needle)) {
+						t.Errorf("expected violation output to mention %q, got:\n%s", needle, joined)
+					}
+				}
+			} else if len(violations) != 0 {
+				t.Fatalf("expected no ADR boundary violations, got: %v", violations)
+			}
+		})
+	}
+}
+
+func TestVerifyADRBoundariesWhenBaseHasNoADRDir(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t) // has no docs/adr/ directory
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, baseTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+	orphan, err := st.CreateOrphanBase(ctx, baseTree)
+	if err != nil {
+		t.Fatalf("CreateOrphanBase: %v", err)
+	}
+
+	// Creating first valid proposed ADR + README.md is allowed.
+	wtOK := filepath.Join(t.TempDir(), "wt-first-ok")
+	if err := st.ProvisionWorktree(ctx, wtOK, orphan); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtOK) }()
+	mustWrite(t, filepath.Join(wtOK, "docs", "adr", "README.md"), "# ADRs\n")
+	mustWrite(t, filepath.Join(wtOK, "docs", "adr", "2026-12-18-first.md"),
+		makeADRContent("First ADR", "proposed", "2026-12-18", "Initial proposal."))
+	candOK, err := st.CaptureWorkspace(ctx, wtOK, baseTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repOK, err := st.VerifyBoundaries(ctx, baseTree, candOK, []string{"docs/adr/**"})
+	if err != nil || !repOK.Passed {
+		t.Fatalf("VerifyBoundaries(ok): rep=%+v err=%v", repOK, err)
+	}
+	if violations, err := st.VerifyADRBoundaries(ctx, baseTree, candOK, repOK.Changed); err != nil || len(violations) != 0 {
+		t.Fatalf("expected first proposed ADR allowed, got violations=%v err=%v", violations, err)
+	}
+
+	// Creating first ADR with status approved is rejected.
+	wtBad := filepath.Join(t.TempDir(), "wt-first-bad")
+	if err := st.ProvisionWorktree(ctx, wtBad, orphan); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.RemoveWorktree(ctx, wtBad) }()
+	mustWrite(t, filepath.Join(wtBad, "docs", "adr", "2026-12-18-first.md"),
+		makeADRContent("First ADR", "approved", "2026-12-18", "Unauthorized approval."))
+	candBad, err := st.CaptureWorkspace(ctx, wtBad, baseTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repBad, err := st.VerifyBoundaries(ctx, baseTree, candBad, []string{"docs/adr/**"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if violations, err := st.VerifyADRBoundaries(ctx, baseTree, candBad, repBad.Changed); err != nil || len(violations) == 0 {
+		t.Fatalf("expected first approved ADR rejected, got violations=%v err=%v", violations, err)
+	}
+
+	// Fast-path: VerifyADRBoundaries returns nil without reading git when changes do not touch docs/adr.
+	if violations, err := st.VerifyADRBoundaries(ctx, "invalid-sha", "invalid-sha", []Change{{Status: "M", Path: "pkg/auth/auth.go"}}); err != nil || violations != nil {
+		t.Fatalf("expected immediate nil return when no docs/adr changes, got violations=%v err=%v", violations, err)
 	}
 }

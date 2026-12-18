@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 )
 
@@ -123,6 +124,25 @@ func runGitReadOnlyRaw(ctx context.Context, dir string, extraEnv []string, args 
 	return runGitRaw(ctx, dir, roEnv, roArgs...)
 }
 
+func (s *Store) runGitWithStdin(ctx context.Context, dir string, extraEnv []string, stdin []byte, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	env := append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	env = append(env, extraEnv...)
+	cmd.Env = env
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
 // CaptureRoot imports the user's HEAD (or dirty working tree if includeDirty) into the private bare store.
 func (s *Store) CaptureRoot(ctx context.Context, includeDirty bool) (commitSHA, treeSHA string, err error) {
 	s.mu.Lock()
@@ -183,6 +203,100 @@ func (s *Store) RemoveWorktree(ctx context.Context, attemptDir string) error {
 	return nil
 }
 
+const indexPathBatchSize = 500
+
+// ReadSubtreeEntries reads all entries under prefix directly from treeSHA in the private
+// bare store using git ls-tree -r -z and cat-file blob.
+// If prefix is absent from treeSHA, it returns an empty slice and nil error.
+func (s *Store) ReadSubtreeEntries(ctx context.Context, treeSHA, prefix string) ([]adr.TreeEntry, error) {
+	if strings.TrimSpace(treeSHA) == "" {
+		return nil, fmt.Errorf("treeSHA is required")
+	}
+	cleanPrefix := strings.TrimRight(strings.TrimSpace(prefix), "/")
+	args := []string{"--git-dir", s.bareDir, "ls-tree", "-r", "-z", treeSHA}
+	if cleanPrefix != "" {
+		args = append(args, "--", cleanPrefix)
+	}
+	out, err := runGitReadOnlyRaw(ctx, "", nil, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read subtree entries %q in %q: %w", prefix, treeSHA, err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+
+	rawEntries := bytes.Split(out, []byte{0})
+	entries := make([]adr.TreeEntry, 0, len(rawEntries))
+	for _, rec := range rawEntries {
+		if len(rec) == 0 {
+			continue
+		}
+		tab := bytes.IndexByte(rec, '\t')
+		if tab == -1 {
+			return nil, fmt.Errorf("unexpected ls-tree record %q", string(rec))
+		}
+		fields := strings.Fields(string(rec[:tab]))
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("unexpected ls-tree metadata %q", string(rec[:tab]))
+		}
+		mode, objType, sha := fields[0], fields[1], fields[2]
+		entryPath := string(rec[tab+1:])
+
+		var content []byte
+		if objType == "blob" {
+			content, err = runGitReadOnlyRaw(ctx, "", nil, "--git-dir", s.bareDir, "cat-file", "blob", sha)
+			if err != nil {
+				return nil, fmt.Errorf("read blob %q (%s): %w", entryPath, sha, err)
+			}
+		}
+		entries = append(entries, adr.TreeEntry{
+			Path:    entryPath,
+			Mode:    mode,
+			Content: content,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+	return entries, nil
+}
+
+// CreateFilteredTree returns a Git tree SHA identical to baseTreeSHA with all hiddenPaths removed.
+// When hiddenPaths is empty, baseTreeSHA is returned directly without modifying the bare store.
+func (s *Store) CreateFilteredTree(ctx context.Context, baseTreeSHA string, hiddenPaths []string) (string, error) {
+	if strings.TrimSpace(baseTreeSHA) == "" {
+		return "", fmt.Errorf("baseTreeSHA is required")
+	}
+	paths := normalizeUniquePaths(hiddenPaths)
+	if len(paths) == 0 {
+		return baseTreeSHA, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tmpDir, err := os.MkdirTemp("", "cart-filter-*")
+	if err != nil {
+		return "", fmt.Errorf("create temp filter index dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	idxFile := filepath.Join(tmpDir, "index")
+	env := []string{"GIT_INDEX_FILE=" + idxFile}
+
+	if _, err := s.runGit(ctx, "", env, "--git-dir", s.bareDir, "read-tree", baseTreeSHA); err != nil {
+		return "", fmt.Errorf("filter tree read-tree: %w", err)
+	}
+	if err := s.removePathsFromIndexLocked(ctx, tmpDir, env, paths); err != nil {
+		return "", fmt.Errorf("filter tree remove hidden paths: %w", err)
+	}
+	treeSHA, err := s.runGit(ctx, "", env, "--git-dir", s.bareDir, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("filter tree write-tree: %w", err)
+	}
+	return treeSHA, nil
+}
+
 // CaptureWorkspace snapshots attemptDir directly into the private bare store as a Git tree,
 // completely ignoring any .git directory or hooks planted inside attemptDir.
 // When baseTreeSHA is non-empty, the temporary index is seeded from baseTreeSHA first so
@@ -193,7 +307,60 @@ func (s *Store) CaptureWorkspace(ctx context.Context, attemptDir string, baseTre
 	return s.captureDirLocked(ctx, attemptDir, baseTreeSHA)
 }
 
+// CaptureFilteredWorkspace snapshots attemptDir into the private bare store while preserving
+// non-colliding hiddenPaths byte-for-byte from baseTreeSHA.
+//
+// Before indexing, every path in hiddenPaths is probed with os.Lstat in attemptDir and any
+// existing file, symlink, directory, or non-directory parent component is recorded in
+// collidedHidden (sorted). The temporary index is seeded from baseTreeSHA with hiddenPaths
+// removed (preserving tracked .gitignore'd files outside hiddenPaths without staging false
+// deletions), workspace changes are added using trusted .cartignore from baseTreeSHA, and
+// exact (mode, blobSHA) entries for all non-colliding hiddenPaths are restored from
+// baseTreeSHA via git update-index --index-info before git write-tree.
+func (s *Store) CaptureFilteredWorkspace(ctx context.Context, attemptDir, baseTreeSHA string, hiddenPaths []string) (candTreeSHA string, collidedHidden []string, err error) {
+	paths := normalizeUniquePaths(hiddenPaths)
+	if len(paths) == 0 {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		treeSHA, capErr := s.captureDirLocked(ctx, attemptDir, baseTreeSHA)
+		return treeSHA, nil, capErr
+	}
+
+	collidedSet := make(map[string]bool)
+	for _, p := range paths {
+		collided, probeErr := probeHiddenPathCollision(attemptDir, p)
+		if probeErr != nil {
+			return "", nil, probeErr
+		}
+		if collided {
+			collidedHidden = append(collidedHidden, p)
+			collidedSet[p] = true
+		}
+	}
+	sort.Strings(collidedHidden)
+
+	var nonColliding []string
+	for _, p := range paths {
+		if !collidedSet[p] {
+			nonColliding = append(nonColliding, p)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	treeSHA, capErr := s.captureFilteredDirLocked(ctx, attemptDir, baseTreeSHA, paths, nonColliding)
+	if capErr != nil {
+		return "", collidedHidden, capErr
+	}
+	return treeSHA, collidedHidden, nil
+}
+
 func (s *Store) captureDirLocked(ctx context.Context, workDir string, baseTreeSHA string) (string, error) {
+	return s.captureFilteredDirLocked(ctx, workDir, baseTreeSHA, nil, nil)
+}
+
+func (s *Store) captureFilteredDirLocked(ctx context.Context, workDir string, baseTreeSHA string, hiddenPaths []string, restorePaths []string) (string, error) {
 	tmpDir, err := os.MkdirTemp("", "cart-idx-*")
 	if err != nil {
 		return "", fmt.Errorf("create temp index dir: %w", err)
@@ -206,6 +373,11 @@ func (s *Store) captureDirLocked(ctx context.Context, workDir string, baseTreeSH
 	if baseTreeSHA != "" {
 		if _, err := s.runGit(ctx, workDir, env, "--git-dir", s.bareDir, "read-tree", baseTreeSHA); err != nil {
 			return "", fmt.Errorf("capture workspace read-tree: %w", err)
+		}
+		if len(hiddenPaths) > 0 {
+			if err := s.removePathsFromIndexLocked(ctx, tmpDir, env, hiddenPaths); err != nil {
+				return "", fmt.Errorf("capture workspace remove hidden paths: %w", err)
+			}
 		}
 	}
 
@@ -228,11 +400,133 @@ func (s *Store) captureDirLocked(ctx context.Context, workDir string, baseTreeSH
 	if _, err := s.runGit(ctx, workDir, env, addArgs...); err != nil {
 		return "", fmt.Errorf("capture workspace add: %w", err)
 	}
+
+	if baseTreeSHA != "" && len(restorePaths) > 0 {
+		if err := s.restoreIndexEntriesFromTreeLocked(ctx, env, baseTreeSHA, restorePaths); err != nil {
+			return "", fmt.Errorf("capture workspace restore hidden paths: %w", err)
+		}
+	}
+
 	treeSHA, err := s.runGit(ctx, workDir, env, "--git-dir", s.bareDir, "write-tree")
 	if err != nil {
 		return "", fmt.Errorf("capture workspace write-tree: %w", err)
 	}
 	return treeSHA, nil
+}
+
+func (s *Store) removePathsFromIndexLocked(ctx context.Context, tmpDir string, env []string, paths []string) error {
+	emptyWT := filepath.Join(tmpDir, "empty-wt")
+	if err := os.MkdirAll(emptyWT, 0o700); err != nil {
+		return fmt.Errorf("mkdir empty worktree: %w", err)
+	}
+	for start := 0; start < len(paths); start += indexPathBatchSize {
+		end := start + indexPathBatchSize
+		if end > len(paths) {
+			end = len(paths)
+		}
+		args := append([]string{"--git-dir", s.bareDir, "--work-tree", emptyWT, "update-index", "--force-remove", "--"}, paths[start:end]...)
+		if _, err := s.runGit(ctx, emptyWT, env, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) restoreIndexEntriesFromTreeLocked(ctx context.Context, env []string, baseTreeSHA string, restorePaths []string) error {
+	want := make(map[string]bool, len(restorePaths))
+	for _, p := range restorePaths {
+		want[p] = true
+	}
+
+	var indexInfo bytes.Buffer
+	for start := 0; start < len(restorePaths); start += indexPathBatchSize {
+		end := start + indexPathBatchSize
+		if end > len(restorePaths) {
+			end = len(restorePaths)
+		}
+		args := append([]string{"--git-dir", s.bareDir, "ls-tree", "-r", "-z", baseTreeSHA, "--"}, restorePaths[start:end]...)
+		out, err := runGitReadOnlyRaw(ctx, "", nil, args...)
+		if err != nil {
+			return fmt.Errorf("ls-tree hidden paths: %w", err)
+		}
+		for _, rec := range bytes.Split(out, []byte{0}) {
+			if len(rec) == 0 {
+				continue
+			}
+			tab := bytes.IndexByte(rec, '\t')
+			if tab == -1 {
+				return fmt.Errorf("unexpected ls-tree record %q", string(rec))
+			}
+			fields := strings.Fields(string(rec[:tab]))
+			if len(fields) < 3 {
+				return fmt.Errorf("unexpected ls-tree metadata %q", string(rec[:tab]))
+			}
+			mode, sha := fields[0], fields[2]
+			entryPath := string(rec[tab+1:])
+			if !want[entryPath] {
+				continue
+			}
+			indexInfo.WriteString(mode)
+			indexInfo.WriteByte(' ')
+			indexInfo.WriteString(sha)
+			indexInfo.WriteByte('\t')
+			indexInfo.WriteString(entryPath)
+			indexInfo.WriteByte(0)
+		}
+	}
+
+	if indexInfo.Len() == 0 {
+		return nil
+	}
+	if _, err := s.runGitWithStdin(ctx, "", env, indexInfo.Bytes(), "--git-dir", s.bareDir, "update-index", "-z", "--index-info"); err != nil {
+		return fmt.Errorf("update-index --index-info: %w", err)
+	}
+	return nil
+}
+
+func probeHiddenPathCollision(attemptDir, relPath string) (bool, error) {
+	parts := strings.Split(relPath, "/")
+	cur := attemptDir
+	for i := 0; i < len(parts)-1; i++ {
+		cur = filepath.Join(cur, parts[i])
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false, nil
+			}
+			return false, fmt.Errorf("lstat parent %q for hidden path %q: %w", strings.Join(parts[:i+1], "/"), relPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return true, nil
+		}
+	}
+
+	full := filepath.Join(attemptDir, filepath.FromSlash(relPath))
+	_, err := os.Lstat(full)
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, fmt.Errorf("lstat hidden path %q: %w", relPath, err)
+}
+
+func normalizeUniquePaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *Store) commitTreeLocked(ctx context.Context, treeSHA string, parents []string, author, message string) (string, error) {

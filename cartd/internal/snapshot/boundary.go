@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 )
 
@@ -84,6 +85,84 @@ func (s *Store) VerifyBoundaries(ctx context.Context, baseTreeSHA, candidateTree
 		}
 	}
 	return rep, nil
+}
+
+// VerifyADRBoundaries enforces host-side ADR trust boundaries on changes under docs/adr/
+// purely against immutable Git trees in the private bare store (Specification Section 5.3).
+//
+// Rules:
+//   - Returns nil immediately if no change touches "docs/adr" or "docs/adr/...".
+//   - Reports a violation for every validation error in candidateTreeSHA under docs/adr/
+//     (malformed frontmatter, missing fields, unknown status, invalid filename, nested
+//     directories, symlinks, non-regular entries).
+//   - Permits changes to regular file docs/adr/README.md (subject to allow_write checked by VerifyBoundaries).
+//   - Forbids modifying or deleting any existing approved or implemented ADR in baseTreeSHA.
+//   - Forbids creating or promoting any ADR with status approved or implemented in candidateTreeSHA.
+//   - Permits creating, editing, or deleting a valid proposed ADR (when allow_write matches).
+func (s *Store) VerifyADRBoundaries(ctx context.Context, baseTreeSHA, candidateTreeSHA string, changes []Change) ([]string, error) {
+	var adrChanges []Change
+	for _, ch := range changes {
+		if ch.Path == adr.DefaultDir || strings.HasPrefix(ch.Path, adr.DefaultDir+"/") {
+			adrChanges = append(adrChanges, ch)
+		}
+	}
+	if len(adrChanges) == 0 {
+		return nil, nil
+	}
+	sort.Slice(adrChanges, func(i, j int) bool {
+		return adrChanges[i].Path < adrChanges[j].Path
+	})
+
+	baseEntries, err := s.ReadSubtreeEntries(ctx, baseTreeSHA, adr.DefaultDir)
+	if err != nil {
+		return nil, fmt.Errorf("read base %s entries: %w", adr.DefaultDir, err)
+	}
+	baseIdx, _ := adr.LoadFromEntries(baseEntries)
+
+	candEntries, err := s.ReadSubtreeEntries(ctx, candidateTreeSHA, adr.DefaultDir)
+	if err != nil {
+		return nil, fmt.Errorf("read candidate %s entries: %w", adr.DefaultDir, err)
+	}
+	candIdx, candValErrs := adr.LoadFromEntries(candEntries)
+
+	var violations []string
+	candValErrPaths := make(map[string]bool, len(candValErrs))
+	for _, ve := range candValErrs {
+		candValErrPaths[ve.Path] = true
+		violations = append(violations, fmt.Sprintf("ADR validation error: %s", ve.Error()))
+	}
+
+	for _, ch := range adrChanges {
+		if ch.Path == adr.ReadmePath {
+			if ch.Status != "D" && ch.NewMode != "" && ch.NewMode != "100644" && ch.NewMode != "100755" && !candValErrPaths[ch.Path] {
+				violations = append(violations, fmt.Sprintf("ADR boundary violation: %q must be a regular file (mode %s)", ch.Path, ch.NewMode))
+			}
+			continue
+		}
+
+		baseADR, inBase := baseIdx.ByPath(ch.Path)
+		candADR, inCand := candIdx.ByPath(ch.Path)
+
+		baseProtected := inBase && (baseADR.Status == adr.StatusApproved || baseADR.Status == adr.StatusImplemented)
+		if baseProtected {
+			if ch.Status == "D" {
+				violations = append(violations, fmt.Sprintf("ADR boundary violation: cannot delete existing %s ADR %q", baseADR.Status, ch.Path))
+			} else {
+				violations = append(violations, fmt.Sprintf("ADR boundary violation: cannot modify existing %s ADR %q", baseADR.Status, ch.Path))
+			}
+		}
+
+		candProtected := inCand && (candADR.Status == adr.StatusApproved || candADR.Status == adr.StatusImplemented)
+		if candProtected {
+			if !inBase {
+				violations = append(violations, fmt.Sprintf("ADR boundary violation: cannot create ADR %q with status %q (only %q is allowed)", ch.Path, candADR.Status, adr.StatusProposed))
+			} else if !baseProtected {
+				violations = append(violations, fmt.Sprintf("ADR boundary violation: cannot promote ADR %q from %q to %q", ch.Path, baseADR.Status, candADR.Status))
+			}
+		}
+	}
+
+	return violations, nil
 }
 
 func (s *Store) listTreeSymlinks(ctx context.Context, treeSHA string) (map[string]string, error) {
