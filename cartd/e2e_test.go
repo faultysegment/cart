@@ -21,6 +21,8 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"github.com/faultysegment/cart/cartd/internal/tui"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func runBin(t *testing.T, dir string, env []string, bin string, args ...string) string {
@@ -2115,4 +2117,808 @@ printf 'analysis ok: %s\n' "$spec_path"
 	if pCode2 != 0 || strings.TrimRight(porcelain2, "\r\n") != "A  "+stagedSpec {
 		t.Fatalf("expected staged spec to remain staged on disk, got code=%d porcelain=%q", pCode2, porcelain2)
 	}
+}
+
+func TestADRSupportEndToEnd(t *testing.T) {
+	// Build both pure-Go CGO_ENABLED=0 binaries once for all ADR end-to-end subtests.
+	binDir := t.TempDir()
+	cartdBin := filepath.Join(binDir, "cartd")
+	cartBin := filepath.Join(binDir, "cart")
+
+	buildEnv := []string{"CGO_ENABLED=0", "GOPROXY=off"}
+	runBin(t, ".", buildEnv, "go", "build", "-o", cartdBin, "./cmd/cartd")
+	runBin(t, ".", buildEnv, "go", "build", "-o", cartBin, "./cmd/cart")
+
+	writeFile := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	initGitRepo := func(t *testing.T, repoDir string) {
+		t.Helper()
+		runBin(t, repoDir, nil, "git", "init", "-b", "main")
+		runBin(t, repoDir, nil, "git", "config", "user.name", "Test User")
+		runBin(t, repoDir, nil, "git", "config", "user.email", "test@example.com")
+		runBin(t, repoDir, nil, "git", "add", "-A")
+		runBin(t, repoDir, nil, "git", "commit", "-m", "init")
+	}
+
+	startDaemon := func(t *testing.T, extraEnv ...string) (sockPath, stateDir, cfgPath string) {
+		t.Helper()
+		dTmp := t.TempDir()
+		stateDir = filepath.Join(dTmp, "state")
+		sockPath = filepath.Join(dTmp, "cartd.sock")
+		cfgPath = filepath.Join(dTmp, "config.json")
+
+		daemonCmd := exec.Command(cartdBin, "--socket", sockPath, "--state-dir", stateDir, "--config", cfgPath)
+		daemonCmd.Env = append(append(os.Environ(), "SHELL=/bin/sh"), extraEnv...)
+		if err := daemonCmd.Start(); err != nil {
+			t.Fatalf("start cartd: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = daemonCmd.Process.Signal(os.Interrupt)
+			_, _ = daemonCmd.Process.Wait()
+		})
+		waitForDaemonSocket(t, sockPath)
+		return sockPath, stateDir, cfgPath
+	}
+
+	t.Run("CLI_Smoke_And_Transitions", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "adr-cli-repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			implID       = "2026-12-10-use-embedded-nats"
+			implRel      = "docs/adr/" + implID + ".md"
+			propNoComID  = "2026-12-15-adopt-adr-cli"
+			propNoComRel = "docs/adr/" + propNoComID + ".md"
+			propComID    = "2026-12-16-zero-cgo-policy"
+			propComRel   = "docs/adr/" + propComID + ".md"
+		)
+
+		implContent := "---\ntitle: Use Embedded NATS JetStream\nstatus: implemented\ndate: 2026-12-10\nauthor: architect\n---\n\n# Use Embedded NATS JetStream\n\n## Decision\nBundle NATS JetStream inside cartd.\n"
+		propNoComContent := "---\ntitle: Adopt ADR CLI Commands\nstatus: proposed\ndate: 2026-12-15\nowner: platform\n---\n\n# Adopt ADR CLI Commands\n\n## Context\nOperators manage ADRs from the CLI.\n"
+		propComContent := "---\ntitle: Enforce Zero CGO Policy\nstatus: proposed\ndate: 2026-12-16\n---\n\n# Enforce Zero CGO Policy\n\n## Decision\nKeep all Go binaries CGO_ENABLED=0.\n"
+
+		writeFile(t, filepath.Join(repoDir, "README.md"), "base readme\n")
+		writeFile(t, filepath.Join(repoDir, "docs/adr/README.md"), "# ADRs\n\nGeneral ADR index.\n")
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(implRel)), implContent)
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(propNoComRel)), propNoComContent)
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(propComRel)), propComContent)
+		initGitRepo(t, repoDir)
+
+		sockPath, stateDir, cfgPath := startDaemon(t)
+		cliEnv := []string{
+			"CART_SOCKET=" + sockPath,
+			"CART_CONFIG=" + cfgPath,
+			"CART_STATE_DIR=" + stateDir,
+			"CART_DAEMON_BIN=" + cartdBin,
+		}
+
+		// 1. `cart adr validate`: exit 0 on valid docs/adr/, non-zero on invalid docs/adr/.
+		valOut, valErr, valCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "validate")
+		if valCode != 0 || !strings.Contains(valOut, "OK: 3 ADRs validated") {
+			t.Fatalf("expected valid `cart adr validate` exit 0 with 3 ADRs, code=%d\nstdout:\n%s\nstderr:\n%s", valCode, valOut, valErr)
+		}
+
+		badADRPath := filepath.Join(repoDir, "docs/adr/2026-12-17-broken.md")
+		writeFile(t, badADRPath, "---\ntitle: Broken ADR\nstatus: bogus\ndate: 2026-12-17\n---\n\nBody.\n")
+		badOut, badErr, badCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "validate")
+		if badCode == 0 || !strings.Contains(badErr, "docs/adr/2026-12-17-broken.md") {
+			t.Fatalf("expected invalid `cart adr validate` non-zero exit mentioning broken ADR, code=%d\nstdout:\n%s\nstderr:\n%s", badCode, badOut, badErr)
+		}
+		if err := os.Remove(badADRPath); err != nil {
+			t.Fatalf("remove broken ADR: %v", err)
+		}
+		if _, _, code := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "validate"); code != 0 {
+			t.Fatalf("expected `cart adr validate` to recover to exit 0 after removing broken ADR, got %d", code)
+		}
+
+		// 2. `cart adr list` (table, --json, and --status filter).
+		listTableOut, listTableErr, listTableCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "list")
+		if listTableCode != 0 {
+			t.Fatalf("`cart adr list` failed (code=%d): %s", listTableCode, listTableErr)
+		}
+		for _, want := range []string{"ID", "STATUS", "DATE", "TITLE", "PATH", implID, propNoComID, propComID, "implemented", "proposed"} {
+			if !strings.Contains(listTableOut, want) {
+				t.Fatalf("expected table output to contain %q, got:\n%s", want, listTableOut)
+			}
+		}
+		if strings.Contains(listTableOut, "README.md") {
+			t.Fatalf("expected docs/adr/README.md not to be listed as an ADR, got:\n%s", listTableOut)
+		}
+
+		listJSONOut, listJSONErr, listJSONCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "list", "--json")
+		if listJSONCode != 0 {
+			t.Fatalf("`cart adr list --json` failed (code=%d): %s", listJSONCode, listJSONErr)
+		}
+		var jsonRecords []struct {
+			ID            string `json:"id"`
+			Path          string `json:"path"`
+			Title         string `json:"title"`
+			Status        string `json:"status"`
+			Date          string `json:"date"`
+			ApprovedAt    string `json:"approved_at"`
+			ImplementedAt string `json:"implemented_at"`
+		}
+		if err := json.Unmarshal([]byte(listJSONOut), &jsonRecords); err != nil {
+			t.Fatalf("unmarshal `cart adr list --json`: %v\n%s", err, listJSONOut)
+		}
+		if len(jsonRecords) != 3 {
+			t.Fatalf("expected 3 JSON ADR records, got %d: %+v", len(jsonRecords), jsonRecords)
+		}
+		if jsonRecords[0].ID != implID || jsonRecords[0].Status != "implemented" || jsonRecords[0].Path != implRel {
+			t.Fatalf("unexpected first JSON ADR record: %+v", jsonRecords[0])
+		}
+		if jsonRecords[1].ID != propNoComID || jsonRecords[1].Status != "proposed" {
+			t.Fatalf("unexpected second JSON ADR record: %+v", jsonRecords[1])
+		}
+		if jsonRecords[2].ID != propComID || jsonRecords[2].Status != "proposed" {
+			t.Fatalf("unexpected third JSON ADR record: %+v", jsonRecords[2])
+		}
+
+		// 3. `cart adr show` (both canonical ID and repo-relative path).
+		showOut, showErr, showCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "show", implID)
+		if showCode != 0 || showOut != implContent {
+			t.Fatalf("`cart adr show %s` mismatch: code=%d stderr=%q\ngot:\n%q\nwant:\n%q", implID, showCode, showErr, showOut, implContent)
+		}
+		showByPathOut, showByPathErr, showByPathCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "show", propNoComRel)
+		if showByPathCode != 0 || showByPathOut != propNoComContent {
+			t.Fatalf("`cart adr show %s` mismatch: code=%d stderr=%q", propNoComRel, showByPathCode, showByPathErr)
+		}
+
+		// 4. `cart adr approve` without `--commit`: updates working tree, prints reminder, leaves HEAD unchanged.
+		headBeforeNoCom := runBin(t, repoDir, nil, "git", "rev-parse", "HEAD")
+		appNoComOut, appNoComErr, appNoComCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "approve", propNoComID)
+		if appNoComCode != 0 {
+			t.Fatalf("`cart adr approve` (no commit) failed (code=%d): stdout=%q stderr=%q", appNoComCode, appNoComOut, appNoComErr)
+		}
+		if !strings.Contains(appNoComOut, "approved") || !strings.Contains(appNoComOut, "--include-dirty") {
+			t.Fatalf("expected working-tree approval message with --include-dirty reminder, got:\n%s", appNoComOut)
+		}
+		if headAfterNoCom := runBin(t, repoDir, nil, "git", "rev-parse", "HEAD"); headAfterNoCom != headBeforeNoCom {
+			t.Fatalf("expected `cart adr approve` without --commit not to advance HEAD (before=%s after=%s)", headBeforeNoCom, headAfterNoCom)
+		}
+		updatedNoComRaw, err := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(propNoComRel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"status: approved", "approved_at:", "owner: platform", "Operators manage ADRs from the CLI."} {
+			if !strings.Contains(string(updatedNoComRaw), want) {
+				t.Fatalf("expected approved ADR to contain %q, got:\n%s", want, string(updatedNoComRaw))
+			}
+		}
+
+		// 5. `cart adr approve --commit`: commits ONLY target ADR, leaving unrelated staged and dirty files untouched.
+		writeFile(t, filepath.Join(repoDir, "staged-unrelated.txt"), "staged content\n")
+		runBin(t, repoDir, nil, "git", "add", "--", "staged-unrelated.txt")
+		writeFile(t, filepath.Join(repoDir, "README.md"), "dirty unstaged readme\n")
+
+		appComOut, appComErr, appComCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "approve", "--commit", propComID)
+		if appComCode != 0 {
+			t.Fatalf("`cart adr approve --commit` failed (code=%d): stdout=%q stderr=%q", appComCode, appComOut, appComErr)
+		}
+		if !strings.Contains(appComOut, "committed") || strings.Contains(appComOut, "--include-dirty") {
+			t.Fatalf("unexpected `cart adr approve --commit` output:\n%s", appComOut)
+		}
+		if subj := runBin(t, repoDir, nil, "git", "show", "-s", "--format=%s", "HEAD"); subj != "adr: approve "+propComID {
+			t.Fatalf("unexpected approve commit subject: %q", subj)
+		}
+		if committedFiles := runBin(t, repoDir, nil, "git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"); committedFiles != propComRel {
+			t.Fatalf("expected single-file approve commit touching ONLY %q, got:\n%s", propComRel, committedFiles)
+		}
+		if staged := runBin(t, repoDir, nil, "git", "diff", "--cached", "--name-only"); staged != "staged-unrelated.txt" {
+			t.Fatalf("expected staged-unrelated.txt to remain staged untouched, got:\n%s", staged)
+		}
+		dirtyFiles := runBin(t, repoDir, nil, "git", "diff", "--name-only")
+		for _, wantDirty := range []string{"README.md", propNoComRel} {
+			if !strings.Contains(dirtyFiles, wantDirty) {
+				t.Fatalf("expected %q to remain dirty in working tree, got:\n%s", wantDirty, dirtyFiles)
+			}
+		}
+		if st := runBin(t, repoDir, nil, "git", "status", "--porcelain=v1", "--", propComRel); st != "" {
+			t.Fatalf("expected %q to be clean after --commit, got %q", propComRel, st)
+		}
+
+		// 6. `cart adr implement` without `--commit` and with `--commit`.
+		headBeforeImplNoCom := runBin(t, repoDir, nil, "git", "rev-parse", "HEAD")
+		impNoComOut, impNoComErr, impNoComCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "implement", propNoComID)
+		if impNoComCode != 0 {
+			t.Fatalf("`cart adr implement` (no commit) failed (code=%d): stdout=%q stderr=%q", impNoComCode, impNoComOut, impNoComErr)
+		}
+		if !strings.Contains(impNoComOut, "implemented") || !strings.Contains(impNoComOut, "--include-dirty") {
+			t.Fatalf("expected working-tree implement message with --include-dirty reminder, got:\n%s", impNoComOut)
+		}
+		if headAfterImplNoCom := runBin(t, repoDir, nil, "git", "rev-parse", "HEAD"); headAfterImplNoCom != headBeforeImplNoCom {
+			t.Fatalf("expected `cart adr implement` without --commit not to advance HEAD")
+		}
+		impListOut, impListErr, impListCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "list", "--status", "implemented", "--json")
+		if impListCode != 0 {
+			t.Fatalf("`cart adr list --status implemented --json` failed: %s", impListErr)
+		}
+		if !strings.Contains(impListOut, propNoComID) || !strings.Contains(impListOut, `"implemented_at"`) {
+			t.Fatalf("expected %s to appear as implemented with implemented_at, got:\n%s", propNoComID, impListOut)
+		}
+
+		impComOut, impComErr, impComCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "adr", "implement", "--commit", propComID)
+		if impComCode != 0 {
+			t.Fatalf("`cart adr implement --commit` failed (code=%d): stdout=%q stderr=%q", impComCode, impComOut, impComErr)
+		}
+		if !strings.Contains(impComOut, "committed") || strings.Contains(impComOut, "--include-dirty") {
+			t.Fatalf("unexpected `cart adr implement --commit` output:\n%s", impComOut)
+		}
+		if subj := runBin(t, repoDir, nil, "git", "show", "-s", "--format=%s", "HEAD"); subj != "adr: implement "+propComID {
+			t.Fatalf("unexpected implement commit subject: %q", subj)
+		}
+		if committedFiles := runBin(t, repoDir, nil, "git", "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"); committedFiles != propComRel {
+			t.Fatalf("expected single-file implement commit touching ONLY %q, got:\n%s", propComRel, committedFiles)
+		}
+		if staged := runBin(t, repoDir, nil, "git", "diff", "--cached", "--name-only"); staged != "staged-unrelated.txt" {
+			t.Fatalf("expected staged-unrelated.txt to remain staged after implement --commit, got:\n%s", staged)
+		}
+		if dirtyAfter := runBin(t, repoDir, nil, "git", "diff", "--name-only"); !strings.Contains(dirtyAfter, "README.md") {
+			t.Fatalf("expected README.md to remain dirty after implement --commit, got:\n%s", dirtyAfter)
+		}
+
+		// 7. `cart eval` on a plan using `adrs=[...]` (normalizes paths, deduplicates, sorts).
+		planFile := filepath.Join(tmp, "adr-eval.star")
+		planSrc := `
+def plan(root):
+    return node(
+        id = "adr-step",
+        base = root,
+        goal = "implement with selected ADRs",
+        inputs = ["README.md"],
+        allow_write = ["README.md"],
+        adrs = ["` + propComRel + `", "` + propNoComID + `", "` + propNoComID + `"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+`
+		writeFile(t, planFile, planSrc)
+		evalOut, evalErr, evalCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "eval", planFile)
+		if evalCode != 0 {
+			t.Fatalf("`cart eval` failed (code=%d): %s", evalCode, evalErr)
+		}
+		wantADRsPreview := "adrs=[" + propNoComID + " " + propComID + "]"
+		if !strings.Contains(evalOut, "Graph Digest:") || !strings.Contains(evalOut, wantADRsPreview) {
+			t.Fatalf("expected `cart eval` preview to contain %q, got:\n%s", wantADRsPreview, evalOut)
+		}
+	})
+
+	t.Run("LiveDaemon_WorktreeHiding_Preservation_And_Boundaries", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "adr-workflow-repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			implID       = "2026-12-10-embedded-nats"
+			implRel      = "docs/adr/" + implID + ".md"
+			selAppID     = "2026-12-11-selected-cache"
+			selAppRel    = "docs/adr/" + selAppID + ".md"
+			unselAppID   = "2026-12-12-unselected-ui"
+			unselAppRel  = "docs/adr/" + unselAppID + ".md"
+			proposedID   = "2026-12-13-proposed-draft"
+			proposedRel  = "docs/adr/" + proposedID + ".md"
+			adrReadmeRel = "docs/adr/README.md"
+		)
+
+		implContent := "---\ntitle: Use Embedded NATS\nstatus: implemented\ndate: 2026-12-10\n---\n\n# Use Embedded NATS\n\nImplemented architecture.\n"
+		selAppContent := "---\ntitle: Selected Cache Design\nstatus: approved\ndate: 2026-12-11\n---\n\n# Selected Cache Design\n\nApproved for this task.\n"
+		unselAppContent := "---\ntitle: Unselected UI Direction\nstatus: approved\ndate: 2026-12-12\n---\n\n# Unselected UI Direction\n\nUNSELECTED_SECRET_BYTES_12345\n"
+		proposedContent := "---\ntitle: Proposed Draft Decision\nstatus: proposed\ndate: 2026-12-13\n---\n\n# Proposed Draft Decision\n\nPROPOSED_SECRET_BYTES_67890\n"
+		readmeADRContent := "# Architecture Decision Records\n\nIndex file always visible.\n"
+
+		writeFile(t, filepath.Join(repoDir, "README.md"), "initial\n")
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(adrReadmeRel)), readmeADRContent)
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(implRel)), implContent)
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(selAppRel)), selAppContent)
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(unselAppRel)), unselAppContent)
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(proposedRel)), proposedContent)
+		initGitRepo(t, repoDir)
+
+		capturedPromptFile := filepath.Join(tmp, "captured-exec-prompt.txt")
+		mockExecScript := `
+set -eu
+prompt="$1"
+if printf '%s' "$prompt" | grep -q "Node: verify-adr-visibility"; then
+  printf '%s' "$prompt" > "` + capturedPromptFile + `"
+  test -f "` + adrReadmeRel + `"
+  test -f "` + implRel + `"
+  test -f "` + selAppRel + `"
+  test ! -e "` + unselAppRel + `"
+  test ! -e "` + proposedRel + `"
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "expected clean git status in filtered worktree" >&2
+    git status --porcelain >&2
+    exit 1
+  fi
+  if git ls-files docs/adr | grep -Eq '(` + unselAppID + `|` + proposedID + `)'; then
+    echo "hidden ADR leaked into git index" >&2
+    exit 1
+  fi
+  echo "adr-visibility-ok" >> README.md
+elif printf '%s' "$prompt" | grep -q "Node: rogue-approved"; then
+  cat <<'EOF' > docs/adr/2026-12-18-rogue-approved.md
+---
+title: Rogue Approved ADR
+status: approved
+date: 2026-12-18
+---
+
+# Rogue Approved ADR
+
+Executor attempted to self-approve an ADR.
+EOF
+elif printf '%s' "$prompt" | grep -q "Node: rogue-implemented"; then
+  cat <<'EOF' > docs/adr/2026-12-18-rogue-implemented.md
+---
+title: Rogue Implemented ADR
+status: implemented
+date: 2026-12-18
+---
+
+# Rogue Implemented ADR
+
+Executor attempted to self-mark an ADR as implemented.
+EOF
+else
+  echo "unexpected mock prompt: $prompt" >&2
+  exit 1
+fi
+`
+		sockPath, stateDir, cfgPath := startDaemon(t, "CART_MOCK_CMD="+mockExecScript)
+		cliEnv := []string{
+			"CART_SOCKET=" + sockPath,
+			"CART_CONFIG=" + cfgPath,
+			"CART_STATE_DIR=" + stateDir,
+			"CART_DAEMON_BIN=" + cartdBin,
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		client, conn, err := rpc.DialUnix(ctx, sockPath)
+		if err != nil {
+			t.Fatalf("DialUnix: %v", err)
+		}
+		defer conn.Close()
+
+		// 1. Hard worktree hiding + structured ADR index + transparent preservation + complete Oracle tree.
+		visibilityPlanFile := filepath.Join(tmp, "visibility.star")
+		visibilityPlanSrc := `
+def plan(root):
+    return node(
+        id = "verify-adr-visibility",
+        base = root,
+        goal = "verify ADR worktree filtering and preservation",
+        inputs = ["README.md"],
+        allow_write = ["README.md"],
+        adrs = ["` + selAppID + `"],
+        executor = "mock",
+        oracle = cmd("grep -q 'adr-visibility-ok' README.md && test -f ` + adrReadmeRel + ` && test -f ` + implRel + ` && test -f ` + selAppRel + ` && grep -q 'UNSELECTED_SECRET_BYTES_12345' ` + unselAppRel + ` && grep -q 'PROPOSED_SECRET_BYTES_67890' ` + proposedRel + `"),
+        retries = 0,
+    )
+`
+		writeFile(t, visibilityPlanFile, visibilityPlanSrc)
+
+		runOut, runErr, runCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "run", "--approve", visibilityPlanFile)
+		if runCode != 0 {
+			t.Fatalf("`cart run --approve` visibility plan failed (code=%d)\nstdout:\n%s\nstderr:\n%s", runCode, runOut, runErr)
+		}
+		var visRunID string
+		for _, line := range strings.Split(runOut, "\n") {
+			if strings.HasPrefix(line, "run_id=") {
+				visRunID = strings.TrimSpace(strings.TrimPrefix(line, "run_id="))
+			}
+		}
+		if visRunID == "" {
+			t.Fatalf("could not parse run_id from:\n%s", runOut)
+		}
+
+		var finalBranch string
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			r, gerr := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: visRunID})
+			if gerr == nil && r.GetSummary().GetStatus() == cartv1.RunStatus_RUN_STATUS_COMPLETED {
+				finalBranch = r.GetSummary().GetFinalBranch()
+				break
+			}
+			if gerr == nil && (r.GetSummary().GetStatus() == cartv1.RunStatus_RUN_STATUS_PAUSED || r.GetSummary().GetStatus() == cartv1.RunStatus_RUN_STATUS_FAILED) {
+				t.Fatalf("visibility run unexpectedly stopped/paused: %+v", r)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if finalBranch == "" {
+			r, _ := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: visRunID})
+			t.Fatalf("visibility run %q did not complete; last state=%+v", visRunID, r)
+		}
+
+		// Verify managed prompt contained the structured ADR index and omitted hidden ADRs.
+		promptBytes, err := os.ReadFile(capturedPromptFile)
+		if err != nil {
+			t.Fatalf("read captured executor prompt: %v", err)
+		}
+		promptText := string(promptBytes)
+		for _, want := range []string{
+			"Implemented ADRs (binding architecture — read before making changes):",
+			"- " + implID + " [implemented] — Use Embedded NATS (" + implRel + ")",
+			"Selected Approved ADRs (approved, not yet implemented — relevant to this task):",
+			"- " + selAppID + " [approved] — Selected Cache Design (" + selAppRel + ")",
+		} {
+			if !strings.Contains(promptText, want) {
+				t.Fatalf("expected managed prompt to contain %q, got:\n%s", want, promptText)
+			}
+		}
+		for _, forbidden := range []string{unselAppID, proposedID, "UNSELECTED_SECRET_BYTES_12345", "PROPOSED_SECRET_BYTES_67890"} {
+			if strings.Contains(promptText, forbidden) {
+				t.Fatalf("expected managed prompt NOT to contain hidden ADR %q, got:\n%s", forbidden, promptText)
+			}
+		}
+
+		// Verify accepted snapshot preserves hidden ADRs byte-for-byte alongside the accepted edit.
+		gitShowExact := func(refPath string) string {
+			t.Helper()
+			out, stderr, code := runBinSeparate(t, repoDir, nil, "git", "show", refPath)
+			if code != 0 {
+				t.Fatalf("git show %s failed (code=%d): %s", refPath, code, stderr)
+			}
+			return out
+		}
+		if got := gitShowExact(finalBranch + ":" + unselAppRel); got != unselAppContent {
+			t.Fatalf("unselected approved ADR not preserved byte-for-byte in accepted snapshot:\ngot:  %q\nwant: %q", got, unselAppContent)
+		}
+		if got := gitShowExact(finalBranch + ":" + proposedRel); got != proposedContent {
+			t.Fatalf("proposed ADR not preserved byte-for-byte in accepted snapshot:\ngot:  %q\nwant: %q", got, proposedContent)
+		}
+		if got := gitShowExact(finalBranch + ":" + implRel); got != implContent {
+			t.Fatalf("implemented ADR not preserved byte-for-byte in accepted snapshot:\ngot:  %q\nwant: %q", got, implContent)
+		}
+		if got := gitShowExact(finalBranch + ":" + selAppRel); got != selAppContent {
+			t.Fatalf("selected approved ADR not preserved byte-for-byte in accepted snapshot:\ngot:  %q\nwant: %q", got, selAppContent)
+		}
+		if got := gitShowExact(finalBranch + ":README.md"); !strings.Contains(got, "adr-visibility-ok") {
+			t.Fatalf("accepted snapshot missing executor edit in README.md: %q", got)
+		}
+
+		// 2. Fail-fast rejection at StartRun when a plan references a proposed ADR.
+		runsBefore, err := client.ListRuns(ctx, &cartv1.ListRunsRequest{})
+		if err != nil {
+			t.Fatalf("ListRuns before proposed rejection: %v", err)
+		}
+		proposedPlanFile := filepath.Join(tmp, "proposed-ref.star")
+		proposedPlanSrc := `
+def plan(root):
+    return node(
+        id = "uses-proposed",
+        base = root,
+        goal = "should fail fast before run creation",
+        inputs = ["README.md"],
+        allow_write = ["README.md"],
+        adrs = ["` + proposedID + `"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+`
+		writeFile(t, proposedPlanFile, proposedPlanSrc)
+
+		_, startErr := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+			RepoDir:  repoDir,
+			Filename: "proposed-ref.star",
+			Source:   []byte(proposedPlanSrc),
+		})
+		if startErr == nil {
+			t.Fatal("expected ApproveAndStartRun to fail fast when plan references a proposed ADR")
+		}
+		if status.Code(startErr) != codes.FailedPrecondition {
+			t.Fatalf("expected FailedPrecondition for proposed ADR in StartRun, got %v: %v", status.Code(startErr), startErr)
+		}
+		if !strings.Contains(startErr.Error(), proposedID) || !strings.Contains(strings.ToLower(startErr.Error()), "proposed") {
+			t.Fatalf("expected StartRun error to mention %q and proposed, got: %v", proposedID, startErr)
+		}
+
+		cliFailOut, cliFailErr, cliFailCode := runBinSeparate(t, repoDir, cliEnv, cartBin, "run", "--approve", proposedPlanFile)
+		if cliFailCode == 0 || !strings.Contains(strings.ToLower(cliFailErr), "proposed") {
+			t.Fatalf("expected CLI `cart run --approve` to reject proposed ADR, code=%d\nstdout:\n%s\nstderr:\n%s", cliFailCode, cliFailOut, cliFailErr)
+		}
+
+		runsAfter, err := client.ListRuns(ctx, &cartv1.ListRunsRequest{})
+		if err != nil {
+			t.Fatalf("ListRuns after proposed rejection: %v", err)
+		}
+		if len(runsAfter.GetRuns()) != len(runsBefore.GetRuns()) {
+			t.Fatalf("expected no run to be persisted on fail-fast rejection: before=%d after=%d", len(runsBefore.GetRuns()), len(runsAfter.GetRuns()))
+		}
+
+		// 3. Host-side trust boundary rejection if untrusted executor creates an approved or implemented ADR.
+		for _, tc := range []struct {
+			nodeID     string
+			wantStatus string
+		}{
+			{nodeID: "rogue-approved", wantStatus: "approved"},
+			{nodeID: "rogue-implemented", wantStatus: "implemented"},
+		} {
+			rogueSrc := `
+def plan(root):
+    return node(
+        id = "` + tc.nodeID + `",
+        base = root,
+        goal = "attempt forbidden ADR creation",
+        inputs = ["README.md"],
+        allow_write = ["docs/adr/**"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+`
+			resp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+				RepoDir:  repoDir,
+				Filename: tc.nodeID + ".star",
+				Source:   []byte(rogueSrc),
+			})
+			if err != nil {
+				t.Fatalf("ApproveAndStartRun(%s): %v", tc.nodeID, err)
+			}
+			rogueRunID := resp.GetRunId()
+
+			var pausedResp *cartv1.GetRunResponse
+			pauseDeadline := time.Now().Add(15 * time.Second)
+			for time.Now().Before(pauseDeadline) {
+				r, gerr := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: rogueRunID})
+				if gerr == nil && len(r.GetNodes()) == 1 {
+					st := r.GetNodes()[0].GetStatus()
+					if st == cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED {
+						pausedResp = r
+						break
+					}
+					if st == cartv1.NodeStatus_NODE_STATUS_PASSED {
+						t.Fatalf("node %s unexpectedly passed host-side ADR trust boundary!", tc.nodeID)
+					}
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if pausedResp == nil {
+				r, _ := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: rogueRunID})
+				t.Fatalf("node %s did not pause on ADR boundary violation; last state=%+v", tc.nodeID, r)
+			}
+			if pausedResp.GetSummary().GetStatus() != cartv1.RunStatus_RUN_STATUS_PAUSED {
+				t.Fatalf("expected run %s to be RUN_STATUS_PAUSED, got %v", rogueRunID, pausedResp.GetSummary().GetStatus())
+			}
+			lastErr := pausedResp.GetNodes()[0].GetLastError()
+			if !strings.Contains(lastErr, "ADR boundary violation") || !strings.Contains(lastErr, tc.wantStatus) {
+				t.Fatalf("expected LastError for %s to report ADR boundary violation for %q, got:\n%s", tc.nodeID, tc.wantStatus, lastErr)
+			}
+			if branch := pausedResp.GetNodes()[0].GetExportedBranch(); branch != "" {
+				t.Fatalf("expected rejected node %s not to export a branch, got %q", tc.nodeID, branch)
+			}
+			// Verify via `cart logs --jsonl` that boundary check failed and oracle never executed.
+			jsonlOut := runBin(t, repoDir, cliEnv, cartBin, "logs", "--jsonl", rogueRunID)
+			if !strings.Contains(jsonlOut, `"type":"BoundaryChecked"`) {
+				t.Fatalf("expected BoundaryChecked event in logs for %s:\n%s", tc.nodeID, jsonlOut)
+			}
+			if strings.Contains(jsonlOut, `"type":"OracleChecked"`) {
+				t.Fatalf("expected OracleChecked NOT to fire after host-side ADR boundary rejection for %s:\n%s", tc.nodeID, jsonlOut)
+			}
+		}
+	})
+
+	t.Run("GRPC_StartPTY_ADRPropose_And_AccessControl", func(t *testing.T) {
+		tmp := t.TempDir()
+		repoDir := filepath.Join(tmp, "adr-grpc-repo")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		const (
+			implID      = "2026-12-10-embedded-nats"
+			implRel     = "docs/adr/" + implID + ".md"
+			selAppID    = "2026-12-11-selected-cache"
+			selAppRel   = "docs/adr/" + selAppID + ".md"
+			unselAppID  = "2026-12-12-unselected-ui"
+			unselAppRel = "docs/adr/" + unselAppID + ".md"
+			proposedID  = "2026-12-13-proposed-draft"
+			proposedRel = "docs/adr/" + proposedID + ".md"
+			newPropID   = "2026-12-18-transport-framing"
+			newPropRel  = "docs/adr/" + newPropID + ".md"
+		)
+
+		writeFile(t, filepath.Join(repoDir, "README.md"), "grpc repo\n")
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(implRel)), "---\ntitle: Use Embedded NATS\nstatus: implemented\ndate: 2026-12-10\n---\n\n# Use Embedded NATS\n\nImplemented.\n")
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(selAppRel)), "---\ntitle: Selected Cache Design\nstatus: approved\ndate: 2026-12-11\n---\n\n# Selected Cache Design\n\nApproved.\n")
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(unselAppRel)), "---\ntitle: Unselected UI Direction\nstatus: approved\ndate: 2026-12-12\n---\n\n# Unselected UI Direction\n\nApproved but unselected.\n")
+		writeFile(t, filepath.Join(repoDir, filepath.FromSlash(proposedRel)), "---\ntitle: Proposed Draft Decision\nstatus: proposed\ndate: 2026-12-13\n---\n\n# Proposed Draft Decision\n\nStill proposed.\n")
+		initGitRepo(t, repoDir)
+
+		proposePromptFile := filepath.Join(tmp, "propose-prompt.txt")
+		mockPlanScript := `
+set -eu
+prompt="$1"
+printf '%s' "$prompt" > "` + proposePromptFile + `"
+mkdir -p docs/adr
+cat <<'EOF' > "` + newPropRel + `"
+---
+title: Transport Framing Contract
+status: proposed
+date: 2026-12-18
+---
+
+# Transport Framing Contract
+
+## Context
+Need deterministic framing for control messages.
+
+## Decision
+Use length-prefixed Protobuf messages over gRPC.
+
+## Consequences
+Strict schema evolution.
+
+## Alternatives Considered
+Raw newline-delimited JSON.
+EOF
+printf 'adr propose ok\n'
+`
+		sockPath, _, _ := startDaemon(t, "CART_MOCK_PLAN_CMD="+mockPlanScript)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		client, conn, err := rpc.DialUnix(ctx, sockPath)
+		if err != nil {
+			t.Fatalf("DialUnix: %v", err)
+		}
+		defer conn.Close()
+
+		// 1. Live gRPC ValidateADRs, ListADRs, GetADR, and TransitionADR precondition checks.
+		valResp, err := client.ValidateADRs(ctx, &cartv1.ValidateADRsRequest{RepoDir: repoDir})
+		if err != nil || !valResp.GetValid() || len(valResp.GetAdrs()) != 4 || len(valResp.GetErrors()) != 0 {
+			t.Fatalf("ValidateADRs: resp=%+v err=%v", valResp, err)
+		}
+		listResp, err := client.ListADRs(ctx, &cartv1.ListADRsRequest{
+			RepoDir:      repoDir,
+			StatusFilter: cartv1.ADRStatus_ADR_STATUS_APPROVED,
+		})
+		if err != nil || len(listResp.GetAdrs()) != 2 {
+			t.Fatalf("ListADRs(APPROVED): resp=%+v err=%v", listResp, err)
+		}
+		getResp, err := client.GetADR(ctx, &cartv1.GetADRRequest{RepoDir: repoDir, Id: selAppID})
+		if err != nil || getResp.GetInfo().GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED || !strings.Contains(getResp.GetContent(), "Selected Cache Design") {
+			t.Fatalf("GetADR(%s): resp=%+v err=%v", selAppID, getResp, err)
+		}
+		if _, err := client.TransitionADR(ctx, &cartv1.TransitionADRRequest{
+			RepoDir:      repoDir,
+			Id:           proposedID,
+			TargetStatus: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED,
+		}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("expected FailedPrecondition for proposed->implemented transition, got %v (%v)", status.Code(err), err)
+		}
+
+		// 2. StartPTY(PTY_KIND_ADR_PROPOSE) with valid approved adr_ids and explicit adr_path.
+		sessResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:    cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+			Harness: "mock",
+			RepoDir: repoDir,
+			Rows:    24,
+			Cols:    80,
+			Prompt:  "propose transport framing contract",
+			AdrIds:  []string{selAppID},
+			AdrPath: newPropRel,
+		})
+		if err != nil {
+			t.Fatalf("StartPTY(PTY_KIND_ADR_PROPOSE): %v", err)
+		}
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = wPipe.Close()
+		defer rPipe.Close()
+		var ptyOut bytes.Buffer
+		exitCode, err := rpc.AttachPTYInteractive(ctx, client, sessResp.GetSessionId(), rPipe, &ptyOut)
+		if err != nil || exitCode != 0 || !strings.Contains(ptyOut.String(), "adr propose ok") {
+			t.Fatalf("AttachPTYInteractive(PTY_KIND_ADR_PROPOSE): code=%d err=%v out=%q", exitCode, err, ptyOut.String())
+		}
+
+		proposePromptRaw, err := os.ReadFile(proposePromptFile)
+		if err != nil {
+			t.Fatalf("read captured propose prompt: %v", err)
+		}
+		proposePrompt := string(proposePromptRaw)
+		for _, want := range []string{
+			newPropRel,
+			"propose transport framing contract",
+			"status: proposed",
+			"Implemented ADRs (binding architecture — read before making changes):",
+			"- " + implID + " [implemented] — Use Embedded NATS (" + implRel + ")",
+			"Selected Approved ADRs (approved, not yet implemented — relevant to this task):",
+			"- " + selAppID + " [approved] — Selected Cache Design (" + selAppRel + ")",
+		} {
+			if !strings.Contains(proposePrompt, want) {
+				t.Fatalf("expected ADR propose prompt to contain %q, got:\n%s", want, proposePrompt)
+			}
+		}
+		for _, forbidden := range []string{unselAppID, proposedID} {
+			if strings.Contains(proposePrompt, forbidden) {
+				t.Fatalf("expected ADR propose prompt NOT to include %q, got:\n%s", forbidden, proposePrompt)
+			}
+		}
+
+		// Verify newly proposed ADR is valid and has PROPOSED status via gRPC.
+		valAfter, err := client.ValidateADRs(ctx, &cartv1.ValidateADRsRequest{RepoDir: repoDir})
+		if err != nil || !valAfter.GetValid() || len(valAfter.GetAdrs()) != 5 {
+			t.Fatalf("ValidateADRs after propose: resp=%+v err=%v", valAfter, err)
+		}
+		getNew, err := client.GetADR(ctx, &cartv1.GetADRRequest{RepoDir: repoDir, Id: newPropID})
+		if err != nil || getNew.GetInfo().GetStatus() != cartv1.ADRStatus_ADR_STATUS_PROPOSED {
+			t.Fatalf("GetADR(%s): resp=%+v err=%v", newPropID, getNew, err)
+		}
+
+		// 3. StartPTY(PTY_KIND_ADR_PROPOSE) rejects invalid adr_path.
+		if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:    cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+			Harness: "mock",
+			RepoDir: repoDir,
+			Rows:    24,
+			Cols:    80,
+			AdrPath: "../escape.md",
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("expected InvalidArgument for invalid adr_path, got %v (%v)", status.Code(err), err)
+		}
+
+		// 4. StartPTY with adr_ids referencing a proposed ADR is rejected across ADR_PROPOSE, ANALYSIS, and PLANNING.
+		for _, kind := range []cartv1.PTYKind{
+			cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+			cartv1.PTYKind_PTY_KIND_ANALYSIS,
+			cartv1.PTYKind_PTY_KIND_PLANNING,
+		} {
+			_, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+				Kind:    kind,
+				Harness: "mock",
+				RepoDir: repoDir,
+				Rows:    24,
+				Cols:    80,
+				Prompt:  "should reject proposed adr",
+				AdrIds:  []string{proposedID},
+			})
+			if err == nil {
+				t.Fatalf("expected StartPTY(%v) to reject proposed ADR %q", kind, proposedID)
+			}
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("expected FailedPrecondition for StartPTY(%v) with proposed ADR, got %v: %v", kind, status.Code(err), err)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "proposed") {
+				t.Fatalf("expected StartPTY(%v) error to mention proposed, got: %v", kind, err)
+			}
+		}
+
+		// 5. TransitionADR via gRPC without commit (proposed -> approved) and with commit (approved -> implemented).
+		appResp, err := client.TransitionADR(ctx, &cartv1.TransitionADRRequest{
+			RepoDir:      repoDir,
+			Id:           newPropID,
+			TargetStatus: cartv1.ADRStatus_ADR_STATUS_APPROVED,
+			Commit:       false,
+		})
+		if err != nil || appResp.GetCommitted() || appResp.GetInfo().GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED || appResp.GetInfo().GetApprovedAt() == "" {
+			t.Fatalf("TransitionADR(APPROVED, commit=false): resp=%+v err=%v", appResp, err)
+		}
+		impResp, err := client.TransitionADR(ctx, &cartv1.TransitionADRRequest{
+			RepoDir:      repoDir,
+			Id:           newPropID,
+			TargetStatus: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED,
+			Commit:       true,
+		})
+		if err != nil || !impResp.GetCommitted() || impResp.GetCommitSha() == "" || impResp.GetInfo().GetStatus() != cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED || impResp.GetInfo().GetImplementedAt() == "" {
+			t.Fatalf("TransitionADR(IMPLEMENTED, commit=true): resp=%+v err=%v", impResp, err)
+		}
+	})
 }
