@@ -3,6 +3,7 @@ package rpc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/engine"
 	"github.com/faultysegment/cart/cartd/internal/plan"
@@ -417,6 +419,10 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
 
 	case cartv1.PTYKind_PTY_KIND_ANALYSIS:
+		adrSection, _, err := resolvePTYADRs(req.GetRepoDir(), req.GetAdrIds())
+		if err != nil {
+			return nil, err
+		}
 		shell := os.Getenv("SHELL")
 		if shell == "" {
 			shell = "/bin/sh"
@@ -439,7 +445,7 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			if specPath == "" {
 				specPath = plan.GenerateSpecPath(req.GetRepoDir(), req.GetPrompt(), time.Now())
 			}
-			analysisPrompt := plan.BuildAnalysisPrompt(specPath, req.GetPrompt())
+			analysisPrompt := plan.BuildAnalysisPromptWithADRs(specPath, req.GetPrompt(), adrSection)
 			cmd = adapter.PlanCommand(bin, analysisPrompt)
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
@@ -457,6 +463,10 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
 
 	case cartv1.PTYKind_PTY_KIND_PLANNING:
+		adrSection, selectedApprovedIDs, err := resolvePTYADRs(req.GetRepoDir(), req.GetAdrIds())
+		if err != nil {
+			return nil, err
+		}
 		shell := os.Getenv("SHELL")
 		if shell == "" {
 			shell = "/bin/sh"
@@ -480,11 +490,60 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			for _, h := range harnesses {
 				names = append(names, h.Name)
 			}
-			plannerPrompt := plan.BuildPlannerPromptWithSpec(req.GetPlanPath(), req.GetPrompt(), req.GetSpecPath(), names)
+			plannerPrompt := plan.BuildPlannerPromptWithSpecAndADRs(req.GetPlanPath(), req.GetPrompt(), req.GetSpecPath(), adrSection, selectedApprovedIDs, names)
 			cmd = adapter.PlanCommand(bin, plannerPrompt)
 		}
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
 			Kind:    ptymgr.KindPlanning,
+			Command: cmd,
+			Dir:     req.GetRepoDir(),
+			Env:     append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color"),
+			Rows:    rows,
+			Cols:    cols,
+			Harness: req.GetHarness(),
+		})
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+		return &cartv1.StartPTYResponse{SessionId: sessID}, nil
+
+	case cartv1.PTYKind_PTY_KIND_ADR_PROPOSE:
+		adrPath := strings.TrimSpace(req.GetAdrPath())
+		if adrPath != "" {
+			if _, err := adr.ValidatePath(adrPath); err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "invalid adr_path: %v", err)
+			}
+		}
+		adrSection, _, err := resolvePTYADRs(req.GetRepoDir(), req.GetAdrIds())
+		if err != nil {
+			return nil, err
+		}
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/bin/sh"
+		}
+		cmd := []string{shell}
+		var envAllow []string
+		if req.GetHarness() != "" {
+			adapter, err := s.deps.Registry.Get(req.GetHarness())
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+			}
+			bin := req.GetHarness()
+			if hcfg, ok := s.deps.Config.HarnessSnapshot(req.GetHarness()); ok {
+				if hcfg.Binary != "" {
+					bin = hcfg.Binary
+				}
+				envAllow = hcfg.EnvAllowlist
+			}
+			if adrPath == "" {
+				adrPath = adr.GeneratePath(req.GetRepoDir(), req.GetPrompt(), time.Now())
+			}
+			proposePrompt := plan.BuildADRProposePrompt(adrPath, req.GetPrompt(), adrSection)
+			cmd = adapter.PlanCommand(bin, proposePrompt)
+		}
+		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
+			Kind:    ptymgr.KindADRPropose,
 			Command: cmd,
 			Dir:     req.GetRepoDir(),
 			Env:     append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color"),
@@ -611,6 +670,161 @@ func (s *Server) CleanRun(ctx context.Context, req *cartv1.CleanRunRequest) (*ca
 	return &cartv1.CleanRunResponse{Cleaned: true}, nil
 }
 
+func (s *Server) ListADRs(_ context.Context, req *cartv1.ListADRsRequest) (*cartv1.ListADRsResponse, error) {
+	if strings.TrimSpace(req.GetRepoDir()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "repo_dir is required")
+	}
+	var (
+		filterStatus adr.Status
+		hasFilter    bool
+	)
+	if req.GetStatusFilter() != cartv1.ADRStatus_ADR_STATUS_UNSPECIFIED {
+		st, ok := adrStatusFromProto(req.GetStatusFilter())
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "unsupported status_filter %v", req.GetStatusFilter())
+		}
+		filterStatus = st
+		hasFilter = true
+	}
+
+	idx, valErrs, err := adr.LoadDir(req.GetRepoDir())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+
+	var matched []adr.ADR
+	if hasFilter {
+		matched = idx.ByStatus(filterStatus)
+	} else {
+		matched = idx.ADRs
+	}
+	adrs := make([]*cartv1.ADRInfo, 0, len(matched))
+	for _, a := range matched {
+		adrs = append(adrs, adrToProto(a))
+	}
+	return &cartv1.ListADRsResponse{
+		Adrs:             adrs,
+		ValidationErrors: adrValidationErrorsToProto(valErrs),
+	}, nil
+}
+
+func (s *Server) GetADR(_ context.Context, req *cartv1.GetADRRequest) (*cartv1.GetADRResponse, error) {
+	if strings.TrimSpace(req.GetRepoDir()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "repo_dir is required")
+	}
+	id, err := adr.NormalizeRef(req.GetId())
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+
+	idx, valErrs, err := adr.LoadDir(req.GetRepoDir())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if a, ok := idx.ByID(id); ok {
+		return &cartv1.GetADRResponse{
+			Info:    adrToProto(a),
+			Content: a.RawContent,
+		}, nil
+	}
+
+	relPath := adr.PathForID(id)
+	for _, ve := range valErrs {
+		if ve.Path == relPath || ve.Path == adr.DefaultDir {
+			return nil, status.Errorf(codes.FailedPrecondition, "%s", ve.Error())
+		}
+	}
+	return nil, status.Errorf(codes.NotFound, "ADR %s not found", id)
+}
+
+func (s *Server) TransitionADR(_ context.Context, req *cartv1.TransitionADRRequest) (*cartv1.TransitionADRResponse, error) {
+	if strings.TrimSpace(req.GetRepoDir()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "repo_dir is required")
+	}
+	var target adr.Status
+	switch req.GetTargetStatus() {
+	case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+		target = adr.StatusApproved
+	case cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED:
+		target = adr.StatusImplemented
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "target_status must be APPROVED or IMPLEMENTED (got %v)", req.GetTargetStatus())
+	}
+
+	res, err := adr.TransitionFile(req.GetRepoDir(), req.GetId(), target, time.Now().UTC(), req.GetCommit())
+	if err != nil {
+		switch {
+		case errors.Is(err, adr.ErrInvalidRef):
+			return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+		case errors.Is(err, adr.ErrNotFound):
+			return nil, status.Errorf(codes.NotFound, "%v", err)
+		case errors.Is(err, adr.ErrInvalidTransition),
+			errors.Is(err, adr.ErrInvalidADR),
+			errors.Is(err, adr.ErrNotGitRepo),
+			errors.Is(err, adr.ErrCommitFailed):
+			return nil, status.Errorf(codes.FailedPrecondition, "%v", err)
+		default:
+			return nil, status.Errorf(codes.Internal, "%v", err)
+		}
+	}
+	return &cartv1.TransitionADRResponse{
+		Info:      adrToProto(res.ADR),
+		Committed: res.Committed,
+		CommitSha: res.CommitSHA,
+		Detail:    res.Detail,
+	}, nil
+}
+
+func (s *Server) ValidateADRs(_ context.Context, req *cartv1.ValidateADRsRequest) (*cartv1.ValidateADRsResponse, error) {
+	if strings.TrimSpace(req.GetRepoDir()) == "" {
+		return nil, status.Error(codes.InvalidArgument, "repo_dir is required")
+	}
+	idx, valErrs, err := adr.LoadDir(req.GetRepoDir())
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	adrs := make([]*cartv1.ADRInfo, 0, len(idx.ADRs))
+	for _, a := range idx.ADRs {
+		adrs = append(adrs, adrToProto(a))
+	}
+	return &cartv1.ValidateADRsResponse{
+		Valid:  len(valErrs) == 0,
+		Adrs:   adrs,
+		Errors: adrValidationErrorsToProto(valErrs),
+	}, nil
+}
+
+func resolvePTYADRs(repoDir string, adrIDs []string) (adrSection string, selectedApprovedIDs []string, err error) {
+	if strings.TrimSpace(repoDir) == "" {
+		if len(adrIDs) > 0 {
+			return "", nil, status.Error(codes.InvalidArgument, "repo_dir is required when adr_ids are provided")
+		}
+		return "", nil, nil
+	}
+	idx, valErrs, loadErr := adr.LoadDir(repoDir)
+	if loadErr != nil {
+		return "", nil, status.Errorf(codes.Internal, "load ADRs: %v", loadErr)
+	}
+	if len(valErrs) > 0 {
+		msgs := make([]string, 0, len(valErrs))
+		for _, ve := range valErrs {
+			msgs = append(msgs, ve.Error())
+		}
+		return "", nil, status.Errorf(codes.FailedPrecondition, "invalid ADRs under %s/: %s", adr.DefaultDir, strings.Join(msgs, "; "))
+	}
+	implemented, selectedApproved, _, resolveErr := adr.ResolveAccess(idx, adrIDs)
+	if resolveErr != nil {
+		return "", nil, status.Errorf(codes.FailedPrecondition, "%v", resolveErr)
+	}
+	if len(selectedApproved) > 0 {
+		selectedApprovedIDs = make([]string, 0, len(selectedApproved))
+		for _, a := range selectedApproved {
+			selectedApprovedIDs = append(selectedApprovedIDs, a.ID)
+		}
+	}
+	return adr.FormatPromptSection(implemented, selectedApproved), selectedApprovedIDs, nil
+}
+
 func graphToProto(g *plan.GraphIR) *cartv1.GraphIR {
 	if g == nil {
 		return nil
@@ -629,6 +843,7 @@ func graphToProto(g *plan.GraphIR) *cartv1.GraphIR {
 			Inputs:       n.Inputs,
 			Inspect:      n.Inspect,
 			AllowWrite:   n.AllowWrite,
+			Adrs:         n.ADRs,
 			Executor:     n.Executor,
 			Oracle:       oracleToProto(n.Oracle),
 			Retries:      int32(n.Retries),
@@ -757,4 +972,56 @@ func inputIssueKindToProto(k engine.InputIssueKind) cartv1.InputIssueKind {
 	default:
 		return cartv1.InputIssueKind_INPUT_ISSUE_KIND_UNSPECIFIED
 	}
+}
+
+func adrStatusToProto(s adr.Status) cartv1.ADRStatus {
+	switch s {
+	case adr.StatusProposed:
+		return cartv1.ADRStatus_ADR_STATUS_PROPOSED
+	case adr.StatusApproved:
+		return cartv1.ADRStatus_ADR_STATUS_APPROVED
+	case adr.StatusImplemented:
+		return cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED
+	default:
+		return cartv1.ADRStatus_ADR_STATUS_UNSPECIFIED
+	}
+}
+
+func adrStatusFromProto(s cartv1.ADRStatus) (adr.Status, bool) {
+	switch s {
+	case cartv1.ADRStatus_ADR_STATUS_PROPOSED:
+		return adr.StatusProposed, true
+	case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+		return adr.StatusApproved, true
+	case cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED:
+		return adr.StatusImplemented, true
+	default:
+		return "", false
+	}
+}
+
+func adrToProto(a adr.ADR) *cartv1.ADRInfo {
+	return &cartv1.ADRInfo{
+		Id:            a.ID,
+		Path:          a.Path,
+		Title:         a.Title,
+		Status:        adrStatusToProto(a.Status),
+		Date:          a.Date,
+		ApprovedAt:    a.ApprovedAt,
+		ImplementedAt: a.ImplementedAt,
+	}
+}
+
+func adrValidationErrorsToProto(errs []adr.ValidationError) []*cartv1.ADRValidationError {
+	if len(errs) == 0 {
+		return nil
+	}
+	out := make([]*cartv1.ADRValidationError, 0, len(errs))
+	for _, e := range errs {
+		out = append(out, &cartv1.ADRValidationError{
+			Path:    e.Path,
+			Message: e.Message,
+		})
+	}
+	return out
 }
