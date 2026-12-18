@@ -40,8 +40,10 @@ type Deps struct {
 // Server implements cart.v1.CartService over transport-agnostic gRPC listeners.
 type Server struct {
 	cartv1.UnimplementedCartServiceServer
-	deps Deps
-	mu   sync.Mutex
+	deps           Deps
+	mu             sync.Mutex
+	unixSocketPath string
+	executablePath func() (string, error) // optional test seam; defaults to os.Executable
 }
 
 // NewServer constructs a CartService gRPC server.
@@ -66,6 +68,17 @@ func (s *Server) ServeUnix(ctx context.Context, sockPath string) error {
 		_ = ln.Close()
 		return fmt.Errorf("chmod unix socket 0600: %w", err)
 	}
+	s.mu.Lock()
+	s.unixSocketPath = sockPath
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.unixSocketPath == sockPath {
+			s.unixSocketPath = ""
+		}
+		s.mu.Unlock()
+	}()
+
 	gs := grpc.NewServer()
 	cartv1.RegisterCartServiceServer(gs, s)
 
@@ -75,6 +88,89 @@ func (s *Server) ServeUnix(ctx context.Context, sockPath string) error {
 		_ = os.Remove(sockPath)
 	}()
 	return gs.Serve(ln)
+}
+
+func (s *Server) activeUnixSocketPath() string {
+	s.mu.Lock()
+	sock := s.unixSocketPath
+	s.mu.Unlock()
+	if sock != "" {
+		return sock
+	}
+	if s.deps.Config != nil {
+		return s.deps.Config.SocketPath
+	}
+	return ""
+}
+
+func (s *Server) siblingCartDir() string {
+	execFn := os.Executable
+	if s.executablePath != nil {
+		execFn = s.executablePath
+	}
+	exe, err := execFn()
+	if err != nil {
+		return ""
+	}
+	return siblingCartDirForExecutable(exe)
+}
+
+func siblingCartDirForExecutable(exePath string) string {
+	if exePath == "" {
+		return ""
+	}
+	dir := filepath.Dir(exePath)
+	info, err := os.Stat(filepath.Join(dir, "cart"))
+	if err != nil {
+		return ""
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return ""
+	}
+	return dir
+}
+
+// augmentPlanningEnv augments a scrubbed PTY_KIND_PLANNING environment with CART_SOCKET
+// and an optional sibling cart binary directory prepended to PATH.
+func augmentPlanningEnv(baseEnv []string, socketPath string, siblingDir string) []string {
+	out := make([]string, 0, len(baseEnv)+2)
+	sep := string(os.PathListSeparator)
+	hasSocket := false
+	hasPath := false
+
+	for _, entry := range baseEnv {
+		if socketPath != "" && strings.HasPrefix(entry, "CART_SOCKET=") {
+			if !hasSocket {
+				out = append(out, "CART_SOCKET="+socketPath)
+				hasSocket = true
+			}
+			continue
+		}
+		if siblingDir != "" && strings.HasPrefix(entry, "PATH=") {
+			if !hasPath {
+				val := strings.TrimPrefix(entry, "PATH=")
+				switch {
+				case val == "":
+					out = append(out, "PATH="+siblingDir)
+				case val == siblingDir || strings.HasPrefix(val, siblingDir+sep):
+					out = append(out, entry)
+				default:
+					out = append(out, "PATH="+siblingDir+sep+val)
+				}
+				hasPath = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+
+	if socketPath != "" && !hasSocket {
+		out = append(out, "CART_SOCKET="+socketPath)
+	}
+	if siblingDir != "" && !hasPath {
+		out = append(out, "PATH="+siblingDir)
+	}
+	return out
 }
 
 // ServeTLS listens on an explicitly configured TCP address with mandatory TLS and static bearer token auth.
@@ -493,11 +589,13 @@ func (s *Server) StartPTY(ctx context.Context, req *cartv1.StartPTYRequest) (*ca
 			plannerPrompt := plan.BuildPlannerPromptWithSpecAndADRs(req.GetPlanPath(), req.GetPrompt(), req.GetSpecPath(), adrSection, selectedApprovedIDs, names)
 			cmd = adapter.PlanCommand(bin, plannerPrompt)
 		}
+		env := append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color")
+		env = augmentPlanningEnv(env, s.activeUnixSocketPath(), s.siblingCartDir())
 		sessID, err := s.deps.PTYManager.StartSession(ctx, ptymgr.StartPTYRequest{
 			Kind:    ptymgr.KindPlanning,
 			Command: cmd,
 			Dir:     req.GetRepoDir(),
-			Env:     append(runner.BuildScrubbedEnv(envAllow), "TERM=xterm-256color"),
+			Env:     env,
 			Rows:    rows,
 			Cols:    cols,
 			Harness: req.GetHarness(),
