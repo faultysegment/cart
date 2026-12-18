@@ -25,6 +25,8 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"github.com/faultysegment/cart/cartd/internal/tui"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func main() {
@@ -478,12 +480,63 @@ func cmdPlan(ctx context.Context, args []string) {
 	}
 	defer conn.Close()
 
+	targetRepo := resolveRepoDir(opts.repoDir)
 	rows, cols := rpc.TerminalSize(os.Stdin)
 	sessionID, err := startPlanPTY(ctx, client, opts, rows, cols, os.Stderr)
 	if err != nil {
 		fatalf("%v", err)
 	}
 	attachSession(context.Background(), client, sessionID)
+
+	evalCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if code := postPlanEvalCheck(evalCtx, client, targetRepo, opts.planPath, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func postPlanEvalCheck(ctx context.Context, client cartv1.CartServiceClient, repoDir, planPath string, stdout, stderr io.Writer) int {
+	if os.Getenv("CART_REMOTE") != "" {
+		return 0
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	displayPath := strings.TrimSpace(planPath)
+	if displayPath == "" {
+		displayPath = "plan.star"
+	}
+	fullPath := displayPath
+	if !filepath.IsAbs(fullPath) {
+		fullPath = filepath.Join(repoDir, fullPath)
+	}
+	fullPath = filepath.Clean(fullPath)
+
+	src, err := os.ReadFile(fullPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "plan evaluation failed: read %q: %v\nRun 'cart plan' to create or fix the plan, or 'cart eval %s' after editing.\n",
+			fullPath, err, shellQuoteIfNeeded(displayPath))
+		return 1
+	}
+
+	resp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+		Filename: filepath.Base(fullPath),
+		Source:   src,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "plan evaluation failed:\n%s\nFix %s and verify with 'cart eval %s', or re-run 'cart plan'.\n",
+			unwrapRPCError(err), displayPath, shellQuoteIfNeeded(displayPath))
+		return 1
+	}
+
+	digest := resp.GetGraph().GetDigest()
+	nodeCount := len(resp.GetGraph().GetNodes())
+	fmt.Fprintf(stdout, "Plan %s evaluated successfully (%d node(s), digest=%s).\nNext: cart run --approve %s\n",
+		displayPath, nodeCount, digest, shellQuoteIfNeeded(displayPath))
+	return 0
 }
 
 const adrWorkingTreeReminder = "Note: updated in working tree; commit it or pass --include-dirty to 'cart run' so HEAD reflects the approved status."
@@ -884,21 +937,31 @@ func runCmdADRValidate(ctx context.Context, client cartv1.CartServiceClient, arg
 }
 
 func cmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if code := runCmdEval(ctx, client, args, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runCmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
-		fatalf("usage: cart eval <plan.star>")
+		fmt.Fprintln(stderr, "error: usage: cart eval <plan.star>")
+		return 1
 	}
 	src, err := os.ReadFile(args[0])
 	if err != nil {
-		fatalf("read plan: %v", err)
+		fmt.Fprintf(stderr, "error: read plan: %v\n", err)
+		return 1
 	}
 	resp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
 		Filename: filepath.Base(args[0]),
 		Source:   src,
 	})
 	if err != nil {
-		fatalf("eval failed: %v", err)
+		fmt.Fprintf(stderr, "error: eval failed: %s\n", unwrapRPCError(err))
+		return 1
 	}
-	fmt.Print(resp.GetPreview())
+	fmt.Fprint(stdout, resp.GetPreview())
+	return 0
 }
 
 func cmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string) {
@@ -1512,6 +1575,16 @@ func envOr(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func unwrapRPCError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if st, ok := status.FromError(err); ok && st.Code() != codes.OK && strings.TrimSpace(st.Message()) != "" {
+		return st.Message()
+	}
+	return err.Error()
 }
 
 func fatalf(format string, args ...any) {
