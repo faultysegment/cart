@@ -13,7 +13,11 @@ func TestBuildPlannerPromptContainsDSLSpecHarnessesAndGoal(t *testing.T) {
 		"plan.star",
 		"def plan(root):",
 		"node(",
-		"join(",
+		"join(snapA, snapB, ..., id=...)",
+		"join([snapA, snapB, ...], id=...)",
+		"join(branches, id=...)",
+		"forbids keyword arguments after `*args`",
+		"never write `fn(*items, id=...)`",
 		"merge(",
 		"gate(",
 		"cmd(",
@@ -22,15 +26,43 @@ func TestBuildPlannerPromptContainsDSLSpecHarnessesAndGoal(t *testing.T) {
 		"allow_write",
 		"agy, claude, mock",
 		"Add README.md",
+		"`cart eval plan.star`",
+		"syntax, evaluation, or graph",
+		"exit code 0",
+		"cart tui",
+		"cart run",
 	} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("planner prompt missing %q:\n%s", want, p)
 		}
 	}
+	if strings.Contains(p, "When done, tell the user they can exit") {
+		t.Fatalf("planner prompt should replace old unvalidated final instruction:\n%s", p)
+	}
 
 	pCustom := BuildPlannerPrompt("plans/auth.star", "", []string{"agy"})
-	if !strings.Contains(pCustom, "plans/auth.star") {
-		t.Fatalf("expected custom plan path in prompt:\n%s", pCustom)
+	for _, want := range []string{
+		"`plans/auth.star`",
+		"`cart eval plans/auth.star`",
+		"Only after `cart eval plans/auth.star` passes",
+	} {
+		if !strings.Contains(pCustom, want) {
+			t.Fatalf("expected custom plan path and validation instruction %q in prompt:\n%s", want, pCustom)
+		}
+	}
+	if strings.Contains(pCustom, "`cart eval plan.star`") {
+		t.Fatalf("custom plan prompt should not reference default `cart eval plan.star`:\n%s", pCustom)
+	}
+
+	pSpaces := BuildPlannerPrompt("plans/my plan.star", "", []string{"agy"})
+	for _, want := range []string{
+		"`plans/my plan.star`",
+		"`cart eval 'plans/my plan.star'`",
+		"Only after `cart eval 'plans/my plan.star'` passes",
+	} {
+		if !strings.Contains(pSpaces, want) {
+			t.Fatalf("expected shell-quoted custom plan path %q in prompt:\n%s", want, pSpaces)
+		}
 	}
 }
 
@@ -306,10 +338,81 @@ func TestBuildPlannerPromptWithSpecAndADRs(t *testing.T) {
 		"2026-12-17-adr-support [approved]",
 		"Selected Approved ADR IDs to wire into relevant `node(...)` and `merge(...)` steps via `adrs=[...]`: 2026-12-17-adr-support, 2026-12-18-zeta",
 		"Configured executors: agy, claude",
+		"`cart eval plans/adr.star`",
 	} {
 		if !strings.Contains(withADRs, want) {
 			t.Fatalf("planner prompt with ADRs missing %q:\n%s", want, withADRs)
 		}
+	}
+}
+
+func TestBuildPlannerPromptJoinStarlarkRulesAndEvalValidationGate(t *testing.T) {
+	tests := []struct {
+		name        string
+		planPath    string
+		wantTarget  string
+		wantEvalCmd string
+	}{
+		{
+			name:        "default empty path",
+			planPath:    "",
+			wantTarget:  "plan.star",
+			wantEvalCmd: "cart eval plan.star",
+		},
+		{
+			name:        "default whitespace path",
+			planPath:    "   \t ",
+			wantTarget:  "plan.star",
+			wantEvalCmd: "cart eval plan.star",
+		},
+		{
+			name:        "custom relative path",
+			planPath:    "  plans/release/deploy.star  ",
+			wantTarget:  "plans/release/deploy.star",
+			wantEvalCmd: "cart eval plans/release/deploy.star",
+		},
+		{
+			name:        "custom path with spaces",
+			planPath:    "plans/my plan.star",
+			wantTarget:  "plans/my plan.star",
+			wantEvalCmd: "cart eval 'plans/my plan.star'",
+		},
+		{
+			name:        "custom path with single quote",
+			planPath:    "plans/team's.star",
+			wantTarget:  "plans/team's.star",
+			wantEvalCmd: `cart eval 'plans/team'"'"'s.star'`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p1 := BuildPlannerPromptWithSpecAndADRs(tc.planPath, "Parallelize checks", "docs/cart/spec.md", "", nil, []string{"agy"})
+			p2 := BuildPlannerPromptWithSpecAndADRs(tc.planPath, "Parallelize checks", "docs/cart/spec.md", "", nil, []string{"agy"})
+			if p1 != p2 {
+				t.Fatalf("expected BuildPlannerPromptWithSpecAndADRs to be deterministic")
+			}
+
+			for _, want := range []string{
+				"`join(snapA, snapB, ..., id=...)` or `join([snapA, snapB, ...], id=...)`",
+				"prefer passing a list variable `join(branches, id=...)` when joining dynamically built branches",
+				"Starlark forbids keyword arguments after `*args`",
+				"never write `fn(*items, id=...)`",
+				"pass a list to `join(branches, id=...)` or put keyword arguments before `*args`",
+				"write the resulting plan to `" + tc.wantTarget + "`",
+				"run `" + tc.wantEvalCmd + "` and inspect its output",
+				"If `cart eval` reports any syntax, evaluation, or graph errors, fix `" + tc.wantTarget + "` and re-run `" + tc.wantEvalCmd + "` until it succeeds with exit code 0",
+				"Only after `" + tc.wantEvalCmd + "` passes, tell the user they can exit to review and run it in `cart tui` (or `cart run`)",
+			} {
+				if !strings.Contains(p1, want) {
+					t.Fatalf("planner prompt missing %q:\n%s", want, p1)
+				}
+			}
+
+			if tc.wantTarget != "plan.star" && strings.Contains(p1, "`cart eval plan.star`") {
+				t.Fatalf("custom target prompt must not reference default `cart eval plan.star`:\n%s", p1)
+			}
+		})
 	}
 }
 
