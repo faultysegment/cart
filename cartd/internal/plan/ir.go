@@ -49,6 +49,7 @@ type NodeIR struct {
 	Inputs       []string    `json:"inputs,omitempty"`
 	Inspect      []string    `json:"inspect,omitempty"`
 	AllowWrite   []string    `json:"allow_write,omitempty"`
+	ADRs         []string    `json:"adrs,omitempty"`
 	Executor     string      `json:"executor,omitempty"`
 	Oracle       *OracleSpec `json:"oracle,omitempty"`
 	Retries      int         `json:"retries,omitempty"`
@@ -100,14 +101,24 @@ func (g *GraphIR) Preview() string {
 		deps := n.AllDependencies()
 		switch n.Kind {
 		case KindNode:
-			fmt.Fprintf(&b, "  [node]  %s (after: %s) executor=%s retries=%d allow_write=%v\n",
-				n.ID, strings.Join(deps, ","), n.Executor, n.Retries, n.AllowWrite)
+			if len(n.ADRs) > 0 {
+				fmt.Fprintf(&b, "  [node]  %s (after: %s) executor=%s retries=%d allow_write=%v adrs=%v\n",
+					n.ID, strings.Join(deps, ","), n.Executor, n.Retries, n.AllowWrite, n.ADRs)
+			} else {
+				fmt.Fprintf(&b, "  [node]  %s (after: %s) executor=%s retries=%d allow_write=%v\n",
+					n.ID, strings.Join(deps, ","), n.Executor, n.Retries, n.AllowWrite)
+			}
 		case KindJoin:
 			fmt.Fprintf(&b, "  [join]  %s (parents: %s, lca: %s)\n",
 				n.ID, strings.Join(n.ParentIDs, ","), n.LCAID)
 		case KindMerge:
-			fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) executor=%s retries=%d allow_write=%v\n",
-				n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), n.Executor, n.Retries, n.AllowWrite)
+			if len(n.ADRs) > 0 {
+				fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) executor=%s retries=%d allow_write=%v adrs=%v\n",
+					n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), n.Executor, n.Retries, n.AllowWrite, n.ADRs)
+			} else {
+				fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) executor=%s retries=%d allow_write=%v\n",
+					n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), n.Executor, n.Retries, n.AllowWrite)
+			}
 		case KindGate:
 			fmt.Fprintf(&b, "  [gate]  %s (base: %s) prompt=%q\n",
 				n.ID, n.BaseID, n.Prompt)

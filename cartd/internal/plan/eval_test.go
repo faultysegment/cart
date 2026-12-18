@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -234,5 +235,281 @@ def plan(root):
 	opts2.MaxNodes = 5
 	if _, err := Eval("maxnodes.star", []byte(maxNodeSrc), opts2); err == nil {
 		t.Fatal("expected MaxNodes ceiling error")
+	}
+}
+
+func TestEvalADRsParseNormalizeDeduplicateSortAndDigest(t *testing.T) {
+	// Plan 1 uses mixed canonical IDs and docs/adr/<id>.md paths in unsorted order with duplicates.
+	plan1 := `
+def plan(root):
+    a = node(
+        id = "step-a",
+        base = root,
+        goal = "Implement A",
+        inputs = ["a/**"],
+        allow_write = ["a/**"],
+        adrs = [
+            "docs/adr/2026-12-17-use-embedded-nats.md",
+            "2026-12-16-alpha-decision",
+            "2026-12-17-use-embedded-nats",
+            "docs/adr/2026-12-16-alpha-decision.md",
+        ],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    b = node(
+        id = "step-b",
+        base = root,
+        goal = "Implement B",
+        inputs = ["b/**"],
+        allow_write = ["b/**"],
+        adrs = [],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    return merge(
+        id = "pick-ab",
+        base = root,
+        candidates = [a, b],
+        goal = "Merge A and B",
+        inputs = ["a/**", "b/**"],
+        allow_write = ["a/**", "b/**"],
+        adrs = ["2026-12-18-zeta", "docs/adr/2026-12-17-beta.md", "2026-12-17-beta"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 1,
+    )
+`
+	// Plan 2 expresses the exact same canonical ADR sets in reversed/canonical order,
+	// and uses adrs = None on step-b instead of adrs = [].
+	plan2 := `
+def plan(root):
+    a = node(
+        id = "step-a",
+        base = root,
+        goal = "Implement A",
+        inputs = ["a/**"],
+        allow_write = ["a/**"],
+        adrs = ["2026-12-16-alpha-decision", "2026-12-17-use-embedded-nats"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    b = node(
+        id = "step-b",
+        base = root,
+        goal = "Implement B",
+        inputs = ["b/**"],
+        allow_write = ["b/**"],
+        adrs = None,
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    return merge(
+        id = "pick-ab",
+        base = root,
+        candidates = [a, b],
+        goal = "Merge A and B",
+        inputs = ["a/**", "b/**"],
+        allow_write = ["a/**", "b/**"],
+        adrs = ["docs/adr/2026-12-17-beta.md", "docs/adr/2026-12-18-zeta.md"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 1,
+    )
+`
+	// Plan 3 omits adrs on step-b entirely (must match adrs=[] and adrs=None),
+	// while changing step-a's ADRs to confirm Digest sensitivity.
+	planDifferentNodeADR := strings.Replace(plan2, `"2026-12-17-use-embedded-nats"`, `"2026-12-17-other-adr"`, 1)
+	planDifferentMergeADR := strings.Replace(plan2, `"docs/adr/2026-12-18-zeta.md"`, `"docs/adr/2026-12-18-omega.md"`, 1)
+	planOmittedEmpty := strings.Replace(plan2, "        adrs = None,\n", "", 1)
+
+	opts := DefaultEvalOptions()
+	g1, err := Eval("plan1.star", []byte(plan1), opts)
+	if err != nil {
+		t.Fatalf("Eval plan1 failed: %v", err)
+	}
+	g2, err := Eval("plan2.star", []byte(plan2), opts)
+	if err != nil {
+		t.Fatalf("Eval plan2 failed: %v", err)
+	}
+	gOmitted, err := Eval("plan_omitted.star", []byte(planOmittedEmpty), opts)
+	if err != nil {
+		t.Fatalf("Eval planOmittedEmpty failed: %v", err)
+	}
+
+	wantStepA := []string{"2026-12-16-alpha-decision", "2026-12-17-use-embedded-nats"}
+	if !reflect.DeepEqual(g1.Nodes["step-a"].ADRs, wantStepA) {
+		t.Fatalf("step-a ADRs = %v, want %v", g1.Nodes["step-a"].ADRs, wantStepA)
+	}
+	if len(g1.Nodes["step-b"].ADRs) != 0 {
+		t.Fatalf("expected step-b ADRs to be empty, got %v", g1.Nodes["step-b"].ADRs)
+	}
+	wantMerge := []string{"2026-12-17-beta", "2026-12-18-zeta"}
+	if !reflect.DeepEqual(g1.Nodes["pick-ab"].ADRs, wantMerge) {
+		t.Fatalf("pick-ab ADRs = %v, want %v", g1.Nodes["pick-ab"].ADRs, wantMerge)
+	}
+
+	if g1.Digest != g2.Digest {
+		t.Fatalf("expected identical digest for canonicalized ADRs, got %q vs %q", g1.Digest, g2.Digest)
+	}
+	if g1.Digest != gOmitted.Digest {
+		t.Fatalf("expected identical digest for adrs=[], adrs=None, and omitted adrs, got %q vs %q", g1.Digest, gOmitted.Digest)
+	}
+
+	gDiffNode, err := Eval("diff_node.star", []byte(planDifferentNodeADR), opts)
+	if err != nil {
+		t.Fatalf("Eval planDifferentNodeADR failed: %v", err)
+	}
+	if gDiffNode.Digest == g1.Digest {
+		t.Fatalf("expected changing node ADRs to change GraphIR.Digest")
+	}
+
+	gDiffMerge, err := Eval("diff_merge.star", []byte(planDifferentMergeADR), opts)
+	if err != nil {
+		t.Fatalf("Eval planDifferentMergeADR failed: %v", err)
+	}
+	if gDiffMerge.Digest == g1.Digest {
+		t.Fatalf("expected changing merge ADRs to change GraphIR.Digest")
+	}
+}
+
+func TestEvalADRsPreview(t *testing.T) {
+	src := `
+def plan(root):
+    with_adrs = node(
+        id = "n-with-adrs",
+        base = root,
+        goal = "With ADRs",
+        inputs = ["a/**"],
+        allow_write = ["a/**"],
+        adrs = ["2026-12-18-zeta", "docs/adr/2026-12-17-alpha.md"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    without_adrs = node(
+        id = "n-without-adrs",
+        base = root,
+        goal = "Without ADRs",
+        inputs = ["b/**"],
+        allow_write = ["b/**"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    m_with = merge(
+        id = "m-with-adrs",
+        base = root,
+        candidates = [with_adrs, without_adrs],
+        goal = "Merge with ADRs",
+        inputs = ["a/**", "b/**"],
+        allow_write = ["a/**", "b/**"],
+        adrs = ["2026-12-17-merge-adr"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 1,
+    )
+    return merge(
+        id = "m-without-adrs",
+        base = root,
+        candidates = [m_with, without_adrs],
+        goal = "Merge without ADRs",
+        inputs = ["a/**", "b/**"],
+        allow_write = ["a/**", "b/**"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+`
+	g, err := Eval("preview.star", []byte(src), DefaultEvalOptions())
+	if err != nil {
+		t.Fatalf("Eval failed: %v", err)
+	}
+	preview := g.Preview()
+	lines := strings.Split(preview, "\n")
+
+	findLine := func(needle string) string {
+		for _, line := range lines {
+			if strings.Contains(line, needle) {
+				return line
+			}
+		}
+		t.Fatalf("preview missing line containing %q:\n%s", needle, preview)
+		return ""
+	}
+
+	nodeWithLine := findLine("[node]  n-with-adrs")
+	if !strings.Contains(nodeWithLine, "adrs=[2026-12-17-alpha 2026-12-18-zeta]") {
+		t.Fatalf("expected sorted adrs=[...] on [node] line, got: %q", nodeWithLine)
+	}
+
+	nodeWithoutLine := findLine("[node]  n-without-adrs")
+	if strings.Contains(nodeWithoutLine, "adrs=") {
+		t.Fatalf("did not expect adrs= on [node] line without ADRs, got: %q", nodeWithoutLine)
+	}
+
+	mergeWithLine := findLine("[merge] m-with-adrs")
+	if !strings.Contains(mergeWithLine, "adrs=[2026-12-17-merge-adr]") {
+		t.Fatalf("expected adrs=[...] on [merge] line, got: %q", mergeWithLine)
+	}
+
+	mergeWithoutLine := findLine("[merge] m-without-adrs")
+	if strings.Contains(mergeWithoutLine, "adrs=") {
+		t.Fatalf("did not expect adrs= on [merge] line without ADRs, got: %q", mergeWithoutLine)
+	}
+}
+
+func TestEvalRejectsInvalidADRs(t *testing.T) {
+	invalidExprs := map[string]string{
+		"string instead of list": `adrs = "2026-12-17-valid"`,
+		"int instead of list":    `adrs = 42`,
+		"non-string element":     `adrs = [123]`,
+		"empty string":           `adrs = [""]`,
+		"path traversal":         `adrs = ["../2026-12-17-valid.md"]`,
+		"nested traversal":       `adrs = ["docs/adr/../2026-12-17-valid.md"]`,
+		"absolute path":          `adrs = ["/docs/adr/2026-12-17-valid.md"]`,
+		"backslash separator":    `adrs = ["docs\\adr\\2026-12-17-valid.md"]`,
+		"nested subdir":          `adrs = ["docs/adr/sub/2026-12-17-valid.md"]`,
+		"readme file":            `adrs = ["docs/adr/README.md"]`,
+		"invalid calendar date":  `adrs = ["2026-02-30-bad-date"]`,
+		"uppercase slug":         `adrs = ["2026-12-17-Bad-Slug"]`,
+		"missing date prefix":    `adrs = ["use-embedded-nats"]`,
+		"wrong directory":        `adrs = ["docs/cart/2026-12-17-valid.md"]`,
+	}
+
+	for name, expr := range invalidExprs {
+		t.Run("node/"+name, func(t *testing.T) {
+			src := `
+def plan(root):
+    return node(
+        id = "n1", base = root, goal = "A", inputs = [],
+        allow_write = ["a/**"], ` + expr + `,
+        executor = "mock", oracle = cmd("true"), retries = 0,
+    )
+`
+			if _, err := Eval("bad_node.star", []byte(src), DefaultEvalOptions()); err == nil {
+				t.Fatalf("node case %q: expected error, got nil", name)
+			}
+		})
+
+		t.Run("merge/"+name, func(t *testing.T) {
+			src := `
+def plan(root):
+    a = node(id="a", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    b = node(id="b", base=root, goal="B", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return merge(
+        id = "m1", base = root, candidates = [a, b], goal = "M", inputs = [],
+        allow_write = ["a/**"], ` + expr + `,
+        executor = "mock", oracle = cmd("true"), retries = 0,
+    )
+`
+			if _, err := Eval("bad_merge.star", []byte(src), DefaultEvalOptions()); err == nil {
+				t.Fatalf("merge case %q: expected error, got nil", name)
+			}
+		})
 	}
 }

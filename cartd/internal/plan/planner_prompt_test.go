@@ -3,6 +3,8 @@ package plan
 import (
 	"strings"
 	"testing"
+
+	"github.com/faultysegment/cart/cartd/internal/adr"
 )
 
 func TestBuildPlannerPromptContainsDSLSpecHarnessesAndGoal(t *testing.T) {
@@ -194,5 +196,189 @@ func TestBuildPlannerPromptWithSpec(t *testing.T) {
 	}
 	if strings.Contains(withSpecDefaults, "User goal:") {
 		t.Fatalf("expected blank userGoal to be omitted from planner prompt with spec:\n%s", withSpecDefaults)
+	}
+}
+
+func TestBuildAnalysisPromptWithADRs(t *testing.T) {
+	// Empty or whitespace-only adrSection is backwards-compatible with BuildAnalysisPrompt.
+	base := BuildAnalysisPrompt("docs/cart/2026-12-17-feature-spec.md", "Add caching")
+	if got := BuildAnalysisPromptWithADRs("docs/cart/2026-12-17-feature-spec.md", "Add caching", ""); got != base {
+		t.Fatalf("expected empty adrSection to match BuildAnalysisPrompt\ngot:\n%s\nwant:\n%s", got, base)
+	}
+	if got := BuildAnalysisPromptWithADRs("docs/cart/2026-12-17-feature-spec.md", "Add caching", "  \n\t "); got != base {
+		t.Fatalf("expected whitespace adrSection to match BuildAnalysisPrompt\ngot:\n%s\nwant:\n%s", got, base)
+	}
+
+	section := adr.FormatPromptSection(
+		[]adr.ADR{{
+			ID:     "2026-12-16-use-nats",
+			Path:   "docs/adr/2026-12-16-use-nats.md",
+			Title:  "Use Embedded NATS JetStream",
+			Status: adr.StatusImplemented,
+		}},
+		[]adr.ADR{{
+			ID:     "2026-12-17-adr-support",
+			Path:   "docs/adr/2026-12-17-adr-support.md",
+			Title:  "ADR Support & Enforcement",
+			Status: adr.StatusApproved,
+		}},
+	)
+
+	withADRs := BuildAnalysisPromptWithADRs("docs/cart/2026-12-17-feature-spec.md", "Add caching", "  "+section+"\n")
+	if withADRs2 := BuildAnalysisPromptWithADRs("docs/cart/2026-12-17-feature-spec.md", "Add caching", section); withADRs != withADRs2 {
+		t.Fatalf("expected BuildAnalysisPromptWithADRs to be deterministic across trimmed adrSection")
+	}
+
+	for _, want := range []string{
+		"User goal:\nAdd caching",
+		"Implemented ADRs (binding architecture — read before making changes):",
+		"2026-12-16-use-nats [implemented] — Use Embedded NATS JetStream (docs/adr/2026-12-16-use-nats.md)",
+		"Selected Approved ADRs (approved, not yet implemented — relevant to this task):",
+		"2026-12-17-adr-support [approved] — ADR Support & Enforcement (docs/adr/2026-12-17-adr-support.md)",
+		"Analysis rules:",
+	} {
+		if !strings.Contains(withADRs, want) {
+			t.Fatalf("analysis prompt with ADRs missing %q:\n%s", want, withADRs)
+		}
+	}
+
+	// Ensure adrSection appears after User goal and before Analysis rules.
+	goalIdx := strings.Index(withADRs, "User goal:")
+	adrIdx := strings.Index(withADRs, "Implemented ADRs")
+	rulesIdx := strings.Index(withADRs, "Analysis rules:")
+	if !(goalIdx < adrIdx && adrIdx < rulesIdx) {
+		t.Fatalf("expected ADR section between User goal and Analysis rules:\n%s", withADRs)
+	}
+}
+
+func TestBuildPlannerPromptWithSpecAndADRs(t *testing.T) {
+	// Empty adrSection and nil/empty selectedApprovedIDs match BuildPlannerPromptWithSpec.
+	baseSpec := BuildPlannerPromptWithSpec("plans/app.star", "Add ADR support", "docs/cart/spec.md", []string{"claude", "agy"})
+	gotEmpty := BuildPlannerPromptWithSpecAndADRs("plans/app.star", "Add ADR support", "docs/cart/spec.md", "  ", []string{"  "}, []string{"claude", "agy"})
+	if gotEmpty != baseSpec {
+		t.Fatalf("expected empty ADR args to match BuildPlannerPromptWithSpec\ngot:\n%s\nwant:\n%s", gotEmpty, baseSpec)
+	}
+	if strings.Contains(gotEmpty, "Selected Approved ADR IDs") {
+		t.Fatalf("did not expect Selected Approved ADR IDs line when selectedApprovedIDs is empty:\n%s", gotEmpty)
+	}
+
+	// DSL documentation always includes adrs=[...] on node and merge and auto-include guidance.
+	for _, want := range []string{
+		"node(id, base, goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)",
+		"merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)",
+		"all `Implemented` ADRs are automatically included",
+		"related `Approved` ADRs",
+	} {
+		if !strings.Contains(baseSpec, want) {
+			t.Fatalf("planner prompt missing ADR DSL documentation %q:\n%s", want, baseSpec)
+		}
+	}
+
+	section := adr.FormatPromptSection(
+		[]adr.ADR{{
+			ID:     "2026-12-16-use-nats",
+			Path:   "docs/adr/2026-12-16-use-nats.md",
+			Title:  "Use Embedded NATS JetStream",
+			Status: adr.StatusImplemented,
+		}},
+		[]adr.ADR{{
+			ID:     "2026-12-17-adr-support",
+			Path:   "docs/adr/2026-12-17-adr-support.md",
+			Title:  "ADR Support & Enforcement",
+			Status: adr.StatusApproved,
+		}},
+	)
+
+	withADRs := BuildPlannerPromptWithSpecAndADRs(
+		"plans/adr.star",
+		"Implement ADR support",
+		"docs/cart/2026-12-17-adr-spec.md",
+		section,
+		[]string{"docs/adr/2026-12-18-zeta.md", "2026-12-17-adr-support", "2026-12-18-zeta", "  "},
+		[]string{"claude", "agy"},
+	)
+	for _, want := range []string{
+		"Read `docs/cart/2026-12-17-adr-spec.md` first",
+		"User goal:\nImplement ADR support",
+		"Implemented ADRs (binding architecture — read before making changes):",
+		"2026-12-16-use-nats [implemented]",
+		"Selected Approved ADRs (approved, not yet implemented — relevant to this task):",
+		"2026-12-17-adr-support [approved]",
+		"Selected Approved ADR IDs to wire into relevant `node(...)` and `merge(...)` steps via `adrs=[...]`: 2026-12-17-adr-support, 2026-12-18-zeta",
+		"Configured executors: agy, claude",
+	} {
+		if !strings.Contains(withADRs, want) {
+			t.Fatalf("planner prompt with ADRs missing %q:\n%s", want, withADRs)
+		}
+	}
+}
+
+func TestBuildADRProposePrompt(t *testing.T) {
+	// Empty/whitespace adrPath falls back deterministically and omits blank goal & adrSection.
+	pEmpty := BuildADRProposePrompt("", "", "")
+	pWhitespace := BuildADRProposePrompt("   ", "   ", "   ")
+	if pEmpty != pWhitespace {
+		t.Fatalf("expected empty and whitespace-only BuildADRProposePrompt calls to match")
+	}
+	if strings.Contains(pEmpty, "Proposed ADR topic / goal:") {
+		t.Fatalf("expected blank userGoal to be omitted:\n%s", pEmpty)
+	}
+	if !strings.Contains(pEmpty, "`docs/adr/YYYY-MM-DD-adr.md`") {
+		t.Fatalf("expected deterministic fallback path in default prompt:\n%s", pEmpty)
+	}
+
+	section := adr.FormatPromptSection(
+		[]adr.ADR{{
+			ID:     "2026-12-16-use-nats",
+			Path:   "docs/adr/2026-12-16-use-nats.md",
+			Title:  "Use Embedded NATS JetStream",
+			Status: adr.StatusImplemented,
+		}},
+		[]adr.ADR{{
+			ID:     "2026-12-17-adr-support",
+			Path:   "docs/adr/2026-12-17-adr-support.md",
+			Title:  "ADR Support & Enforcement",
+			Status: adr.StatusApproved,
+		}},
+	)
+
+	adrPath := "docs/adr/2026-12-18-sandbox-runner.md"
+	p := BuildADRProposePrompt("  "+adrPath+"  ", "  Design OS sandbox runner  ", "  "+section+"\n")
+	p2 := BuildADRProposePrompt(adrPath, "Design OS sandbox runner", section)
+	if p != p2 {
+		t.Fatalf("expected BuildADRProposePrompt to be deterministic across trimmed inputs")
+	}
+
+	for _, want := range []string{
+		"`" + adrPath + "`",
+		"English Markdown ADR",
+		"Do NOT implement repository code changes",
+		"Proposed ADR topic / goal:\nDesign OS sandbox runner",
+		"Implemented ADRs (binding architecture — read before making changes):",
+		"2026-12-16-use-nats [implemented]",
+		"Selected Approved ADRs (approved, not yet implemented — relevant to this task):",
+		"2026-12-17-adr-support [approved]",
+		"create `docs/adr/` if it does not exist",
+		"---",
+		"title:",
+		"status: proposed",
+		"date: YYYY-MM-DD",
+		"NEVER set `status: approved` or `status: implemented`",
+		"## Context",
+		"## Decision",
+		"## Consequences",
+		"## Alternatives Considered",
+		"if the workspace is a Git repository",
+		"stage and commit only `" + adrPath + "`",
+		"`git add -- " + adrPath + ` && git commit --only -m "adr: propose 2026-12-18-sandbox-runner" -- ` + adrPath + "`",
+		"never stage or commit unrelated working-tree files",
+		"if committing is not possible, report why clearly without modifying unrelated files",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("ADR propose prompt missing %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "`git commit`") {
+		t.Fatalf("ADR propose prompt must not contain generic `git commit` instruction:\n%s", p)
 	}
 }

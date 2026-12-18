@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 )
@@ -306,14 +307,15 @@ func (b *builder) collectWritesSince(tip, stopAt string) []string {
 
 func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
-		id         string
-		base       *snapshotVal
-		goal       string
-		inputsVal  starlark.Value
-		writeVal   starlark.Value
-		executor   string
-		oracleV    *oracleVal
-		retries    int
+		id        string
+		base      *snapshotVal
+		goal      string
+		inputsVal starlark.Value
+		writeVal  starlark.Value
+		adrsVal   starlark.Value
+		executor  string
+		oracleV   *oracleVal
+		retries   int
 	)
 	if err := starlark.UnpackArgs("node", args, kwargs,
 		"id", &id,
@@ -324,6 +326,7 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 		"executor", &executor,
 		"oracle", &oracleV,
 		"retries?", &retries,
+		"adrs?", &adrsVal,
 	); err != nil {
 		return nil, err
 	}
@@ -344,6 +347,10 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 	if err != nil {
 		return nil, fmt.Errorf("node %q: %w", id, err)
 	}
+	adrs, err := unpackADRs(adrsVal)
+	if err != nil {
+		return nil, fmt.Errorf("node %q: %w", id, err)
+	}
 	specCopy := oracleV.spec
 	return b.register(NodeIR{
 		ID:         id,
@@ -352,6 +359,7 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 		Goal:       goal,
 		Inputs:     inputs,
 		AllowWrite: allowWrite,
+		ADRs:       adrs,
 		Executor:   executor,
 		Oracle:     &specCopy,
 		Retries:    retries,
@@ -407,6 +415,7 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 		goal          string
 		inputsVal     starlark.Value
 		writeVal      starlark.Value
+		adrsVal       starlark.Value
 		executor      string
 		oracleV       *oracleVal
 		retries       int
@@ -421,6 +430,7 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 		"executor", &executor,
 		"oracle", &oracleV,
 		"retries?", &retries,
+		"adrs?", &adrsVal,
 	); err != nil {
 		return nil, err
 	}
@@ -448,6 +458,10 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 	if err != nil {
 		return nil, fmt.Errorf("merge %q: %w", id, err)
 	}
+	adrs, err := unpackADRs(adrsVal)
+	if err != nil {
+		return nil, fmt.Errorf("merge %q: %w", id, err)
+	}
 	specCopy := oracleV.spec
 	return b.register(NodeIR{
 		ID:           id,
@@ -457,6 +471,7 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 		Goal:         goal,
 		Inputs:       inputs,
 		AllowWrite:   allowWrite,
+		ADRs:         adrs,
 		Executor:     executor,
 		Oracle:       &specCopy,
 		Retries:      retries,
@@ -597,6 +612,31 @@ func unpackPatterns(field string, v starlark.Value) ([]string, error) {
 		}
 		out = append(out, norm)
 	}
+	return out, nil
+}
+
+func unpackADRs(v starlark.Value) ([]string, error) {
+	raw, err := unpackStringList("adrs", v)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		id, err := adr.NormalizeRef(r)
+		if err != nil {
+			return nil, fmt.Errorf("adrs: %w", err)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	sort.Strings(out)
 	return out, nil
 }
 

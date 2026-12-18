@@ -5,11 +5,20 @@ import (
 	"path"
 	"sort"
 	"strings"
+
+	"github.com/faultysegment/cart/cartd/internal/adr"
 )
 
 // BuildAnalysisPrompt constructs a deterministic initial prompt for interactive
 // requirements-analysis ("grill-with-doc") sessions (`StartPTY(PTY_KIND_ANALYSIS)`).
 func BuildAnalysisPrompt(specPath string, userGoal string) string {
+	return BuildAnalysisPromptWithADRs(specPath, userGoal, "")
+}
+
+// BuildAnalysisPromptWithADRs constructs a deterministic initial prompt for interactive
+// requirements-analysis ("grill-with-doc") sessions (`StartPTY(PTY_KIND_ANALYSIS)`),
+// optionally injecting a structured ADR index block (Implemented + selected Approved ADRs).
+func BuildAnalysisPromptWithADRs(specPath string, userGoal string, adrSection string) string {
 	target := strings.TrimSpace(specPath)
 	if target == "" {
 		target = DefaultSpecFallback
@@ -21,6 +30,9 @@ func BuildAnalysisPrompt(specPath string, userGoal string) string {
 	b.WriteString("Do NOT implement repository code changes and do NOT write `plan.star` yet; your sole deliverable is the finalized English Markdown specification.\n\n")
 	if goal := strings.TrimSpace(userGoal); goal != "" {
 		fmt.Fprintf(&b, "User goal:\n%s\n\n", goal)
+	}
+	if adrs := strings.TrimSpace(adrSection); adrs != "" {
+		fmt.Fprintf(&b, "%s\n\n", adrs)
 	}
 	b.WriteString("Analysis rules:\n")
 	b.WriteString("- Inspect the codebase first so you never ask questions that the repository already answers.\n")
@@ -41,17 +53,24 @@ func BuildPlannerPrompt(planPath string, userGoal string, availableHarnesses []s
 // BuildPlannerPromptWithSpec constructs a deterministic initial prompt for interactive LLM planning sessions
 // (`StartPTY(PTY_KIND_PLANNING)`), optionally referencing an approved Markdown specification at specPath.
 func BuildPlannerPromptWithSpec(planPath string, userGoal string, specPath string, availableHarnesses []string) string {
+	return BuildPlannerPromptWithSpecAndADRs(planPath, userGoal, specPath, "", nil, availableHarnesses)
+}
+
+// BuildPlannerPromptWithSpecAndADRs constructs a deterministic initial prompt for interactive LLM planning sessions
+// (`StartPTY(PTY_KIND_PLANNING)`), optionally referencing an approved Markdown specification at specPath,
+// injecting a structured ADR index block, and listing selected Approved ADR IDs to wire into relevant nodes.
+func BuildPlannerPromptWithSpecAndADRs(planPath string, userGoal string, specPath string, adrSection string, selectedApprovedIDs []string, availableHarnesses []string) string {
 	target := strings.TrimSpace(planPath)
 	if target == "" {
 		target = "plan.star"
 	}
 
-	seen := make(map[string]bool, len(availableHarnesses))
+	seenHarnesses := make(map[string]bool, len(availableHarnesses))
 	harnesses := make([]string, 0, len(availableHarnesses))
 	for _, h := range availableHarnesses {
 		h = strings.TrimSpace(h)
-		if h != "" && !seen[h] {
-			seen[h] = true
+		if h != "" && !seenHarnesses[h] {
+			seenHarnesses[h] = true
 			harnesses = append(harnesses, h)
 		}
 	}
@@ -60,6 +79,23 @@ func BuildPlannerPromptWithSpec(planPath string, userGoal string, specPath strin
 	if len(harnesses) > 0 {
 		harnessList = strings.Join(harnesses, ", ")
 	}
+
+	seenApproved := make(map[string]bool, len(selectedApprovedIDs))
+	approvedIDs := make([]string, 0, len(selectedApprovedIDs))
+	for _, raw := range selectedApprovedIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if norm, err := adr.NormalizeRef(id); err == nil {
+			id = norm
+		}
+		if !seenApproved[id] {
+			seenApproved[id] = true
+			approvedIDs = append(approvedIDs, id)
+		}
+	}
+	sort.Strings(approvedIDs)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are helping the user draft a `cart` execution plan file at `%s`.\n", target)
@@ -70,15 +106,59 @@ func BuildPlannerPromptWithSpec(planPath string, userGoal string, specPath strin
 	if goal := strings.TrimSpace(userGoal); goal != "" {
 		fmt.Fprintf(&b, "User goal:\n%s\n\n", goal)
 	}
+	if adrs := strings.TrimSpace(adrSection); adrs != "" {
+		fmt.Fprintf(&b, "%s\n\n", adrs)
+	}
+	if len(approvedIDs) > 0 {
+		fmt.Fprintf(&b, "Selected Approved ADR IDs to wire into relevant `node(...)` and `merge(...)` steps via `adrs=[...]`: %s\n\n", strings.Join(approvedIDs, ", "))
+	}
 	b.WriteString("Plan DSL rules (pure Starlark — no `while`, no recursion, no side effects, use `+` instead of adjacent multiline strings):\n")
 	b.WriteString("- File MUST define `def plan(root):` and return the final snapshot.\n")
 	b.WriteString("- Available builtins:\n")
-	b.WriteString("  - `node(id, base, goal, inputs=[...], allow_write=[...], executor=..., oracle=..., retries=1)`\n")
+	b.WriteString("  - `node(id, base, goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)`\n")
 	b.WriteString("  - `join(snapA, snapB, ..., id=...)` (branches since LCA MUST have disjoint `allow_write` globs)\n")
-	b.WriteString("  - `merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], executor=..., oracle=..., retries=1)`\n")
+	b.WriteString("  - `merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)`\n")
 	b.WriteString("  - `gate(id, base, prompt, inspect=[...])` (pauses for explicit human review/approval)\n")
 	b.WriteString("  - Oracles: `cmd(\"...\")` (non-hermetic by default), `hermetic(oracle, env_vars=[...], toolchain=[...])`, `all_of(o1, o2, ...)`\n")
+	b.WriteString("- ADRs (`adrs=[...]` on `node(...)` and `merge(...)`): all `Implemented` ADRs are automatically included for every node; use `adrs=[...]` only to attach related `Approved` ADRs (canonical IDs or `docs/adr/<id>.md` paths) to relevant nodes (`Proposed` ADRs cannot be referenced until human-approved).\n")
 	fmt.Fprintf(&b, "- Configured executors: %s\n", harnessList)
 	fmt.Fprintf(&b, "- Write the resulting plan to `%s`. When done, tell the user they can exit to review and run it in `cart tui`.\n", target)
+	return b.String()
+}
+
+// BuildADRProposePrompt constructs a deterministic initial prompt for interactive
+// ADR proposal sessions (`StartPTY(PTY_KIND_ADR_PROPOSE)`).
+func BuildADRProposePrompt(adrPath string, userGoal string, adrSection string) string {
+	target := strings.TrimSpace(adrPath)
+	if target == "" {
+		target = adr.DefaultDir + "/YYYY-MM-DD-adr.md"
+	}
+	base := path.Base(strings.ReplaceAll(target, "\\", "/"))
+	stem := strings.TrimSuffix(base, ".md")
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are facilitating an interactive Architecture Decision Record (ADR) drafting session to produce a single English Markdown ADR proposal at `%s`.\n", target)
+	b.WriteString("Do NOT implement repository code changes and do NOT write `plan.star`; your sole deliverable is the proposed ADR file.\n\n")
+	if goal := strings.TrimSpace(userGoal); goal != "" {
+		fmt.Fprintf(&b, "Proposed ADR topic / goal:\n%s\n\n", goal)
+	}
+	if adrs := strings.TrimSpace(adrSection); adrs != "" {
+		fmt.Fprintf(&b, "%s\n\n", adrs)
+	}
+	b.WriteString("ADR proposal rules:\n")
+	b.WriteString("- Inspect the codebase and any listed Implemented or Selected Approved ADRs first so the new proposal stays consistent with existing architecture.\n")
+	b.WriteString("- Collaborate with and interview the user one question at a time—offering concrete recommendations and trade-offs—until the architectural decision is clear and unambiguous.\n")
+	fmt.Fprintf(&b, "- Write and iteratively refine a single English Markdown ADR at `%s` (create `%s/` if it does not exist).\n", target, adr.DefaultDir)
+	b.WriteString("- The file MUST begin at byte 0 with a `---` frontmatter block containing these required single-line keys:\n")
+	b.WriteString("  ```markdown\n")
+	b.WriteString("  ---\n")
+	b.WriteString("  title: <concise ADR title>\n")
+	b.WriteString("  status: proposed\n")
+	b.WriteString("  date: YYYY-MM-DD\n")
+	b.WriteString("  ---\n")
+	b.WriteString("  ```\n")
+	b.WriteString("- You MUST set `status: proposed`. NEVER set `status: approved` or `status: implemented` (humans exclusively own ADR approval and implementation confirmation).\n")
+	b.WriteString("- Include clear standard ADR sections in the Markdown body: `## Context`, `## Decision`, `## Consequences`, and `## Alternatives Considered`.\n")
+	fmt.Fprintf(&b, "- Once the user agrees the proposal is ready, if the workspace is a Git repository, stage and commit only `%s` (e.g., `git add -- %s && git commit --only -m \"adr: propose %s\" -- %s` — never stage or commit unrelated working-tree files or already-staged files; if committing is not possible, report why clearly without modifying unrelated files), and then tell them they can exit to review and approve `%s`.\n", target, target, stem, target, target)
 	return b.String()
 }
