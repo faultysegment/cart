@@ -1,8 +1,11 @@
-# Daemon & Client Control Plane Architecture Design
+# Specification: Daemon & Client Control Plane Architecture
 
-**Date:** 2026-12-15  
-**Status:** Approved  
-**Scope:** Process topology, daemon/client separation (`cartd` + native GPU GUI & headless CLI clients), transport-agnostic control protocol (local and remote network), and workflow-scoped interactive PTY sessions.
+- **Date:** 2026-12-15
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-15-daemon-client-architecture-spec.md`
+- **Scope:** Process topology, daemon/client separation (`cartd` + native GPU GUI & headless CLI clients), transport-agnostic control protocol (local and remote network), and workflow-scoped interactive PTY sessions.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-15-daemon-client-architecture-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-daemon-client-grpc-protocol`, `2026-12-18-interactive-pty-workflows-and-tui` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -32,7 +35,7 @@ Modern agent-aware terminals (such as Herdr and Rex) solve visibility and sessio
 - Choosing the Snapshot storage backend.
 
 ### Anti-Goals
-- **No drift into an interactive chat multiplexer:** Interactive PTYs must never turn `cart` into an open-ended, self-steering agent loop ([AGENTS.md](../../../AGENTS.md), Core Thesis).
+- **No drift into an interactive chat multiplexer:** Interactive PTYs must never turn `cart` into an open-ended, self-steering agent loop ([AGENTS.md](../../AGENTS.md), Core Thesis).
 - **No privileged daemon coupling to UI state:** GUI crashes or disconnects must never corrupt a running Execution Graph, Snapshot chain, or Run Log.
 - **No unauthenticated plaintext network listeners:** Never expose an unauthenticated or unencrypted TCP listener on `0.0.0.0`; network mode requires explicit opt-in with TLS and authentication.
 
@@ -40,8 +43,8 @@ Modern agent-aware terminals (such as Herdr and Rex) solve visibility and sessio
 
 ## Constraints
 
-- Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 1–5 (deterministic control flow, frozen approved graphs, replayable run logs, immutable Snapshots, default distrust).
-- Must compose cleanly with the [Executor Harnesses design](./2026-12-14-executor-harnesses-design.md) (`cart` never authenticates users; local subprocesses behind a pluggable `Runner`), the [Plan DSL design](./2026-12-15-plan-dsl-design.md) (Plan as single source of truth; Starlark `eval` → frozen graph), and the [Tech Stack design](./2026-12-15-tech-stack-design.md) (Go `cartd`/CLI + Rust GPUI/`libghostty-vt` GUI).
+- Must uphold [AGENTS.md](../../AGENTS.md) Invariants 1–5 (deterministic control flow, frozen approved graphs, replayable run logs, immutable Snapshots, default distrust).
+- Must compose cleanly with the [Executor Harnesses design](./2026-12-14-executor-harnesses-spec.md) (`cart` never authenticates users; local subprocesses behind a pluggable `Runner`), the [Plan DSL design](./2026-12-15-plan-dsl-spec.md) (Plan as single source of truth; Starlark `eval` → frozen graph), and the [Tech Stack design](./2026-12-15-tech-stack-spec.md) (Go `cartd`/CLI + Rust GPUI/`libghostty-vt` GUI).
 
 ---
 
@@ -117,5 +120,5 @@ Build a full Herdr/Rex-style general-purpose terminal multiplexer for arbitrary 
 ## Left to the Builder
 
 - Exact Protobuf/gRPC schema definitions (or switch to JSON-RPC if chosen at approval) and PTY ring-buffer sizing/resize (`SIGWINCH`) coordination between `cartd` and `cart-gui`.
-- Exact state machine and human-intervention action set when a Node pauses (aligned with Open Question #5 in [AGENTS.md](../../../AGENTS.md): manual Snapshot completion vs Plan revision vs boundary widening vs rollback).
+- Exact state machine and human-intervention action set when a Node pauses (aligned with Open Question #5 in [AGENTS.md](../../AGENTS.md): manual Snapshot completion vs Plan revision vs boundary widening vs rollback).
 - Exact idle-shutdown policy for auto-started `cartd` when no runs or PTY sessions are active.

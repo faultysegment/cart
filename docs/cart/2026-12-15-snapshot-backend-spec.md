@@ -1,8 +1,11 @@
-# Snapshot Backend & Workspace Isolation Design
+# Specification: Snapshot Backend & Workspace Isolation
 
-**Date:** 2026-12-15  
-**Status:** Approved (updated: v1 isolated `git worktree` from `cartd` private bare store, no container daemon)  
-**Scope:** How `cartd` stores immutable Snapshots, provisions isolated per-attempt `git worktree` workspaces from its private bare Git store, enforces formal `allow_write` boundaries, executes deterministic `join` and `merge` operations, and exports per-step branches to the user's repository.
+- **Date:** 2026-12-15
+- **Status:** Approved (updated: v1 isolated `git worktree` from `cartd` private bare store, no container daemon)
+- **Target File:** `docs/cart/2026-12-15-snapshot-backend-spec.md`
+- **Scope:** How `cartd` stores immutable Snapshots, provisions isolated per-attempt `git worktree` workspaces from its private bare Git store, enforces formal `allow_write` boundaries, executes deterministic `join` and `merge` operations, and exports per-step branches to the user's repository.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-15-snapshot-backend-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-git-snapshot-backend` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -37,7 +40,7 @@ Creating worktrees directly inside the user's own `.git` repository exposes full
 
 ## Constraints
 
-- Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 2, 3, 4, and 5 (immutable Snapshots, content-addressed keys for Effect caching, formal boundary enforcement before Oracle, clean rollback).
+- Must uphold [AGENTS.md](../../AGENTS.md) Invariants 2, 3, 4, and 5 (immutable Snapshots, content-addressed keys for Effect caching, formal boundary enforcement before Oracle, clean rollback).
 - Must work cleanly inside pure Go `cartd` (`CGO_ENABLED=0`) on Linux and macOS using only standard `git` with zero root privileges or external daemons.
 
 ---
@@ -85,7 +88,7 @@ Before invoking the external Oracle, `cartd` inspects `git diff-tree --no-rename
 - Any violation fails the attempt cleanly (discarding the candidate worktree and counting against the Node's bounded `retries` with a compressed boundary-violation summary).
 
 ### 4. Deterministic `join` & Semantic `merge` on Git Trees
-- **`join(S_A, S_B, ...)`:** `cartd` computes the non-overlapping tree deltas `diff(LCA, S_i)` (guaranteed disjoint by static `eval` check in [Plan DSL design](./2026-12-15-plan-dsl-design.md) and verified by formal boundary checks), composes the combined Git tree deterministically via Git index/tree plumbing without touching any working tree, records a multi-parent accepted commit, and exports its step branch.
+- **`join(S_A, S_B, ...)`:** `cartd` computes the non-overlapping tree deltas `diff(LCA, S_i)` (guaranteed disjoint by static `eval` check in [Plan DSL design](./2026-12-15-plan-dsl-spec.md) and verified by formal boundary checks), composes the combined Git tree deterministically via Git index/tree plumbing without touching any working tree, records a multi-parent accepted commit, and exports its step branch.
 - **`merge(base, candidates=[S_A, S_B, ...])`:** `cartd` provisions the orphan `base` worktree plus read-only candidate diffs/views in a sibling read-only directory referenced in the merge prompt, runs the merge Executor, verifies `allow_write` and Oracle on the captured `candidate`, and records a multi-parent accepted commit linking the merged branches.
 
 ### 5. Initial Root Snapshot Capture *(Proposed Default)*

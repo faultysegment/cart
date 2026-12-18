@@ -1,8 +1,11 @@
-# Oracle Execution, Non-Hermetic Checks & Prototype Scope Design
+# Specification: Oracle Execution, Non-Hermetic Checks & Prototype Scope
 
-**Date:** 2026-12-16  
-**Status:** Approved  
-**Scope:** Safe-by-default non-hermetic Oracle semantics (resolving Open Question #3 in [AGENTS.md](../../../AGENTS.md)), retry failure summaries, and explicit scope boundaries for the initial **prototype** build.
+- **Date:** 2026-12-16
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-16-oracle-hermeticity-and-prototype-scope-spec.md`
+- **Scope:** Safe-by-default non-hermetic Oracle semantics (resolving Open Question #3 in [AGENTS.md](../../AGENTS.md)), retry failure summaries, and explicit scope boundaries for the initial **prototype** build.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-16-oracle-hermeticity-and-prototype-scope-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-boundary-checks-and-external-oracles` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -25,7 +28,7 @@ At the same time, our immediate goal is a **working prototype** (not a polished 
 ### Non-Goals
 - Full mTLS certificate authority / automated remote pairing UX in the prototype (simple TLS + static bearer token is sufficient for prototype remote testing).
 - Native Windows `cartd` (ConPTY) or Windows MSVC DLL packaging for `cart-gui` during the prototype (Linux-first; architecture remains cross-platform compatible).
-- Prematurely finalizing empirical Open Questions #1 (`step granularity`) and #2 (`project overview for the planner`) in [AGENTS.md](../../../AGENTS.md)—these will be tuned by running the prototype on real tasks.
+- Prematurely finalizing empirical Open Questions #1 (`step granularity`) and #2 (`project overview for the planner`) in [AGENTS.md](../../AGENTS.md)—these will be tuned by running the prototype on real tasks.
 
 ### Anti-Goals
 - **No implicit cross-run caching of arbitrary shell commands:** Caching is strictly opt-in via `hermetic(...)`.

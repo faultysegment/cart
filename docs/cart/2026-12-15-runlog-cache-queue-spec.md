@@ -1,14 +1,17 @@
-# Run Log, Effect Cache & Queue Design
+# Specification: Run Log, Effect Cache & Queue
 
-**Date:** 2026-12-15  
-**Status:** Approved  
-**Scope:** Event-sourced Run Log, lightweight embedded work queues, Effect Cache, prefix-replay indexing, and blob storage inside `cartd` using Embedded NATS JetStream (`CGO_ENABLED=0`).
+- **Date:** 2026-12-15
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-15-runlog-cache-queue-spec.md`
+- **Scope:** Event-sourced Run Log, lightweight embedded work queues, Effect Cache, prefix-replay indexing, and blob storage inside `cartd` using Embedded NATS JetStream (`CGO_ENABLED=0`).
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-15-runlog-cache-queue-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-embedded-nats-runlog-and-cache` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
 ## Intent & Why
 
-Invariant 1 and Invariant 3 in [AGENTS.md](../../../AGENTS.md) require:
+Invariant 1 and Invariant 3 in [AGENTS.md](../../AGENTS.md) require:
 1. A strict functional boundary between pure deterministic control logic and external effects.
 2. An append-only **Run Log** so crash recovery, debugging, live UI streaming, and downstream reruns replay recorded decisions instead of rolling the dice again.
 3. Memoized **Effect Caching** keyed by call arguments + exact Snapshot + environment, and deduplicated non-repeatable external actions tagged by step and attempt identity.
@@ -42,8 +45,8 @@ Because `cart` is primarily a local developer tool following the **self-containe
 ## Constraints
 
 - Must keep `cartd` 100% pure Go (`CGO_ENABLED=0`).
-- Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 1, 3, and 4 and the **self-contained binaries** convention.
-- Must compose cleanly with [Human Intervention & Gates](./2026-12-15-human-intervention-and-gates-design.md) (prefix replay after `plan.star` edits, `gate` pauses, `paused:failed` / `paused:blocked` transitions) and [Snapshot Backend](./2026-12-15-snapshot-backend-design.md) (`Snapshot ID = Git tree SHA`).
+- Must uphold [AGENTS.md](../../AGENTS.md) Invariants 1, 3, and 4 and the **self-contained binaries** convention.
+- Must compose cleanly with [Human Intervention & Gates](./2026-12-15-human-intervention-and-gates-spec.md) (prefix replay after `plan.star` edits, `gate` pauses, `paused:failed` / `paused:blocked` transitions) and [Snapshot Backend](./2026-12-15-snapshot-backend-spec.md) (`Snapshot ID = Git tree SHA`).
 
 ---
 
@@ -71,7 +74,7 @@ Relational SQLite database in WAL mode storing events, queue rows, and caches.
 
 ### 1. Embedded In-Process NATS JetStream *(User Decision)*
 - `cartd` starts an embedded `nats-server` configured with `DontListen: true` (in-process connections via `nats.InProcessServer`—no external network listener opened) and JetStream file storage under `cartd`'s local state directory.
-- Zero external broker processes; respects the self-contained binaries principle in [AGENTS.md](../../../AGENTS.md).
+- Zero external broker processes; respects the self-contained binaries principle in [AGENTS.md](../../AGENTS.md).
 
 ### 2. Pure Functional Core ↔ Side-Effect Shell
 - All Run state transitions live in a pure reducer:
