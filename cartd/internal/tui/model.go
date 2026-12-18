@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 )
@@ -99,6 +101,27 @@ type Model struct {
 
 	// Doctor modal cursor
 	doctorCursor int
+
+	// ADR manager, review, and propose modal fields
+	adrs                 []*cartv1.ADRInfo
+	adrValidationErrors  []*cartv1.ADRValidationError
+	adrsLoading          bool
+	adrsErr              string
+	adrCursor            int
+	adrCommit            bool
+	adrReviewID          string
+	adrReviewPath        string
+	adrReviewInfo        *cartv1.ADRInfo
+	adrReviewContent     string
+	adrReviewErr         string
+	adrReviewScroll      int
+	adrPathInput         textinput.Model
+	adrPathAuto          bool
+	adrProposeFocusField int // 0=topic, 1=adr_path, 2=harness
+
+	// Pre-selected Approved ADRs forwarded to ModalPlan
+	selectedADRs         map[string]bool
+	lastPlanSelectedADRs []string
 }
 
 // NewModel constructs a Bubble Tea Model wired to client and cfg.
@@ -126,6 +149,11 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 	pi.Placeholder = "plan.star"
 	pi.SetValue(cfg.PlanPath)
 
+	ai := textinput.New()
+	ai.CharLimit = 256
+	ai.Width = 56
+	ai.Placeholder = "docs/adr/YYYY-MM-DD-topic.md"
+
 	vp := viewport.New(76, 10)
 
 	return &Model{
@@ -140,7 +168,9 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 		textInput:     ti,
 		specPathInput: si,
 		planPathInput: pi,
+		adrPathInput:  ai,
 		planHarnesses: []string{"agy", "claude", "mock", "shell"},
+		selectedADRs:  make(map[string]bool),
 	}
 }
 
@@ -560,6 +590,169 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, doctorCmd(m.client)
 
+	case adrsLoadedMsg:
+		m.adrsLoading = false
+		if msg.err != nil {
+			m.adrsErr = msg.err.Error()
+			m.setStatus("ListADRs failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.adrsErr = ""
+		prevID := ""
+		if sel := m.selectedADR(); sel != nil {
+			prevID = sel.GetId()
+		}
+		sorted := append([]*cartv1.ADRInfo(nil), msg.adrs...)
+		sort.Slice(sorted, func(i, j int) bool {
+			return sorted[i].GetId() < sorted[j].GetId()
+		})
+		m.adrs = sorted
+		m.adrValidationErrors = msg.validationErrors
+		if len(m.adrs) == 0 {
+			m.adrCursor = 0
+		} else {
+			found := false
+			if prevID != "" {
+				for i, a := range m.adrs {
+					if a.GetId() == prevID {
+						m.adrCursor = i
+						found = true
+						break
+					}
+				}
+			}
+			if !found && m.adrCursor >= len(m.adrs) {
+				m.adrCursor = len(m.adrs) - 1
+			}
+			if m.adrCursor < 0 {
+				m.adrCursor = 0
+			}
+		}
+		return m, nil
+
+	case adrLoadedMsg:
+		m.modal = ModalADRReview
+		m.adrReviewScroll = 0
+		if msg.id != "" {
+			m.adrReviewID = msg.id
+		}
+		if msg.err != nil {
+			m.adrReviewInfo = nil
+			m.adrReviewContent = ""
+			m.adrReviewErr = msg.err.Error()
+			if strings.TrimSpace(m.adrReviewPath) == "" && msg.id != "" {
+				if norm, err := adr.NormalizeRef(msg.id); err == nil {
+					m.adrReviewPath = adr.PathForID(norm)
+				} else {
+					m.adrReviewPath = msg.id
+				}
+			}
+			return m, nil
+		}
+		m.adrReviewInfo = msg.info
+		m.adrReviewContent = msg.content
+		m.adrReviewErr = ""
+		if msg.info != nil {
+			m.adrReviewID = msg.info.GetId()
+			if p := strings.TrimSpace(msg.info.GetPath()); p != "" {
+				m.adrReviewPath = p
+			}
+			for i, a := range m.adrs {
+				if a.GetId() == msg.info.GetId() {
+					m.adrs[i] = msg.info
+					break
+				}
+			}
+		}
+		return m, nil
+
+	case adrTransitionedMsg:
+		if msg.err != nil {
+			m.setStatus("Transition ADR failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		id := msg.id
+		if msg.resp.GetInfo() != nil && msg.resp.GetInfo().GetId() != "" {
+			id = msg.resp.GetInfo().GetId()
+		}
+		verb := "Updated"
+		switch msg.targetStatus {
+		case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+			verb = "Approved"
+		case cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED:
+			verb = "Marked implemented"
+		}
+		if msg.resp.GetCommitted() {
+			sha := msg.resp.GetCommitSha()
+			if len(sha) > 12 {
+				sha = sha[:12]
+			}
+			if sha != "" {
+				m.setStatus(fmt.Sprintf("%s ADR %s (committed %s)", verb, id, sha), false)
+			} else {
+				m.setStatus(fmt.Sprintf("%s ADR %s (committed)", verb, id), false)
+			}
+		} else {
+			m.setStatus(fmt.Sprintf("%s ADR %s (updated in working tree)", verb, id), false)
+		}
+		if msg.resp.GetInfo() != nil {
+			for i, a := range m.adrs {
+				if a.GetId() == id {
+					m.adrs[i] = msg.resp.GetInfo()
+					break
+				}
+			}
+			if m.modal == ModalADRReview && (m.adrReviewID == id || m.adrReviewInfo.GetId() == id) {
+				m.adrReviewInfo = msg.resp.GetInfo()
+			}
+		}
+		cmds := []tea.Cmd{listADRsCmd(m.client, m.cfg.RepoDir)}
+		if m.modal == ModalADRReview && id != "" {
+			cmds = append(cmds, getADRCmd(m.client, m.cfg.RepoDir, id))
+		}
+		return m, tea.Batch(cmds...)
+
+	case adrProposePTYStartedMsg:
+		if msg.err != nil {
+			m.setStatus("Start ADR propose PTY failed: "+msg.err.Error(), true)
+			return m, nil
+		}
+		m.modal = ModalNone
+		adrPath := msg.adrPath
+		return m, m.exec.AttachPTY(msg.sessionID, func(code int, err error) tea.Msg {
+			return adrProposePTYExitedMsg{adrPath: adrPath, exitCode: code, err: err}
+		})
+
+	case adrProposePTYExitedMsg:
+		if msg.err != nil {
+			m.setStatus("ADR propose PTY error: "+msg.err.Error(), true)
+		}
+		ref := strings.TrimSpace(msg.adrPath)
+		id := ref
+		if norm, err := adr.NormalizeRef(ref); err == nil {
+			id = norm
+		}
+		m.adrReviewID = id
+		m.adrReviewPath = ref
+		m.adrReviewScroll = 0
+		return m, tea.Batch(
+			listADRsCmd(m.client, m.cfg.RepoDir),
+			getADRCmd(m.client, m.cfg.RepoDir, id),
+		)
+
+	case adrEditorExitedMsg:
+		if msg.err != nil {
+			m.setStatus("Editor error: "+msg.err.Error(), true)
+		}
+		m.adrReviewID = msg.id
+		if msg.adrPath != "" {
+			m.adrReviewPath = msg.adrPath
+		}
+		return m, tea.Batch(
+			listADRsCmd(m.client, m.cfg.RepoDir),
+			getADRCmd(m.client, m.cfg.RepoDir, msg.id),
+		)
+
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			m.stopSubscription()
@@ -574,6 +767,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m.modal {
 	case ModalAnalyze:
 		return m, m.updateAnalyzeInput(msg)
+	case ModalADRPropose:
+		return m, m.updateADRProposeInput(msg)
 	case ModalPlan:
 		var cmd tea.Cmd
 		switch m.planFocusField {
@@ -783,6 +978,13 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.doctorCursor = 0
 		}
 		return m, doctorCmd(m.client)
+
+	case "A":
+		m.setStatus("", false)
+		m.modal = ModalADRs
+		m.adrsLoading = true
+		m.adrsErr = ""
+		return m, listADRsCmd(m.client, m.cfg.RepoDir)
 	}
 	return m, nil
 }
@@ -924,7 +1126,9 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.cfg.PlanPath = planPath
 			m.lastPlanSpecPath = specPath
-			return m, startPlanningPTYCmd(m.client, harness, m.cfg.RepoDir, goal, planPath, specPath)
+			selectedADRs := m.selectedADRList()
+			m.lastPlanSelectedADRs = selectedADRs
+			return m, startPlanningPTYCmd(m.client, harness, m.cfg.RepoDir, goal, planPath, specPath, selectedADRs)
 		}
 		var cmd tea.Cmd
 		switch m.planFocusField {
@@ -984,7 +1188,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.planPreflightSeq++
 			m.planPreflightLoading = false
-			m.openPlanModal(m.lastPlanSpecPath)
+			m.openPlanModalWithADRs(m.lastPlanSpecPath, m.lastPlanSelectedADRs)
 			return m, nil
 		case "e":
 			if m.cfg.IsRemote {
@@ -1169,6 +1373,226 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, doctorCmd(m.client)
 		}
 		return m, nil
+
+	case ModalADRs:
+		switch k {
+		case "esc", "q":
+			m.modal = ModalNone
+			return m, nil
+		case "up", "k":
+			if m.adrCursor > 0 {
+				m.adrCursor--
+			}
+			return m, nil
+		case "down", "j":
+			if m.adrCursor+1 < len(m.adrs) {
+				m.adrCursor++
+			}
+			return m, nil
+		case "enter":
+			sel := m.selectedADR()
+			if sel == nil {
+				return m, nil
+			}
+			m.setStatus("", false)
+			m.adrReviewID = sel.GetId()
+			m.adrReviewPath = sel.GetPath()
+			m.adrReviewInfo = sel
+			m.adrReviewScroll = 0
+			return m, getADRCmd(m.client, m.cfg.RepoDir, sel.GetId())
+		case "n":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): proposing a new ADR via local PTY is disabled.", true)
+				return m, nil
+			}
+			m.openADRProposeModal("")
+			return m, nil
+		case "a":
+			sel := m.selectedADR()
+			if sel == nil {
+				m.setStatus("No ADR selected", true)
+				return m, nil
+			}
+			if sel.GetStatus() != cartv1.ADRStatus_ADR_STATUS_PROPOSED {
+				m.setStatus(fmt.Sprintf("ADR %q is %s; only proposed ADRs can be approved", sel.GetId(), adrStatusLabel(sel.GetStatus())), true)
+				return m, nil
+			}
+			m.setStatus("", false)
+			return m, transitionADRCmd(m.client, m.cfg.RepoDir, sel.GetId(), cartv1.ADRStatus_ADR_STATUS_APPROVED, m.adrCommit)
+		case "i":
+			sel := m.selectedADR()
+			if sel == nil {
+				m.setStatus("No ADR selected", true)
+				return m, nil
+			}
+			if sel.GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+				m.setStatus(fmt.Sprintf("ADR %q is %s; only approved ADRs can be marked implemented", sel.GetId(), adrStatusLabel(sel.GetStatus())), true)
+				return m, nil
+			}
+			m.setStatus("", false)
+			return m, transitionADRCmd(m.client, m.cfg.RepoDir, sel.GetId(), cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, m.adrCommit)
+		case "c":
+			m.adrCommit = !m.adrCommit
+			return m, nil
+		case "r":
+			m.setStatus("", false)
+			m.adrsLoading = true
+			m.adrsErr = ""
+			return m, listADRsCmd(m.client, m.cfg.RepoDir)
+		}
+		return m, nil
+
+	case ModalADRReview:
+		switch k {
+		case "esc":
+			m.setStatus("", false)
+			m.modal = ModalADRs
+			return m, listADRsCmd(m.client, m.cfg.RepoDir)
+		case "up", "k":
+			if m.adrReviewScroll > 0 {
+				m.adrReviewScroll--
+			}
+			return m, nil
+		case "down", "j":
+			maxScroll := m.adrReviewMaxScroll()
+			if m.adrReviewScroll < maxScroll {
+				m.adrReviewScroll++
+			}
+			return m, nil
+		case "pgup":
+			m.adrReviewScroll -= 10
+			if m.adrReviewScroll < 0 {
+				m.adrReviewScroll = 0
+			}
+			return m, nil
+		case "pgdown":
+			maxScroll := m.adrReviewMaxScroll()
+			m.adrReviewScroll += 10
+			if m.adrReviewScroll > maxScroll {
+				m.adrReviewScroll = maxScroll
+			}
+			return m, nil
+		case "g", "home":
+			m.adrReviewScroll = 0
+			return m, nil
+		case "G", "end":
+			m.adrReviewScroll = m.adrReviewMaxScroll()
+			return m, nil
+		case "c":
+			m.adrCommit = !m.adrCommit
+			return m, nil
+		case "a":
+			if m.adrReviewInfo == nil {
+				return m, nil
+			}
+			if m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_PROPOSED {
+				m.setStatus(fmt.Sprintf("ADR %q is %s; only proposed ADRs can be approved", m.adrReviewInfo.GetId(), adrStatusLabel(m.adrReviewInfo.GetStatus())), true)
+				return m, nil
+			}
+			m.setStatus("", false)
+			return m, transitionADRCmd(m.client, m.cfg.RepoDir, m.adrReviewInfo.GetId(), cartv1.ADRStatus_ADR_STATUS_APPROVED, m.adrCommit)
+		case "i":
+			if m.adrReviewInfo == nil {
+				return m, nil
+			}
+			if m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+				m.setStatus(fmt.Sprintf("ADR %q is %s; only approved ADRs can be marked implemented", m.adrReviewInfo.GetId(), adrStatusLabel(m.adrReviewInfo.GetStatus())), true)
+				return m, nil
+			}
+			m.setStatus("", false)
+			return m, transitionADRCmd(m.client, m.cfg.RepoDir, m.adrReviewInfo.GetId(), cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, m.adrCommit)
+		case "p":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled.", true)
+				return m, nil
+			}
+			if m.adrReviewInfo == nil {
+				return m, nil
+			}
+			if m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+				m.setStatus(fmt.Sprintf("ADR %q is %s; only approved ADRs can be pre-selected for planning", m.adrReviewInfo.GetId(), adrStatusLabel(m.adrReviewInfo.GetStatus())), true)
+				return m, nil
+			}
+			m.openPlanModalWithADRs(m.lastSessionSpecPath, []string{m.adrReviewInfo.GetId()})
+			return m, nil
+		case "e":
+			if m.cfg.IsRemote {
+				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
+				return m, nil
+			}
+			adrPath := strings.TrimSpace(m.adrReviewPath)
+			if adrPath == "" && m.adrReviewInfo != nil {
+				adrPath = strings.TrimSpace(m.adrReviewInfo.GetPath())
+			}
+			if adrPath == "" && m.adrReviewID != "" {
+				if norm, err := adr.NormalizeRef(m.adrReviewID); err == nil {
+					adrPath = adr.PathForID(norm)
+				}
+			}
+			if adrPath == "" {
+				m.setStatus("Cannot determine ADR file path to edit", true)
+				return m, nil
+			}
+			fullPath := resolveRepoPath(m.cfg.RepoDir, adrPath)
+			if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+				m.setStatus(fmt.Sprintf("Create ADR directory failed: %v", err), true)
+				return m, nil
+			}
+			id := m.adrReviewID
+			if id == "" {
+				if norm, err := adr.NormalizeRef(adrPath); err == nil {
+					id = norm
+				} else {
+					id = adrPath
+				}
+			}
+			m.setStatus("", false)
+			return m, m.exec.EditFile(fullPath, func(err error) tea.Msg {
+				return adrEditorExitedMsg{id: id, adrPath: adrPath, err: err}
+			})
+		}
+		return m, nil
+
+	case ModalADRPropose:
+		switch k {
+		case "esc":
+			m.setStatus("", false)
+			m.modal = ModalADRs
+			return m, nil
+		case "tab":
+			m.adrProposeFocusField = (m.adrProposeFocusField + 1) % 3
+			m.syncADRProposeModalFocus()
+			return m, nil
+		case "shift+tab":
+			m.adrProposeFocusField = (m.adrProposeFocusField + 2) % 3
+			m.syncADRProposeModalFocus()
+			return m, nil
+		case "left":
+			if m.adrProposeFocusField == 2 && len(m.planHarnesses) > 0 {
+				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
+				return m, nil
+			}
+		case "right":
+			if m.adrProposeFocusField == 2 && len(m.planHarnesses) > 0 {
+				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
+				return m, nil
+			}
+		case "enter":
+			topic := strings.TrimSpace(m.textInput.Value())
+			adrPath := strings.TrimSpace(m.adrPathInput.Value())
+			if adrPath == "" {
+				adrPath = adr.GeneratePath(m.cfg.RepoDir, topic, m.now())
+			}
+			harness := ""
+			if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
+				if h := m.planHarnesses[m.planHarnessIdx]; h != "shell" {
+					harness = h
+				}
+			}
+			m.setStatus("", false)
+			return m, startADRProposePTYCmd(m.client, harness, m.cfg.RepoDir, topic, adrPath, nil)
+		}
+		return m, m.updateADRProposeInput(msg)
 	}
 	return m, nil
 }
@@ -1226,6 +1650,91 @@ func (m *Model) syncAnalyzeModalFocus() {
 		m.specPathInput.Blur()
 	}
 	m.planPathInput.Blur()
+	m.adrPathInput.Blur()
+}
+
+func (m *Model) selectedADR() *cartv1.ADRInfo {
+	if m.adrCursor >= 0 && m.adrCursor < len(m.adrs) {
+		return m.adrs[m.adrCursor]
+	}
+	return nil
+}
+
+func (m *Model) selectedADRList() []string {
+	if len(m.selectedADRs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(m.selectedADRs))
+	for id, ok := range m.selectedADRs {
+		if ok && strings.TrimSpace(id) != "" {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (m *Model) openADRProposeModal(adrPath string) {
+	m.setStatus("", false)
+	m.modal = ModalADRPropose
+	m.adrProposeFocusField = 0
+	m.textInput.Placeholder = "Optional ADR topic or title..."
+	m.textInput.SetValue("")
+	adrPath = strings.TrimSpace(adrPath)
+	if adrPath != "" {
+		m.adrPathAuto = false
+	} else {
+		adrPath = adr.GeneratePath(m.cfg.RepoDir, "", m.now())
+		m.adrPathAuto = true
+	}
+	m.adrPathInput.Placeholder = "docs/adr/YYYY-MM-DD-topic.md"
+	m.adrPathInput.SetValue(adrPath)
+	m.adrPathInput.CursorEnd()
+	m.refreshPlannerHarnessChoices()
+	m.syncADRProposeModalFocus()
+}
+
+func (m *Model) updateADRProposeInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch m.adrProposeFocusField {
+	case 0:
+		prev := m.textInput.Value()
+		m.textInput, cmd = m.textInput.Update(msg)
+		if m.adrPathAuto && m.textInput.Value() != prev {
+			m.adrPathInput.SetValue(adr.GeneratePath(m.cfg.RepoDir, m.textInput.Value(), m.now()))
+			m.adrPathInput.CursorEnd()
+		}
+	case 1:
+		prev := m.adrPathInput.Value()
+		m.adrPathInput, cmd = m.adrPathInput.Update(msg)
+		if m.adrPathInput.Value() != prev {
+			m.adrPathAuto = false
+		}
+	}
+	return cmd
+}
+
+func (m *Model) syncADRProposeModalFocus() {
+	switch m.adrProposeFocusField {
+	case 0:
+		m.textInput.Focus()
+		m.adrPathInput.Blur()
+	case 1:
+		m.textInput.Blur()
+		m.adrPathInput.Focus()
+	default:
+		m.textInput.Blur()
+		m.adrPathInput.Blur()
+	}
+	m.specPathInput.Blur()
+	m.planPathInput.Blur()
+}
+
+func (m *Model) adrReviewMaxScroll() int {
+	lay := computeLayout(m.width, m.height)
+	avail := m.adrReviewAvailPreview(lay)
+	_, _, _, maxScroll := adrPreviewWindow(m.adrReviewContent, m.adrReviewScroll, avail)
+	return maxScroll
 }
 
 func (m *Model) startPlanPreflight() tea.Cmd {
@@ -1244,6 +1753,10 @@ func (m *Model) startPlanPreflight() tea.Cmd {
 }
 
 func (m *Model) openPlanModal(specPath string) {
+	m.openPlanModalWithADRs(specPath, nil)
+}
+
+func (m *Model) openPlanModalWithADRs(specPath string, preselectedADRs []string) {
 	m.setStatus("", false)
 	m.modal = ModalPlan
 	m.planFocusField = 0
@@ -1254,6 +1767,12 @@ func (m *Model) openPlanModal(specPath string) {
 	m.specPathInput.CursorEnd()
 	m.planPathInput.Placeholder = "plan.star"
 	m.planPathInput.SetValue(m.cfg.PlanPath)
+	m.selectedADRs = make(map[string]bool, len(preselectedADRs))
+	for _, id := range preselectedADRs {
+		if id = strings.TrimSpace(id); id != "" {
+			m.selectedADRs[id] = true
+		}
+	}
 	m.refreshPlannerHarnessChoices()
 	m.syncPlanModalFocus()
 }
@@ -1277,6 +1796,7 @@ func (m *Model) syncPlanModalFocus() {
 		m.specPathInput.Blur()
 		m.planPathInput.Blur()
 	}
+	m.adrPathInput.Blur()
 }
 
 func (m *Model) refreshPlannerHarnessChoices() {
@@ -1302,7 +1822,7 @@ func (m *Model) refreshPlannerHarnessChoices() {
 	m.planHarnesses = choices
 	if m.planHarnessIdx < 0 || m.planHarnessIdx >= len(m.planHarnesses) {
 		m.planHarnessIdx = defaultIdx
-	} else if m.modal != ModalPlan && m.modal != ModalAnalyze {
+	} else if m.modal != ModalPlan && m.modal != ModalAnalyze && m.modal != ModalADRPropose {
 		m.planHarnessIdx = defaultIdx
 	}
 }
@@ -1447,4 +1967,5 @@ func (m *Model) resizeViewport() {
 	m.textInput.Width = inputW
 	m.specPathInput.Width = inputW
 	m.planPathInput.Width = inputW
+	m.adrPathInput.Width = inputW
 }

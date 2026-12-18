@@ -248,7 +248,7 @@ func startAnalysisPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prom
 	}
 }
 
-func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, planPath, specPath string) tea.Cmd {
+func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, planPath, specPath string, adrIDs []string) tea.Cmd {
 	return func() tea.Msg {
 		rows, cols := rpc.TerminalSize(os.Stdin)
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
@@ -262,11 +262,90 @@ func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prom
 			Prompt:   prompt,
 			PlanPath: planPath,
 			SpecPath: specPath,
+			AdrIds:   append([]string(nil), adrIDs...),
 		})
 		if err != nil {
 			return planPTYStartedMsg{planPath: planPath, err: err}
 		}
 		return planPTYStartedMsg{sessionID: resp.GetSessionId(), planPath: planPath}
+	}
+}
+
+func listADRsCmd(client cartv1.CartServiceClient, repoDir string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.ListADRs(ctx, &cartv1.ListADRsRequest{
+			RepoDir: repoDir,
+		})
+		if err != nil {
+			return adrsLoadedMsg{err: err}
+		}
+		return adrsLoadedMsg{
+			adrs:             resp.GetAdrs(),
+			validationErrors: resp.GetValidationErrors(),
+		}
+	}
+}
+
+func getADRCmd(client cartv1.CartServiceClient, repoDir, id string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.GetADR(ctx, &cartv1.GetADRRequest{
+			RepoDir: repoDir,
+			Id:      id,
+		})
+		if err != nil {
+			return adrLoadedMsg{id: id, err: err}
+		}
+		return adrLoadedMsg{
+			id:      id,
+			info:    resp.GetInfo(),
+			content: resp.GetContent(),
+		}
+	}
+}
+
+func transitionADRCmd(client cartv1.CartServiceClient, repoDir, id string, target cartv1.ADRStatus, commit bool) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.TransitionADR(ctx, &cartv1.TransitionADRRequest{
+			RepoDir:      repoDir,
+			Id:           id,
+			TargetStatus: target,
+			Commit:       commit,
+		})
+		return adrTransitionedMsg{
+			id:           id,
+			targetStatus: target,
+			commit:       commit,
+			resp:         resp,
+			err:          err,
+		}
+	}
+}
+
+func startADRProposePTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, adrPath string, adrIDs []string) tea.Cmd {
+	return func() tea.Msg {
+		rows, cols := rpc.TerminalSize(os.Stdin)
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:    cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+			Harness: harness,
+			RepoDir: repoDir,
+			Rows:    rows,
+			Cols:    cols,
+			Prompt:  prompt,
+			AdrPath: adrPath,
+			AdrIds:  append([]string(nil), adrIDs...),
+		})
+		if err != nil {
+			return adrProposePTYStartedMsg{adrPath: adrPath, err: err}
+		}
+		return adrProposePTYStartedMsg{sessionID: resp.GetSessionId(), adrPath: adrPath}
 	}
 }
 

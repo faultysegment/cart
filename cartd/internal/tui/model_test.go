@@ -48,12 +48,24 @@ type fakeCartClient struct {
 	startPTYCalls      []*cartv1.StartPTYRequest
 	approveStartCalls  []*cartv1.ApproveAndStartRunRequest
 	subscribeStreamErr error
+
+	adrs                []*cartv1.ADRInfo
+	adrValidationErrors []*cartv1.ADRValidationError
+	listADRsErr         error
+	adrContents         map[string]string
+	getADRErr           error
+	transitionADRErr    error
+	transitionADRFn     func(*cartv1.TransitionADRRequest) (*cartv1.TransitionADRResponse, error)
+	listADRsCalls       []*cartv1.ListADRsRequest
+	getADRCalls         []*cartv1.GetADRRequest
+	transitionADRCalls  []*cartv1.TransitionADRRequest
 }
 
 func newFakeCartClient() *fakeCartClient {
 	return &fakeCartClient{
-		runDetails: map[string]*cartv1.GetRunResponse{},
-		blobs:      map[string][]byte{},
+		runDetails:  map[string]*cartv1.GetRunResponse{},
+		blobs:       map[string][]byte{},
+		adrContents: map[string]string{},
 		harnesses: []*cartv1.HarnessStatus{
 			{Name: "agy", Binary: "agy", Installed: true, Ready: true, RiskAcked: true, MaxConcurrency: 1, Detail: "1.4.12"},
 			{Name: "claude", Binary: "claude", Installed: true, Ready: true, RiskAcked: false, MaxConcurrency: 2, Detail: "1.0.0"},
@@ -181,6 +193,93 @@ func (f *fakeCartClient) SubscribeRunEvents(_ context.Context, _ *cartv1.Subscri
 		return nil, f.subscribeStreamErr
 	}
 	return nil, errors.New("stream disabled in unit test")
+}
+
+func cloneADRInfo(a *cartv1.ADRInfo) *cartv1.ADRInfo {
+	if a == nil {
+		return nil
+	}
+	return &cartv1.ADRInfo{
+		Id:            a.GetId(),
+		Path:          a.GetPath(),
+		Title:         a.GetTitle(),
+		Status:        a.GetStatus(),
+		Date:          a.GetDate(),
+		ApprovedAt:    a.GetApprovedAt(),
+		ImplementedAt: a.GetImplementedAt(),
+	}
+}
+
+func (f *fakeCartClient) ListADRs(_ context.Context, req *cartv1.ListADRsRequest, _ ...grpc.CallOption) (*cartv1.ListADRsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listADRsCalls = append(f.listADRsCalls, req)
+	if f.listADRsErr != nil {
+		return nil, f.listADRsErr
+	}
+	adrs := make([]*cartv1.ADRInfo, 0, len(f.adrs))
+	for _, a := range f.adrs {
+		adrs = append(adrs, cloneADRInfo(a))
+	}
+	valErrs := append([]*cartv1.ADRValidationError(nil), f.adrValidationErrors...)
+	return &cartv1.ListADRsResponse{
+		Adrs:             adrs,
+		ValidationErrors: valErrs,
+	}, nil
+}
+
+func (f *fakeCartClient) GetADR(_ context.Context, req *cartv1.GetADRRequest, _ ...grpc.CallOption) (*cartv1.GetADRResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getADRCalls = append(f.getADRCalls, req)
+	if f.getADRErr != nil {
+		return nil, f.getADRErr
+	}
+	for _, a := range f.adrs {
+		if a.GetId() == req.GetId() || a.GetPath() == req.GetId() {
+			content := f.adrContents[a.GetId()]
+			if content == "" {
+				content = fmt.Sprintf("---\ntitle: %s\nstatus: %s\ndate: %s\n---\n\n# %s\n", a.GetTitle(), adrStatusLabel(a.GetStatus()), a.GetDate(), a.GetTitle())
+			}
+			return &cartv1.GetADRResponse{Info: cloneADRInfo(a), Content: content}, nil
+		}
+	}
+	return nil, status.Errorf(codes.NotFound, "ADR %q not found", req.GetId())
+}
+
+func (f *fakeCartClient) TransitionADR(_ context.Context, req *cartv1.TransitionADRRequest, _ ...grpc.CallOption) (*cartv1.TransitionADRResponse, error) {
+	f.mu.Lock()
+	f.transitionADRCalls = append(f.transitionADRCalls, req)
+	fn := f.transitionADRFn
+	tErr := f.transitionADRErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	if tErr != nil {
+		return nil, tErr
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, a := range f.adrs {
+		if a.GetId() == req.GetId() {
+			a.Status = req.GetTargetStatus()
+			if req.GetTargetStatus() == cartv1.ADRStatus_ADR_STATUS_APPROVED {
+				a.ApprovedAt = "2026-12-18T10:00:00Z"
+			} else if req.GetTargetStatus() == cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED {
+				a.ImplementedAt = "2026-12-18T11:00:00Z"
+			}
+			resp := &cartv1.TransitionADRResponse{
+				Info:      cloneADRInfo(a),
+				Committed: req.GetCommit(),
+			}
+			if req.GetCommit() {
+				resp.CommitSha = "abcdef1234567890"
+			}
+			return resp, nil
+		}
+	}
+	return nil, status.Errorf(codes.NotFound, "ADR %q not found", req.GetId())
 }
 
 type fakeExecFactory struct {
@@ -2537,6 +2636,602 @@ func TestModelPlanReviewPreflightBlockingDirtyToggleRefreshAndStaleDrop(t *testi
 	} {
 		if fmt.Sprint(st) == "" {
 			t.Fatalf("empty String() for SpecGitStatus(%d)", st)
+		}
+	}
+}
+
+func TestModelADRsFooterOpenListNavigationValidationErrorsAndRefresh(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	// Intentionally unsorted to verify ModalADRs sorts deterministically by ID ascending.
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-18-use-grpc", Path: "docs/adr/2026-12-18-use-grpc.md", Title: "Use gRPC Control Plane", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-18"},
+		{Id: "2026-12-16-adr-support", Path: "docs/adr/2026-12-16-adr-support.md", Title: "ADR Support", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-17-embedded-nats", Path: "docs/adr/2026-12-17-embedded-nats.md", Title: "Use Embedded NATS", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+	}
+	fc.adrValidationErrors = []*cartv1.ADRValidationError{
+		{Path: "docs/adr/bad-name.md", Message: "filename does not match YYYY-MM-DD-<slug>.md"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	mainView := m.View()
+	if !strings.Contains(mainView, "A:ADRs") {
+		t.Fatalf("expected footer hint 'A:ADRs' in main view, got:\n%s", mainView)
+	}
+
+	// Press 'A' -> fetches ListADRs and opens ModalADRs.
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRs {
+		t.Fatalf("expected ModalADRs after pressing A, got %v", m.modal)
+	}
+	if len(fc.listADRsCalls) != 1 || fc.listADRsCalls[0].GetRepoDir() != repo {
+		t.Fatalf("expected 1 ListADRs call for %q, got %+v", repo, fc.listADRsCalls)
+	}
+	if len(m.adrs) != 3 || m.adrs[0].GetId() != "2026-12-16-adr-support" || m.adrs[1].GetId() != "2026-12-17-embedded-nats" || m.adrs[2].GetId() != "2026-12-18-use-grpc" {
+		t.Fatalf("expected ADRs sorted by ID ascending, got %+v", m.adrs)
+	}
+
+	v := m.View()
+	for _, want := range []string{
+		"[PROPOSED]", "[APPROVED]", "[IMPLEMENTED]",
+		"2026-12-16", "ADR Support",
+		"2026-12-17", "Use Embedded NATS",
+		"2026-12-18", "Use gRPC Control Plane",
+		"Validation errors (1):", "docs/adr/bad-name.md",
+		"--commit=false",
+	} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("expected ModalADRs view to contain %q, got:\n%s", want, v)
+		}
+	}
+
+	// Navigation via j/k/up/down with clamping.
+	_, _ = m.Update(keyMsg("j"))
+	if m.adrCursor != 1 {
+		t.Fatalf("expected adrCursor=1 after j, got %d", m.adrCursor)
+	}
+	_, _ = m.Update(keyMsg("down"))
+	if m.adrCursor != 2 {
+		t.Fatalf("expected adrCursor=2 after down, got %d", m.adrCursor)
+	}
+	_, _ = m.Update(keyMsg("j")) // clamped at end
+	if m.adrCursor != 2 {
+		t.Fatalf("expected adrCursor clamped at 2, got %d", m.adrCursor)
+	}
+	_, _ = m.Update(keyMsg("k"))
+	if m.adrCursor != 1 {
+		t.Fatalf("expected adrCursor=1 after k, got %d", m.adrCursor)
+	}
+	_, _ = m.Update(keyMsg("up"))
+	if m.adrCursor != 0 {
+		t.Fatalf("expected adrCursor=0 after up, got %d", m.adrCursor)
+	}
+
+	// Move to cursor 1 and press 'r' -> refreshes and preserves selected ADR ID.
+	_, _ = m.Update(keyMsg("j"))
+	_, cmd = m.Update(keyMsg("r"))
+	drainCmd(m, cmd)
+	if len(fc.listADRsCalls) != 2 {
+		t.Fatalf("expected 2 ListADRs calls after refresh, got %d", len(fc.listADRsCalls))
+	}
+	if m.adrCursor != 1 || m.selectedADR().GetId() != "2026-12-17-embedded-nats" {
+		t.Fatalf("expected refresh to preserve selected ADR cursor 1, got cursor=%d", m.adrCursor)
+	}
+
+	// Esc closes ModalADRs.
+	_, _ = m.Update(keyMsg("esc"))
+	if m.modal != ModalNone {
+		t.Fatalf("expected ModalNone after Esc, got %v", m.modal)
+	}
+}
+
+func TestModelADRsTransitionsAndCommitToggleInManagerAndReview(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-16-first", Path: "docs/adr/2026-12-16-first.md", Title: "First ADR", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-17-second", Path: "docs/adr/2026-12-17-second.md", Title: "Second ADR", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-17"},
+		{Id: "2026-12-18-third", Path: "docs/adr/2026-12-18-third.md", Title: "Third ADR", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-18"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	if m.adrCommit {
+		t.Fatal("expected adrCommit=false by default")
+	}
+
+	// Invalid transition: 'i' on proposed ADR must NOT call TransitionADR.
+	_, cmd = m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 0 || !m.statusErr {
+		t.Fatalf("expected 'i' on proposed ADR blocked, calls=%d err=%v msg=%q", len(fc.transitionADRCalls), m.statusErr, m.statusMsg)
+	}
+
+	// Approve proposed ADR in ModalADRs with default commit=false.
+	_, cmd = m.Update(keyMsg("a"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 1 {
+		t.Fatalf("expected 1 TransitionADR call, got %d", len(fc.transitionADRCalls))
+	}
+	req0 := fc.transitionADRCalls[0]
+	if req0.GetId() != "2026-12-16-first" || req0.GetTargetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED || req0.GetCommit() {
+		t.Fatalf("unexpected approve TransitionADR request: %+v", req0)
+	}
+	if m.adrs[0].GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+		t.Fatalf("expected first ADR updated to APPROVED, got %v", m.adrs[0].GetStatus())
+	}
+
+	// Pressing 'a' again on now-approved ADR is blocked.
+	_, cmd = m.Update(keyMsg("a"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 1 || !m.statusErr {
+		t.Fatalf("expected 'a' on approved ADR blocked, calls=%d err=%v", len(fc.transitionADRCalls), m.statusErr)
+	}
+
+	// Toggle commit flag via 'c' and mark first ADR implemented via 'i'.
+	_, _ = m.Update(keyMsg("c"))
+	if !m.adrCommit || !strings.Contains(m.View(), "--commit=true") {
+		t.Fatalf("expected adrCommit=true and rendered in view, commit=%v view:\n%s", m.adrCommit, m.View())
+	}
+	_, cmd = m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 2 {
+		t.Fatalf("expected 2 TransitionADR calls, got %d", len(fc.transitionADRCalls))
+	}
+	req1 := fc.transitionADRCalls[1]
+	if req1.GetId() != "2026-12-16-first" || req1.GetTargetStatus() != cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED || !req1.GetCommit() {
+		t.Fatalf("unexpected implement TransitionADR request: %+v", req1)
+	}
+	if !strings.Contains(m.statusMsg, "committed") {
+		t.Fatalf("expected committed status message, got %q", m.statusMsg)
+	}
+
+	// Move to second ADR (still proposed) and open ModalADRReview via Enter.
+	_, _ = m.Update(keyMsg("j"))
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRReview || m.adrReviewInfo.GetId() != "2026-12-17-second" {
+		t.Fatalf("expected ModalADRReview for 2026-12-17-second, got modal=%v info=%+v", m.modal, m.adrReviewInfo)
+	}
+	if !strings.Contains(m.View(), "a: Approve") || strings.Contains(m.View(), "i: Implement") {
+		t.Fatalf("expected ModalADRReview footer for proposed ADR to offer Approve only, got:\n%s", m.View())
+	}
+
+	// Toggle commit back to false in ModalADRReview and approve via 'a'.
+	_, _ = m.Update(keyMsg("c"))
+	if m.adrCommit {
+		t.Fatal("expected 'c' in ModalADRReview to toggle adrCommit back to false")
+	}
+	_, cmd = m.Update(keyMsg("a"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 3 {
+		t.Fatalf("expected 3 TransitionADR calls, got %d", len(fc.transitionADRCalls))
+	}
+	req2 := fc.transitionADRCalls[2]
+	if req2.GetId() != "2026-12-17-second" || req2.GetTargetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED || req2.GetCommit() {
+		t.Fatalf("unexpected review approve request: %+v", req2)
+	}
+	if m.modal != ModalADRReview || m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+		t.Fatalf("expected ModalADRReview refreshed to APPROVED, modal=%v status=%v", m.modal, m.adrReviewInfo.GetStatus())
+	}
+	reviewView := m.View()
+	if !strings.Contains(reviewView, "i: Implement") || !strings.Contains(reviewView, "p: Plan") {
+		t.Fatalf("expected ModalADRReview for approved ADR to offer Implement and Plan, got:\n%s", reviewView)
+	}
+
+	// Transition error keeps modal open and renders error.
+	fc.transitionADRErr = errors.New("git hook rejected commit")
+	_, cmd = m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRReview || !m.statusErr || !strings.Contains(m.View(), "git hook rejected commit") {
+		t.Fatalf("expected transition error shown in ModalADRReview, modal=%v err=%v view:\n%s", m.modal, m.statusErr, m.View())
+	}
+	fc.transitionADRErr = nil
+
+	// Now succeed implementing from ModalADRReview with commit=true.
+	_, _ = m.Update(keyMsg("c"))
+	_, cmd = m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED {
+		t.Fatalf("expected ADR transitioned to IMPLEMENTED in ModalADRReview, got %v", m.adrReviewInfo.GetStatus())
+	}
+	if !fc.transitionADRCalls[len(fc.transitionADRCalls)-1].GetCommit() {
+		t.Fatalf("expected commit=true on implement TransitionADR call")
+	}
+}
+
+func TestModelADRReviewScrollEditorPlanHandoffAndBack(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	adrID := "2026-12-17-use-nats"
+	adrRel := "docs/adr/2026-12-17-use-nats.md"
+	var longContent strings.Builder
+	longContent.WriteString("---\ntitle: Use NATS\nstatus: approved\ndate: 2026-12-17\n---\n\n")
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&longContent, "Line %02d: detailed architecture notes with\ttabs and long text 0123456789abcdef\n", i)
+	}
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: adrID, Path: adrRel, Title: "Use NATS", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+		{Id: "2026-12-18-draft", Path: "docs/adr/2026-12-18-draft.md", Title: "Draft ADR", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-18"},
+	}
+	fc.adrContents[adrID] = longContent.String()
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+
+	// Open ModalADRs -> Enter -> ModalADRReview for approved ADR.
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRReview || m.adrReviewScroll != 0 {
+		t.Fatalf("expected ModalADRReview at scroll 0, got modal=%v scroll=%d", m.modal, m.adrReviewScroll)
+	}
+	vTop := m.View()
+	if !strings.Contains(vTop, "more lines") || !strings.Contains(vTop, "Line 01:") {
+		t.Fatalf("expected top of scrollable ADR preview, got:\n%s", vTop)
+	}
+
+	// Scroll down via j / pgdown / G and back up via k / g.
+	_, _ = m.Update(keyMsg("j"))
+	if m.adrReviewScroll != 1 {
+		t.Fatalf("expected adrReviewScroll=1 after j, got %d", m.adrReviewScroll)
+	}
+	_, _ = m.Update(keyMsg("G"))
+	vBottom := m.View()
+	if !strings.Contains(vBottom, "Line 40:") {
+		t.Fatalf("expected bottom of ADR preview after G, got:\n%s", vBottom)
+	}
+	_, _ = m.Update(keyMsg("g"))
+	if m.adrReviewScroll != 0 {
+		t.Fatalf("expected adrReviewScroll=0 after g, got %d", m.adrReviewScroll)
+	}
+
+	// Edit in $EDITOR ('e') -> creates parent dir if needed, launches EditFile, reloads via GetADR on exit.
+	expectedFull := filepath.Join(repo, filepath.FromSlash(adrRel))
+	fe.onEditHook = func(_ string) {
+		fc.mu.Lock()
+		fc.adrContents[adrID] = "---\ntitle: Use NATS\nstatus: approved\ndate: 2026-12-17\n---\n\n# Updated via editor\n"
+		fc.mu.Unlock()
+	}
+	_, cmd = m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if len(fe.editedFiles) != 1 || fe.editedFiles[0] != expectedFull {
+		t.Fatalf("expected EditFile(%q), got %+v", expectedFull, fe.editedFiles)
+	}
+	if m.modal != ModalADRReview || !strings.Contains(m.adrReviewContent, "Updated via editor") {
+		t.Fatalf("expected reloaded ADR content via GetADR after editor exit, modal=%v content=%q", m.modal, m.adrReviewContent)
+	}
+
+	// Press 'p' on approved ADR in local mode -> opens ModalPlan with this ADR pre-selected.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan after pressing 'p' on approved ADR, got %v", m.modal)
+	}
+	if got := m.selectedADRList(); len(got) != 1 || got[0] != adrID {
+		t.Fatalf("expected pre-selected ADR %q in ModalPlan, got %+v", adrID, got)
+	}
+	if !strings.Contains(m.View(), adrID) {
+		t.Fatalf("expected ModalPlan view to display pre-selected ADR %q, got:\n%s", adrID, m.View())
+	}
+
+	// Launching planner passes AdrIds on StartPTY(PTY_KIND_PLANNING).
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	planReq := fc.startPTYCalls[0]
+	if planReq.GetKind() != cartv1.PTYKind_PTY_KIND_PLANNING || len(planReq.GetAdrIds()) != 1 || planReq.GetAdrIds()[0] != adrID {
+		t.Fatalf("expected PLANNING StartPTY with AdrIds=[%q], got %+v", adrID, planReq)
+	}
+
+	// Reopening ModalPlan from ModalPlanReview preserves pre-selected ADR.
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalPlan || len(m.selectedADRList()) != 1 || m.selectedADRList()[0] != adrID {
+		t.Fatalf("expected reopening ModalPlan to preserve pre-selected ADR, modal=%v adrs=%+v", m.modal, m.selectedADRList())
+	}
+	_, _ = m.Update(keyMsg("esc"))
+
+	// Open proposed ADR in ModalADRReview -> 'p' must be blocked, Esc returns to ModalADRs.
+	_, cmd = m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(keyMsg("j")) // 2026-12-18-draft (proposed)
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRReview || m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_PROPOSED {
+		t.Fatalf("expected ModalADRReview for proposed ADR, got modal=%v info=%+v", m.modal, m.adrReviewInfo)
+	}
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalADRReview || !m.statusErr {
+		t.Fatalf("expected 'p' blocked on proposed ADR, got modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+	_, cmd = m.Update(keyMsg("esc"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRs {
+		t.Fatalf("expected Esc in ModalADRReview to return to ModalADRs, got %v", m.modal)
+	}
+}
+
+func TestModelADRProposeFlowAutoPathLockHarnessAndReviewOnExit(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fixedNow := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	m.nowFn = func() time.Time { return fixedNow }
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Open ModalADRs -> press 'n' -> opens ModalADRPropose with auto-generated path.
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(keyMsg("n"))
+	if m.modal != ModalADRPropose || !m.adrPathAuto || m.adrProposeFocusField != 0 {
+		t.Fatalf("expected ModalADRPropose field 0 in auto mode, got modal=%v auto=%v field=%d", m.modal, m.adrPathAuto, m.adrProposeFocusField)
+	}
+	if got := m.adrPathInput.Value(); got != "docs/adr/2026-12-18-adr.md" {
+		t.Fatalf("expected initial auto ADR path 'docs/adr/2026-12-18-adr.md', got %q", got)
+	}
+
+	// Typing topic in Field 0 live-updates Field 1 via adr.GeneratePath (with collision handling).
+	if err := os.MkdirAll(filepath.Join(repo, "docs/adr"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "docs/adr/2026-12-18-use-sqlite.md"), []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	typeString(m, "Use SQLite")
+	if got := m.adrPathInput.Value(); got != "docs/adr/2026-12-18-use-sqlite-2.md" {
+		t.Fatalf("expected collision-free live ADR path 'docs/adr/2026-12-18-use-sqlite-2.md', got %q", got)
+	}
+
+	// Blink routing and Shift+Tab / Tab cycling (0 -> 2 -> 1 -> 0).
+	if _, bcmd := m.Update(textinput.Blink()); bcmd == nil {
+		t.Fatal("expected non-nil blink cmd on ModalADRPropose field 0")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.adrProposeFocusField != 2 {
+		t.Fatalf("expected adrProposeFocusField=2 after Shift+Tab, got %d", m.adrProposeFocusField)
+	}
+	if _, bcmd := m.Update(textinput.Blink()); bcmd != nil {
+		t.Fatal("expected nil blink cmd on ModalADRPropose harness selector (field 2)")
+	}
+	_, _ = m.Update(keyMsg("right")) // agy -> claude
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.adrProposeFocusField != 1 {
+		t.Fatalf("expected adrProposeFocusField=1 after Shift+Tab, got %d", m.adrProposeFocusField)
+	}
+	if _, bcmd := m.Update(textinput.Blink()); bcmd == nil {
+		t.Fatal("expected non-nil blink cmd on ModalADRPropose field 1")
+	}
+
+	// Cursor movement in Field 1 does NOT lock adrPathAuto; editing Field 1 locks it.
+	_, _ = m.Update(keyMsg("left"))
+	_, _ = m.Update(keyMsg("right"))
+	if !m.adrPathAuto {
+		t.Fatal("expected cursor movement in Field 1 not to lock adrPathAuto")
+	}
+	_, _ = m.Update(keyMsg("ctrl+u"))
+	typeString(m, "docs/adr/2026-12-18-custom-storage.md")
+	if m.adrPathAuto {
+		t.Fatal("expected manual edit in Field 1 to lock adrPathAuto")
+	}
+	_, _ = m.Update(keyMsg("shift+tab")) // back to field 0
+	typeString(m, " v2")
+	if got := m.adrPathInput.Value(); got != "docs/adr/2026-12-18-custom-storage.md" {
+		t.Fatalf("expected locked ADR path preserved while typing in Field 0, got %q", got)
+	}
+
+	// StartPTY error keeps ModalADRPropose open with error displayed.
+	fc.startPTYErr = errors.New("harness not ready")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRPropose || !m.statusErr || !strings.Contains(m.View(), "harness not ready") {
+		t.Fatalf("expected StartPTY error shown in ModalADRPropose, modal=%v err=%v view:\n%s", m.modal, m.statusErr, m.View())
+	}
+	fc.startPTYErr = nil
+
+	// Simulate PTY creating the ADR so GetADR succeeds on exit and opens ModalADRReview.
+	targetID := "2026-12-18-custom-storage"
+	targetPath := "docs/adr/2026-12-18-custom-storage.md"
+	fe.onAttachHook = func(_ string) {
+		fc.mu.Lock()
+		fc.adrs = append(fc.adrs, &cartv1.ADRInfo{
+			Id:     targetID,
+			Path:   targetPath,
+			Title:  "Custom Storage",
+			Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED,
+			Date:   "2026-12-18",
+		})
+		fc.adrContents[targetID] = "---\ntitle: Custom Storage\nstatus: proposed\ndate: 2026-12-18\n---\n\n# Custom Storage\n"
+		fc.mu.Unlock()
+	}
+
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	lastReq := fc.startPTYCalls[len(fc.startPTYCalls)-1]
+	if lastReq.GetKind() != cartv1.PTYKind_PTY_KIND_ADR_PROPOSE || lastReq.GetHarness() != "claude" || lastReq.GetAdrPath() != targetPath || lastReq.GetPrompt() != "Use SQLite v2" {
+		t.Fatalf("unexpected ADR_PROPOSE StartPTY request: %+v", lastReq)
+	}
+	if m.modal != ModalADRReview || m.adrReviewErr != "" || m.adrReviewInfo.GetId() != targetID || !strings.Contains(m.adrReviewContent, "# Custom Storage") {
+		t.Fatalf("expected ModalADRReview loaded with generated ADR, modal=%v err=%q info=%+v content=%q", m.modal, m.adrReviewErr, m.adrReviewInfo, m.adrReviewContent)
+	}
+
+	// Return to ModalADRs, open ModalADRPropose again, clear Field 1, launch without creating file -> ModalADRReview error state.
+	_, cmd = m.Update(keyMsg("esc"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(keyMsg("n"))
+	typeString(m, "Missing Proposal")
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("ctrl+u")) // blank -> falls back to adr.GeneratePath
+	fe.onAttachHook = nil
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	fallbackReq := fc.startPTYCalls[len(fc.startPTYCalls)-1]
+	if fallbackReq.GetAdrPath() != "docs/adr/2026-12-18-missing-proposal.md" {
+		t.Fatalf("expected blank Field 1 fallback path 'docs/adr/2026-12-18-missing-proposal.md', got %q", fallbackReq.GetAdrPath())
+	}
+	if m.modal != ModalADRReview || m.adrReviewErr == "" || !strings.Contains(m.View(), "Failed to load ADR") {
+		t.Fatalf("expected ModalADRReview error state for missing proposed ADR, modal=%v err=%q view:\n%s", m.modal, m.adrReviewErr, m.View())
+	}
+
+	// Esc from ModalADRPropose returns to ModalADRs.
+	_, cmd = m.Update(keyMsg("esc"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(keyMsg("n"))
+	if m.modal != ModalADRPropose {
+		t.Fatalf("expected ModalADRPropose, got %v", m.modal)
+	}
+	_, _ = m.Update(keyMsg("esc"))
+	if m.modal != ModalADRs {
+		t.Fatalf("expected Esc in ModalADRPropose to return to ModalADRs, got %v", m.modal)
+	}
+}
+
+func TestModelADRRemoteModeAllowsRPCAndGuardsLocalActions(t *testing.T) {
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-17-remote-prop", Path: "docs/adr/2026-12-17-remote-prop.md", Title: "Remote Proposal", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-17"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/remote/repo", PlanPath: "plan.star", IsRemote: true})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// 'A' works remotely over gRPC.
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRs || len(m.adrs) != 1 {
+		t.Fatalf("expected ModalADRs loaded remotely, modal=%v adrs=%d", m.modal, len(m.adrs))
+	}
+
+	// 'n' (propose) is blocked with remote-mode notice.
+	_, _ = m.Update(keyMsg("n"))
+	if m.modal != ModalADRs || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for 'n' in ModalADRs, modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+
+	// 'a' (approve) works remotely over gRPC.
+	_, cmd = m.Update(keyMsg("a"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 1 || m.adrs[0].GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+		t.Fatalf("expected remote approve to succeed, calls=%d status=%v", len(fc.transitionADRCalls), m.adrs[0].GetStatus())
+	}
+
+	// 'Enter' opens ModalADRReview remotely via GetADR.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRReview || m.adrReviewInfo.GetId() != "2026-12-17-remote-prop" {
+		t.Fatalf("expected remote ModalADRReview opened, modal=%v info=%+v", m.modal, m.adrReviewInfo)
+	}
+
+	// 'e' ($EDITOR) and 'p' (Plan) are blocked with remote-mode notice.
+	_, cmd = m.Update(keyMsg("e"))
+	drainCmd(m, cmd)
+	if len(fe.editedFiles) != 0 || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for 'e' in ModalADRReview, edited=%v err=%v msg=%q", fe.editedFiles, m.statusErr, m.statusMsg)
+	}
+	m.setStatus("", false)
+	_, _ = m.Update(keyMsg("p"))
+	if m.modal != ModalADRReview || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for 'p' in ModalADRReview, modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+
+	// 'i' (implement) works remotely in ModalADRReview too.
+	_, cmd = m.Update(keyMsg("i"))
+	drainCmd(m, cmd)
+	if len(fc.transitionADRCalls) != 2 || m.adrReviewInfo.GetStatus() != cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED {
+		t.Fatalf("expected remote implement to succeed in ModalADRReview, calls=%d status=%v", len(fc.transitionADRCalls), m.adrReviewInfo.GetStatus())
+	}
+}
+
+func TestModelADRModalsRenderCleanlyAtZeroAndNarrowSizes(t *testing.T) {
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	m.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-16-one", Path: "docs/adr/2026-12-16-one.md", Title: "Long ADR Title One With Extra Details 0123456789", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-17-two", Path: "docs/adr/2026-12-17-two.md", Title: "Long ADR Title Two With Extra Details 0123456789", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+		{Id: "2026-12-18-three", Path: "docs/adr/2026-12-18-three.md", Title: "Long ADR Title Three With Extra Details 0123456789", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-18"},
+	}
+	m.adrValidationErrors = []*cartv1.ADRValidationError{
+		{Path: "docs/adr/bad1.md", Message: "missing title field in frontmatter"},
+		{Path: "docs/adr/bad2.md", Message: "unknown status deprecated"},
+		{Path: "docs/adr/bad3.md", Message: "nested subdirectory forbidden"},
+		{Path: "docs/adr/bad4.md", Message: "symlink forbidden"},
+	}
+
+	var longADR strings.Builder
+	for i := 0; i < 50; i++ {
+		longADR.WriteString("\t\t- Long ADR line with tabs and text 0123456789abcdefghijklmnopqrstuvwxyz\n")
+	}
+
+	sizes := [][2]int{{0, 0}, {40, 16}, {60, 18}, {80, 24}, {140, 40}}
+	for _, sz := range sizes {
+		if sz[0] > 0 || sz[1] > 0 {
+			_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+			if m.adrPathInput.Width != m.textInput.Width {
+				t.Fatalf("expected resizeViewport to sync adrPathInput.Width (%d) with textInput (%d)", m.adrPathInput.Width, m.textInput.Width)
+			}
+		}
+
+		// ModalADRs with validation errors + error banner
+		m.modal = ModalADRs
+		m.setStatus("Sample ADR transition error", true)
+		v := m.View()
+		if v == "" || !strings.Contains(v, "Validation errors") {
+			t.Fatalf("ModalADRs failed to render cleanly at %dx%d:\n%s", sz[0], sz[1], v)
+		}
+		if sz[1] > 0 {
+			if gotLines := len(strings.Split(v, "\n")); gotLines > sz[1] {
+				t.Fatalf("ModalADRs overflowed vertically at %dx%d: %d > %d:\n%s", sz[0], sz[1], gotLines, sz[1], v)
+			}
+		}
+
+		// ModalADRReview with long content + error banner
+		m.modal = ModalADRReview
+		m.adrReviewID = "2026-12-17-two"
+		m.adrReviewPath = "docs/adr/2026-12-17-two.md"
+		m.adrReviewInfo = m.adrs[1]
+		m.adrReviewContent = longADR.String()
+		m.adrReviewErr = ""
+		m.adrReviewScroll = 0
+		m.setStatus("Sample review error banner", true)
+		v = m.View()
+		if v == "" {
+			t.Fatalf("ModalADRReview rendered empty at %dx%d", sz[0], sz[1])
+		}
+		if sz[1] > 0 {
+			if gotLines := len(strings.Split(v, "\n")); gotLines > sz[1] {
+				t.Fatalf("ModalADRReview overflowed vertically at %dx%d: %d > %d:\n%s", sz[0], sz[1], gotLines, sz[1], v)
+			}
+		}
+
+		// ModalADRPropose
+		m.openADRProposeModal("")
+		v = m.View()
+		if v == "" || !strings.Contains(v, "Propose New ADR") {
+			t.Fatalf("ModalADRPropose failed to render cleanly at %dx%d:\n%s", sz[0], sz[1], v)
 		}
 	}
 }
