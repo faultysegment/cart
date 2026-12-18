@@ -14,9 +14,11 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
+	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/rpc"
@@ -50,6 +52,9 @@ func main() {
 		return
 	case "plan":
 		cmdPlan(ctx, args)
+		return
+	case "adr":
+		cmdADR(ctx, args)
 		return
 	}
 
@@ -98,12 +103,22 @@ func main() {
 }
 
 func usage() {
-	fmt.Println(`cart - deterministic execution harness CLI
+	writeUsage(os.Stdout)
+}
+
+func writeUsage(w io.Writer) {
+	fmt.Fprintln(w, `cart - deterministic execution harness CLI
 
 Usage:
   cart tui [--repo <dir>] [--plan <path>] [--spec <path>]
-  cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]
-  cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]
+  cart analyze [--harness <name>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]
+  cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]
+  cart adr list [--status <proposed|approved|implemented>] [--json] [--repo <dir>]
+  cart adr show [--repo <dir>] <id>
+  cart adr propose [--harness <name>] [--adr <id>...] [--adr-path <path>] [--repo <dir>] [topic...]
+  cart adr approve [--commit] [--repo <dir>] <id>
+  cart adr implement [--commit] [--repo <dir>] <id>
+  cart adr validate [--repo <dir>]
   cart eval <plan.star>
   cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
   cart status [run-id]
@@ -120,6 +135,18 @@ Usage:
   cart attach <session-id>
   cart apply [--ff-only] [--repo <dir>] <run-id> <branch>
   cart clean [--repo <dir>] <run-id>`)
+}
+
+func adrUsage(w io.Writer) {
+	fmt.Fprintln(w, `cart adr - manage Architecture Decision Records (docs/adr/)
+
+Usage:
+  cart adr list [--status <proposed|approved|implemented>] [--json] [--repo <dir>]
+  cart adr show [--repo <dir>] <id>
+  cart adr propose [--harness <name>] [--adr <id>...] [--adr-path <path>] [--repo <dir>] [topic...]
+  cart adr approve [--commit] [--repo <dir>] <id>
+  cart adr implement [--commit] [--repo <dir>] <id>
+  cart adr validate [--repo <dir>]`)
 }
 
 func probeUnixSocket(sockPath string, timeout time.Duration) bool {
@@ -241,7 +268,25 @@ func resolveRepoDir(repoDir string) string {
 	return dir
 }
 
-func resolveInteractiveHarness(ctx context.Context, client cartv1.CartServiceClient, explicit string) (string, error) {
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	if s == nil {
+		return ""
+	}
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return fmt.Errorf("value must not be empty")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
+func resolveInteractiveHarness(ctx context.Context, client cartv1.CartServiceClient, explicit string, stderr io.Writer) (string, error) {
 	h := strings.TrimSpace(explicit)
 	if strings.EqualFold(h, "shell") {
 		return "", nil
@@ -258,66 +303,81 @@ func resolveInteractiveHarness(ctx context.Context, client cartv1.CartServiceCli
 			return st.GetName(), nil
 		}
 	}
-	fmt.Fprintf(os.Stderr, "note: no ready vendor harness found via doctor; falling back to $SHELL (run 'cart doctor' or pass --harness <name>)\n")
+	if stderr != nil {
+		fmt.Fprintf(stderr, "note: no ready vendor harness found via doctor; falling back to $SHELL (run 'cart doctor' or pass --harness <name>)\n")
+	}
 	return "", nil
 }
 
-func cmdAnalyze(ctx context.Context, args []string) {
-	fs := flag.NewFlagSet("analyze", flag.ExitOnError)
+type analyzeOptions struct {
+	harness  string
+	specPath string
+	repoDir  string
+	adrIDs   []string
+	prompt   string
+}
+
+func parseAnalyzeArgs(args []string, stderr io.Writer) (analyzeOptions, int, bool) {
+	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage: cart analyze [--harness <name>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
 	specPath := fs.String("spec", "", "target Markdown specification file path (default: auto-generated under docs/cart/)")
 	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
-	_ = fs.Parse(args)
-
-	client, conn, err := connect(ctx)
-	if err != nil {
-		fatalf("connect to cartd: %v", err)
+	var adrIDs stringSliceFlag
+	fs.Var(&adrIDs, "adr", "approved ADR ID or path to include as context (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return analyzeOptions{}, 0, false
+		}
+		return analyzeOptions{}, 2, false
 	}
-	defer conn.Close()
+	return analyzeOptions{
+		harness:  strings.TrimSpace(*harnessFlag),
+		specPath: strings.TrimSpace(*specPath),
+		repoDir:  strings.TrimSpace(*repoDir),
+		adrIDs:   []string(adrIDs),
+		prompt:   strings.TrimSpace(strings.Join(fs.Args(), " ")),
+	}, 0, true
+}
 
-	targetRepo := resolveRepoDir(*repoDir)
-	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
-	targetSpec := strings.TrimSpace(*specPath)
+func startAnalyzePTY(ctx context.Context, client cartv1.CartServiceClient, opts analyzeOptions, rows, cols uint32, stderr io.Writer) (sessionID, targetRepo, targetSpec string, err error) {
+	targetRepo = resolveRepoDir(opts.repoDir)
+	targetSpec = opts.specPath
 	if targetSpec == "" && os.Getenv("CART_REMOTE") == "" {
-		targetSpec = plan.GenerateSpecPath(targetRepo, prompt, time.Now())
+		targetSpec = plan.GenerateSpecPath(targetRepo, opts.prompt, time.Now())
 	}
-	harness, err := resolveInteractiveHarness(ctx, client, *harnessFlag)
+	harness, err := resolveInteractiveHarness(ctx, client, opts.harness, stderr)
 	if err != nil {
-		fatalf("select analysis harness: %v", err)
+		return "", "", "", fmt.Errorf("select analysis harness: %w", err)
 	}
-	rows, cols := rpc.TerminalSize(os.Stdin)
-
 	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
 		Kind:     cartv1.PTYKind_PTY_KIND_ANALYSIS,
 		Harness:  harness,
 		RepoDir:  targetRepo,
 		Rows:     rows,
 		Cols:     cols,
-		Prompt:   prompt,
+		Prompt:   opts.prompt,
 		SpecPath: targetSpec,
+		AdrIds:   opts.adrIDs,
 	})
 	if err != nil {
-		fatalf("start analysis PTY: %v", err)
+		return "", "", "", fmt.Errorf("start analysis PTY: %w", err)
 	}
-	attachSession(context.Background(), client, startResp.GetSessionId())
-	postAnalyzeSpecCheck(targetRepo, targetSpec, os.Stderr)
+	return startResp.GetSessionId(), targetRepo, targetSpec, nil
 }
 
-func cmdPlan(ctx context.Context, args []string) {
-	fs := flag.NewFlagSet("plan", flag.ExitOnError)
-	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]\n\nFlags:\n")
-		fs.PrintDefaults()
+func cmdAnalyze(ctx context.Context, args []string) {
+	opts, code, ok := parseAnalyzeArgs(args, os.Stderr)
+	if !ok {
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
 	}
-	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
-	planPath := fs.String("plan", "plan.star", "target Starlark plan file path")
-	specPath := fs.String("spec", "", "optional approved Markdown specification file path")
-	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
-	_ = fs.Parse(args)
 
 	client, conn, err := connect(ctx)
 	if err != nil {
@@ -325,33 +385,502 @@ func cmdPlan(ctx context.Context, args []string) {
 	}
 	defer conn.Close()
 
-	targetRepo := resolveRepoDir(*repoDir)
+	rows, cols := rpc.TerminalSize(os.Stdin)
+	sessionID, targetRepo, targetSpec, err := startAnalyzePTY(ctx, client, opts, rows, cols, os.Stderr)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	attachSession(context.Background(), client, sessionID)
+	postAnalyzeSpecCheck(targetRepo, targetSpec, os.Stderr)
+}
+
+type planOptions struct {
+	harness  string
+	planPath string
+	specPath string
+	repoDir  string
+	adrIDs   []string
+	prompt   string
+}
+
+func parsePlanArgs(args []string, stderr io.Writer) (planOptions, int, bool) {
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
+	planPath := fs.String("plan", "plan.star", "target Starlark plan file path")
+	specPath := fs.String("spec", "", "optional approved Markdown specification file path")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	var adrIDs stringSliceFlag
+	fs.Var(&adrIDs, "adr", "approved ADR ID or path to include as context (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return planOptions{}, 0, false
+		}
+		return planOptions{}, 2, false
+	}
 	targetPlan := strings.TrimSpace(*planPath)
 	if targetPlan == "" {
 		targetPlan = "plan.star"
 	}
-	targetSpec := strings.TrimSpace(*specPath)
-	harness, err := resolveInteractiveHarness(ctx, client, *harnessFlag)
-	if err != nil {
-		fatalf("select planning harness: %v", err)
-	}
-	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
-	rows, cols := rpc.TerminalSize(os.Stdin)
+	return planOptions{
+		harness:  strings.TrimSpace(*harnessFlag),
+		planPath: targetPlan,
+		specPath: strings.TrimSpace(*specPath),
+		repoDir:  strings.TrimSpace(*repoDir),
+		adrIDs:   []string(adrIDs),
+		prompt:   strings.TrimSpace(strings.Join(fs.Args(), " ")),
+	}, 0, true
+}
 
+func startPlanPTY(ctx context.Context, client cartv1.CartServiceClient, opts planOptions, rows, cols uint32, stderr io.Writer) (string, error) {
+	targetRepo := resolveRepoDir(opts.repoDir)
+	targetPlan := opts.planPath
+	if targetPlan == "" {
+		targetPlan = "plan.star"
+	}
+	harness, err := resolveInteractiveHarness(ctx, client, opts.harness, stderr)
+	if err != nil {
+		return "", fmt.Errorf("select planning harness: %w", err)
+	}
 	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
 		Kind:     cartv1.PTYKind_PTY_KIND_PLANNING,
 		Harness:  harness,
 		RepoDir:  targetRepo,
 		Rows:     rows,
 		Cols:     cols,
-		Prompt:   prompt,
+		Prompt:   opts.prompt,
 		PlanPath: targetPlan,
-		SpecPath: targetSpec,
+		SpecPath: opts.specPath,
+		AdrIds:   opts.adrIDs,
 	})
 	if err != nil {
-		fatalf("start planning PTY: %v", err)
+		return "", fmt.Errorf("start planning PTY: %w", err)
 	}
-	attachSession(context.Background(), client, startResp.GetSessionId())
+	return startResp.GetSessionId(), nil
+}
+
+func cmdPlan(ctx context.Context, args []string) {
+	opts, code, ok := parsePlanArgs(args, os.Stderr)
+	if !ok {
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
+	}
+	defer conn.Close()
+
+	rows, cols := rpc.TerminalSize(os.Stdin)
+	sessionID, err := startPlanPTY(ctx, client, opts, rows, cols, os.Stderr)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	attachSession(context.Background(), client, sessionID)
+}
+
+const adrWorkingTreeReminder = "Note: updated in working tree; commit it or pass --include-dirty to 'cart run' so HEAD reflects the approved status."
+
+type adrProposeOptions struct {
+	harness string
+	adrPath string
+	repoDir string
+	adrIDs  []string
+	prompt  string
+}
+
+func parseADRProposeArgs(args []string, stderr io.Writer) (adrProposeOptions, int, bool) {
+	fs := flag.NewFlagSet("adr propose", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart adr propose [--harness <name>] [--adr <id>...] [--adr-path <path>] [--repo <dir>] [topic...]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	harnessFlag := fs.String("harness", "", "executor harness to use (default: first ready non-mock harness, or $SHELL if none ready; 'shell' for $SHELL)")
+	adrPath := fs.String("adr-path", "", "optional target ADR file path (default: auto-generated under docs/adr/)")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	var adrIDs stringSliceFlag
+	fs.Var(&adrIDs, "adr", "approved ADR ID or path to include as context (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return adrProposeOptions{}, 0, false
+		}
+		return adrProposeOptions{}, 2, false
+	}
+	return adrProposeOptions{
+		harness: strings.TrimSpace(*harnessFlag),
+		adrPath: strings.TrimSpace(*adrPath),
+		repoDir: strings.TrimSpace(*repoDir),
+		adrIDs:  []string(adrIDs),
+		prompt:  strings.TrimSpace(strings.Join(fs.Args(), " ")),
+	}, 0, true
+}
+
+func startADRProposePTY(ctx context.Context, client cartv1.CartServiceClient, opts adrProposeOptions, rows, cols uint32, stderr io.Writer) (string, error) {
+	targetRepo := resolveRepoDir(opts.repoDir)
+	harness, err := resolveInteractiveHarness(ctx, client, opts.harness, stderr)
+	if err != nil {
+		return "", fmt.Errorf("select ADR propose harness: %w", err)
+	}
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+		Harness: harness,
+		RepoDir: targetRepo,
+		Rows:    rows,
+		Cols:    cols,
+		Prompt:  opts.prompt,
+		AdrIds:  opts.adrIDs,
+		AdrPath: opts.adrPath,
+	})
+	if err != nil {
+		return "", fmt.Errorf("start ADR propose PTY: %w", err)
+	}
+	return startResp.GetSessionId(), nil
+}
+
+func cmdADRPropose(ctx context.Context, args []string) {
+	opts, code, ok := parseADRProposeArgs(args, os.Stderr)
+	if !ok {
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
+	}
+	defer conn.Close()
+
+	rows, cols := rpc.TerminalSize(os.Stdin)
+	sessionID, err := startADRProposePTY(ctx, client, opts, rows, cols, os.Stderr)
+	if err != nil {
+		fatalf("%v", err)
+	}
+	attachSession(context.Background(), client, sessionID)
+}
+
+func cmdADR(ctx context.Context, args []string) {
+	if len(args) == 0 {
+		adrUsage(os.Stderr)
+		os.Exit(2)
+	}
+	sub := args[0]
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		adrUsage(os.Stdout)
+		return
+	}
+	if sub == "propose" {
+		cmdADRPropose(ctx, args[1:])
+		return
+	}
+	switch sub {
+	case "list", "show", "approve", "implement", "validate":
+	default:
+		fatalf("unknown adr subcommand %q (expected: list, show, propose, approve, implement, validate)", sub)
+	}
+
+	client, conn, err := connect(ctx)
+	if err != nil {
+		fatalf("connect to cartd: %v", err)
+	}
+	defer conn.Close()
+
+	if code := runCmdADR(ctx, client, args, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runCmdADR(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		adrUsage(stderr)
+		return 2
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "-h", "--help", "help":
+		adrUsage(stdout)
+		return 0
+	case "list":
+		return runCmdADRList(ctx, client, rest, stdout, stderr)
+	case "show":
+		return runCmdADRShow(ctx, client, rest, stdout, stderr)
+	case "approve":
+		return runCmdADRTransition(ctx, client, "approve", cartv1.ADRStatus_ADR_STATUS_APPROVED, rest, stdout, stderr)
+	case "implement":
+		return runCmdADRTransition(ctx, client, "implement", cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, rest, stdout, stderr)
+	case "validate":
+		return runCmdADRValidate(ctx, client, rest, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "error: unknown adr subcommand %q (expected: list, show, propose, approve, implement, validate)\n", sub)
+		return 2
+	}
+}
+
+type adrJSONRecord struct {
+	ID            string `json:"id"`
+	Path          string `json:"path"`
+	Title         string `json:"title"`
+	Status        string `json:"status"`
+	Date          string `json:"date"`
+	ApprovedAt    string `json:"approved_at,omitempty"`
+	ImplementedAt string `json:"implemented_at,omitempty"`
+}
+
+func parseADRStatusFilter(raw string) (cartv1.ADRStatus, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return cartv1.ADRStatus_ADR_STATUS_UNSPECIFIED, nil
+	}
+	st, err := adr.ParseStatus(trimmed)
+	if err != nil {
+		return cartv1.ADRStatus_ADR_STATUS_UNSPECIFIED, err
+	}
+	switch st {
+	case adr.StatusProposed:
+		return cartv1.ADRStatus_ADR_STATUS_PROPOSED, nil
+	case adr.StatusApproved:
+		return cartv1.ADRStatus_ADR_STATUS_APPROVED, nil
+	case adr.StatusImplemented:
+		return cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, nil
+	default:
+		return cartv1.ADRStatus_ADR_STATUS_UNSPECIFIED, fmt.Errorf("unknown ADR status %q", raw)
+	}
+}
+
+func formatADRStatus(st cartv1.ADRStatus) string {
+	switch st {
+	case cartv1.ADRStatus_ADR_STATUS_PROPOSED:
+		return string(adr.StatusProposed)
+	case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+		return string(adr.StatusApproved)
+	case cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED:
+		return string(adr.StatusImplemented)
+	default:
+		return "unknown"
+	}
+}
+
+func formatADRValidationError(ve *cartv1.ADRValidationError) string {
+	if ve == nil {
+		return ""
+	}
+	if ve.GetPath() == "" {
+		return ve.GetMessage()
+	}
+	return fmt.Sprintf("%s: %s", ve.GetPath(), ve.GetMessage())
+}
+
+func runCmdADRList(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("adr list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart adr list [--status <proposed|approved|implemented>] [--json] [--repo <dir>]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	statusFlag := fs.String("status", "", "filter ADRs by status (proposed, approved, or implemented)")
+	asJSON := fs.Bool("json", false, "output ADRs as JSON")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "error: usage: cart adr list [--status <proposed|approved|implemented>] [--json] [--repo <dir>]")
+		return 2
+	}
+
+	statusFilter, err := parseADRStatusFilter(*statusFlag)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: invalid --status: %v\n", err)
+		return 2
+	}
+
+	resp, err := client.ListADRs(ctx, &cartv1.ListADRsRequest{
+		RepoDir:      resolveRepoDir(*repoDir),
+		StatusFilter: statusFilter,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: list ADRs: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		records := make([]adrJSONRecord, 0, len(resp.GetAdrs()))
+		for _, a := range resp.GetAdrs() {
+			records = append(records, adrJSONRecord{
+				ID:            a.GetId(),
+				Path:          a.GetPath(),
+				Title:         a.GetTitle(),
+				Status:        formatADRStatus(a.GetStatus()),
+				Date:          a.GetDate(),
+				ApprovedAt:    a.GetApprovedAt(),
+				ImplementedAt: a.GetImplementedAt(),
+			})
+		}
+		raw, err := json.MarshalIndent(records, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "error: encode ADR JSON: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(raw))
+	} else {
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "ID\tSTATUS\tDATE\tTITLE\tPATH")
+		for _, a := range resp.GetAdrs() {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				a.GetId(), formatADRStatus(a.GetStatus()), a.GetDate(), a.GetTitle(), a.GetPath())
+		}
+		_ = tw.Flush()
+	}
+
+	if valErrs := resp.GetValidationErrors(); len(valErrs) > 0 {
+		for _, ve := range valErrs {
+			fmt.Fprintln(stderr, formatADRValidationError(ve))
+		}
+		return 1
+	}
+	return 0
+}
+
+func runCmdADRShow(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("adr show", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart adr show [--repo <dir>] <id>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "error: usage: cart adr show [--repo <dir>] <id>")
+		return 2
+	}
+
+	resp, err := client.GetADR(ctx, &cartv1.GetADRRequest{
+		RepoDir: resolveRepoDir(*repoDir),
+		Id:      fs.Arg(0),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: get ADR: %v\n", err)
+		return 1
+	}
+	fmt.Fprint(stdout, resp.GetContent())
+	return 0
+}
+
+func runCmdADRTransition(ctx context.Context, client cartv1.CartServiceClient, verb string, targetStatus cartv1.ADRStatus, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("adr "+verb, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart adr %s [--commit] [--repo <dir>] <id>\n\nFlags:\n", verb)
+		fs.PrintDefaults()
+	}
+	commit := fs.Bool("commit", false, "commit only the updated ADR file to Git")
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintf(stderr, "error: usage: cart adr %s [--commit] [--repo <dir>] <id>\n", verb)
+		return 2
+	}
+
+	resp, err := client.TransitionADR(ctx, &cartv1.TransitionADRRequest{
+		RepoDir:      resolveRepoDir(*repoDir),
+		Id:           fs.Arg(0),
+		TargetStatus: targetStatus,
+		Commit:       *commit,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %s ADR: %v\n", verb, err)
+		return 1
+	}
+
+	if detail := strings.TrimSpace(resp.GetDetail()); detail != "" {
+		fmt.Fprintln(stdout, detail)
+	} else {
+		info := resp.GetInfo()
+		adrID := fs.Arg(0)
+		statusStr := formatADRStatus(targetStatus)
+		if info != nil {
+			if info.GetId() != "" {
+				adrID = info.GetId()
+			}
+			if info.GetStatus() != cartv1.ADRStatus_ADR_STATUS_UNSPECIFIED {
+				statusStr = formatADRStatus(info.GetStatus())
+			}
+		}
+		if resp.GetCommitted() && resp.GetCommitSha() != "" {
+			fmt.Fprintf(stdout, "%s: %s (committed %s)\n", adrID, statusStr, resp.GetCommitSha())
+		} else {
+			fmt.Fprintf(stdout, "%s: %s\n", adrID, statusStr)
+		}
+	}
+	if !*commit {
+		fmt.Fprintln(stdout, adrWorkingTreeReminder)
+	}
+	return 0
+}
+
+func runCmdADRValidate(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("adr validate", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart adr validate [--repo <dir>]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintln(stderr, "error: usage: cart adr validate [--repo <dir>]")
+		return 2
+	}
+
+	resp, err := client.ValidateADRs(ctx, &cartv1.ValidateADRsRequest{
+		RepoDir: resolveRepoDir(*repoDir),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: validate ADRs: %v\n", err)
+		return 1
+	}
+
+	if resp.GetValid() && len(resp.GetErrors()) == 0 {
+		fmt.Fprintf(stdout, "OK: %d ADRs validated\n", len(resp.GetAdrs()))
+		return 0
+	}
+	if len(resp.GetErrors()) == 0 {
+		fmt.Fprintln(stderr, "error: ADR validation failed")
+		return 1
+	}
+	for _, ve := range resp.GetErrors() {
+		fmt.Fprintln(stderr, formatADRValidationError(ve))
+	}
+	return 1
 }
 
 func cmdEval(ctx context.Context, client cartv1.CartServiceClient, args []string) {
