@@ -54,6 +54,9 @@ const (
 	ModalApply
 	ModalConfirmClean
 	ModalDoctor
+	ModalADRs
+	ModalADRReview
+	ModalADRPropose
 )
 
 // ExecFactory abstracts full-screen terminal handoff (tea.Exec) so TUI flows remain deterministically testable.
@@ -271,5 +274,44 @@ type loginPTYStartedMsg struct {
 
 type loginPTYExitedMsg struct {
 	harness string
+	err     error
+}
+
+type adrsLoadedMsg struct {
+	adrs             []*cartv1.ADRInfo
+	validationErrors []*cartv1.ADRValidationError
+	err              error
+}
+
+type adrLoadedMsg struct {
+	id      string
+	info    *cartv1.ADRInfo
+	content string
+	err     error
+}
+
+type adrTransitionedMsg struct {
+	id           string
+	targetStatus cartv1.ADRStatus
+	commit       bool
+	resp         *cartv1.TransitionADRResponse
+	err          error
+}
+
+type adrProposePTYStartedMsg struct {
+	sessionID string
+	adrPath   string
+	err       error
+}
+
+type adrProposePTYExitedMsg struct {
+	adrPath  string
+	exitCode int
+	err      error
+}
+
+type adrEditorExitedMsg struct {
+	id      string
+	adrPath string
 	err     error
 }

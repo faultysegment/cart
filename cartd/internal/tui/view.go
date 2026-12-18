@@ -203,7 +203,7 @@ func (m *Model) renderHeader(w int) string {
 
 func (m *Model) renderStatusBanner(w int) string {
 	if m.statusMsg == "" {
-		msg := truncate("Ready. Press 's' to analyze/spec, 'p' to plan, 'n' to run, 'd' for doctor.", w)
+		msg := truncate("Ready. Press 's' to analyze/spec, 'p' to plan, 'A' for ADRs, 'n' to run, 'd' for doctor.", w)
 		return styleMuted.Width(w).MaxHeight(1).Render(msg)
 	}
 	text := truncate(sanitizeSingleLine(m.statusMsg), w-2)
@@ -368,6 +368,7 @@ func (m *Model) renderFooter(w int) string {
 		"Tab:Pane",
 		"s:Spec",
 		"p:Plan",
+		"A:ADRs",
 		"n:Run",
 		"a:Approve",
 		"t:Retry",
@@ -401,18 +402,19 @@ func (m *Model) renderModal(lay uiLayout) string {
 			label0 = "▸ Topic / goal (optional):"
 		case 1:
 			label1 = "▸ Spec file path:         "
-		default:
+		case 2:
 			label2 = "▸ Analysis harness:       "
 		}
 		harness := "shell"
 		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
 			harness = m.planHarnesses[m.planHarnessIdx]
 		}
-		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n\n")
-		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n\n")
-		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label2, harness))
+		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
+		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n")
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n", label2, harness))
+		b.WriteString(m.renderADRPickerField(m.analyzeFocusField == 3, innerW) + "\n\n")
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch analysis PTY  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch analysis PTY  •  Esc: cancel"))
 
 	case ModalSpecReview:
 		b.WriteString(styleTitle.Render(truncate("Spec Review: "+m.specReviewPath, innerW)) + "\n")
@@ -488,7 +490,7 @@ func (m *Model) renderModal(lay uiLayout) string {
 			label1 = "▸ Spec file (optional): "
 		case 2:
 			label2 = "▸ Plan file path:       "
-		default:
+		case 3:
 			label3 = "▸ Planner harness:      "
 		}
 		harness := "shell"
@@ -498,9 +500,10 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
 		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n")
 		b.WriteString(label2 + "\n  " + m.planPathInput.View() + "\n")
-		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label3, harness))
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n", label3, harness))
+		b.WriteString(m.renderADRPickerField(m.planFocusField == 4, innerW) + "\n\n")
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch planner PTY  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch planner PTY  •  Esc: cancel"))
 
 	case ModalRunPlan:
 		b.WriteString(styleTitle.Render("Evaluate & Run Existing Plan") + "\n\n")
@@ -662,10 +665,276 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString("\n")
 		m.appendModalError(&b, innerW)
 		b.WriteString(styleMuted.Render("↑/↓: select  •  k: Ack legal risk  •  l: Login PTY  •  r: refresh  •  Esc: close"))
+
+	case ModalADRs:
+		b.WriteString(styleTitle.Render(truncate("Architecture Decision Records (ADRs)", innerW)) + "\n")
+		footer := "↑/↓: select  •  Enter: view  •  n: propose  •  a: approve  •  i: implement  •  c: commit  •  r: refresh  •  Esc: close"
+		wrapW := modalW - 4
+		if wrapW < innerW {
+			wrapW = innerW
+		}
+		footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(footer))
+		hasErr := m.statusMsg != "" && m.statusErr
+		errLines := 0
+		if hasErr {
+			errLines = 2
+		}
+		// Overhead in airy mode: 4 (chrome) + 2 (title+blank) + 2 (options+blank) + 1 (blank before footer) + errLines + footerLines.
+		tight := lay.h-(9+errLines+footerLines) < 3
+		gap := "\n\n"
+		baseOverhead := 9
+		if tight {
+			gap = "\n"
+			baseOverhead = 6 // 4 (chrome) + 1 (title) + 1 (options)
+			if hasErr {
+				errLines = 1
+			}
+		}
+
+		availBody := lay.h - (baseOverhead + errLines + footerLines)
+		if availBody < 1 {
+			availBody = 1
+		}
+
+		optText := fmt.Sprintf("Options: [c] --commit=%v", m.adrCommit)
+		if m.adrCommit {
+			optText += " (auto-commit single ADR)"
+		} else {
+			optText += " (working tree only)"
+		}
+		if !tight {
+			b.WriteString("\n")
+		}
+		b.WriteString(styleMuted.Render(truncate(optText, innerW)) + gap)
+
+		var bodyLines []string
+		if m.adrsErr != "" {
+			bodyLines = append(bodyLines, styleStatusErr.Render(truncate("Failed to load ADRs: "+sanitizeSingleLine(m.adrsErr), innerW)))
+		}
+		if len(m.adrValidationErrors) > 0 {
+			// Reserve space for at least 1 ADR row when valid ADRs are also present,
+			// and cap validation errors so valid ADRs remain visible on normal terminals.
+			maxValLines := availBody - len(bodyLines)
+			if len(m.adrs) > 0 {
+				if maxValLines > 1 {
+					maxValLines--
+				}
+				if maxValLines > 4 {
+					maxValLines = 4
+				}
+			}
+			if maxValLines < 1 {
+				maxValLines = 1
+			}
+			header := fmt.Sprintf("Validation errors (%d):", len(m.adrValidationErrors))
+			bodyLines = append(bodyLines, styleStatusErr.Render(truncate(header, innerW)))
+			remSlots := maxValLines - 1
+			if remSlots > 0 {
+				showCount := len(m.adrValidationErrors)
+				truncated := false
+				if showCount > remSlots {
+					if remSlots == 1 {
+						showCount = 0
+					} else {
+						showCount = remSlots - 1
+					}
+					truncated = true
+				}
+				for i := 0; i < showCount; i++ {
+					ve := m.adrValidationErrors[i]
+					text := fmt.Sprintf("! %s: %s", ve.GetPath(), sanitizeSingleLine(ve.GetMessage()))
+					bodyLines = append(bodyLines, styleStatusErr.Render(truncate(text, innerW)))
+				}
+				if truncated {
+					if showCount == 0 {
+						ve := m.adrValidationErrors[0]
+						text := fmt.Sprintf("! %s: %s (+%d more)", ve.GetPath(), sanitizeSingleLine(ve.GetMessage()), len(m.adrValidationErrors)-1)
+						bodyLines = append(bodyLines, styleStatusErr.Render(truncate(text, innerW)))
+					} else {
+						bodyLines = append(bodyLines, styleStatusErr.Render(truncate(fmt.Sprintf("... (+%d more validation errors)", len(m.adrValidationErrors)-showCount), innerW)))
+					}
+				}
+			}
+		}
+
+		maxRows := availBody - len(bodyLines)
+		if m.adrsLoading && len(m.adrs) == 0 && len(m.adrValidationErrors) == 0 && m.adrsErr == "" {
+			bodyLines = append(bodyLines, styleMuted.Render(truncate("(loading ADRs...)", innerW)))
+		} else if len(m.adrs) == 0 {
+			if maxRows > 0 || len(bodyLines) == 0 {
+				emptyMsg := "(no ADRs yet — press 'n' to propose one)"
+				if m.cfg.IsRemote {
+					emptyMsg = "(no ADRs found)"
+				}
+				bodyLines = append(bodyLines, styleMuted.Render(truncate(emptyMsg, innerW)))
+			}
+		} else if maxRows > 0 {
+			start := 0
+			if m.adrCursor >= maxRows {
+				start = m.adrCursor - maxRows + 1
+			}
+			for i := start; i < len(m.adrs) && i < start+maxRows; i++ {
+				a := m.adrs[i]
+				prefix := "  "
+				if i == m.adrCursor {
+					prefix = "▸ "
+				}
+				title := sanitizeSingleLine(a.GetTitle())
+				if title == "" {
+					title = a.GetId()
+				}
+				line := fmt.Sprintf("%s%-13s %-10s  %s", prefix, adrStatusBadge(a.GetStatus()), a.GetDate(), title)
+				line = truncate(line, innerW)
+				if i == m.adrCursor {
+					line = styleSelected.Render(line)
+				}
+				bodyLines = append(bodyLines, line)
+			}
+		}
+
+		b.WriteString(strings.Join(bodyLines, "\n") + gap)
+		if hasErr {
+			b.WriteString(styleStatusErr.Render("! "+truncate(sanitizeSingleLine(m.statusMsg), innerW-2)) + gap)
+		}
+		b.WriteString(styleMuted.Render(footer))
+
+	case ModalADRReview:
+		reviewTarget := m.adrReviewID
+		if reviewTarget == "" {
+			reviewTarget = m.adrReviewPath
+		}
+		b.WriteString(styleTitle.Render(truncate("ADR Review: "+reviewTarget, innerW)) + "\n")
+		if m.adrReviewErr != "" {
+			b.WriteString("\n" + styleStatusErr.Render("Failed to load ADR:\n"+m.adrReviewErr) + "\n\n")
+			m.appendModalError(&b, innerW)
+			b.WriteString(styleMuted.Render("e: Edit in $EDITOR  •  Esc: back to ADRs"))
+		} else if strings.TrimSpace(m.adrReviewContent) == "" {
+			b.WriteString("\n" + styleStatusErr.Render("ADR file is empty.") + "\n\n")
+			m.appendModalError(&b, innerW)
+			b.WriteString(styleMuted.Render("e: Edit in $EDITOR  •  Esc: back to ADRs"))
+		} else {
+			if m.adrReviewInfo != nil {
+				meta := fmt.Sprintf("%s  %s  %s  |  [c] --commit=%v",
+					adrStatusBadge(m.adrReviewInfo.GetStatus()),
+					m.adrReviewInfo.GetDate(),
+					sanitizeSingleLine(m.adrReviewInfo.GetTitle()),
+					m.adrCommit,
+				)
+				b.WriteString(styleMuted.Render(truncate(meta, innerW)) + "\n")
+			}
+			b.WriteString("\n")
+
+			availPreview := m.adrReviewAvailPreview(lay)
+			rawLines := strings.Split(strings.TrimRight(m.adrReviewContent, "\r\n"), "\n")
+			start, end, total, _ := adrPreviewWindow(m.adrReviewContent, m.adrReviewScroll, availPreview)
+			clamped := make([]string, 0, availPreview)
+			for i := start; i < end && i < total; i++ {
+				line := strings.ReplaceAll(strings.TrimRight(rawLines[i], "\r"), "\t", "  ")
+				clamped = append(clamped, truncate(line, innerW))
+			}
+			if total > availPreview && availPreview >= 2 {
+				var indicator string
+				if start == 0 {
+					indicator = fmt.Sprintf("... (%d more lines)", total-end)
+				} else if end < total {
+					indicator = fmt.Sprintf("... (lines %d-%d of %d, %d more below)", start+1, end, total, total-end)
+				} else {
+					indicator = fmt.Sprintf("... (lines %d-%d of %d — end)", start+1, end, total)
+				}
+				clamped = append(clamped, styleMuted.Render(truncate(indicator, innerW)))
+			}
+			b.WriteString(strings.Join(clamped, "\n") + "\n\n")
+			m.appendModalError(&b, innerW)
+			b.WriteString(styleMuted.Render(m.adrReviewFooter()))
+		}
+
+	case ModalADRPropose:
+		b.WriteString(styleTitle.Render(truncate("Propose New ADR (StartPTY ADR_PROPOSE)", innerW)) + "\n\n")
+		label0 := "  Topic / title (optional):"
+		label1 := "  ADR file path:           "
+		label3 := "  Propose harness:         "
+		switch m.adrProposeFocusField {
+		case 0:
+			label0 = "▸ Topic / title (optional):"
+		case 1:
+			label1 = "▸ ADR file path:           "
+		case 3:
+			label3 = "▸ Propose harness:         "
+		}
+		harness := "shell"
+		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
+			harness = m.planHarnesses[m.planHarnessIdx]
+		}
+		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
+		b.WriteString(label1 + "\n  " + m.adrPathInput.View() + "\n")
+		b.WriteString(m.renderADRPickerField(m.adrProposeFocusField == 2, innerW) + "\n")
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label3, harness))
+		m.appendModalError(&b, innerW)
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch ADR propose PTY  •  Esc: cancel"))
 	}
 
 	box := styleModal.Width(modalW).Render(b.String())
 	return lipgloss.Place(lay.w, lay.h, lipgloss.Center, lipgloss.Center, box)
+}
+
+func (m *Model) renderADRPickerField(focused bool, innerW int) string {
+	prefix := "  "
+	if focused {
+		prefix = "▸ "
+	}
+	selectedIDs := m.selectedADRList()
+	header := prefix + "Related Approved ADRs (optional):"
+	if len(selectedIDs) > 0 {
+		header = fmt.Sprintf("%sRelated Approved ADRs (optional) (%d selected):", prefix, len(selectedIDs))
+	}
+
+	var lines []string
+	lines = append(lines, truncate(header, innerW))
+
+	approved := m.approvedADRs()
+	switch {
+	case len(approved) > 0:
+		idx := m.adrPickerCursor
+		if idx < 0 || idx >= len(approved) {
+			idx = 0
+		}
+		a := approved[idx]
+		check := "[ ]"
+		if m.selectedADRs[a.GetId()] {
+			check = "[x]"
+		}
+		itemText := a.GetId()
+		if title := sanitizeSingleLine(a.GetTitle()); title != "" {
+			itemText += " — " + title
+		}
+		prefixText := fmt.Sprintf("  < %s ", check)
+		suffixText := fmt.Sprintf(" >  (%d/%d ←/→ Space)", idx+1, len(approved))
+		availItem := innerW - len([]rune(prefixText)) - len([]rune(suffixText))
+		var itemLine string
+		if availItem >= 8 {
+			itemLine = prefixText + truncate(itemText, availItem) + suffixText
+		} else {
+			itemLine = truncate(fmt.Sprintf("  < %s %s > (%d/%d)", check, itemText, idx+1, len(approved)), innerW)
+		}
+		if focused {
+			itemLine = styleSelected.Render(itemLine)
+		}
+		lines = append(lines, itemLine)
+		if len(selectedIDs) > 0 {
+			lines = append(lines, styleMuted.Render(truncate("  Selected: "+strings.Join(selectedIDs, ", "), innerW)))
+		}
+	case m.adrsLoading:
+		if len(selectedIDs) > 0 {
+			lines = append(lines, styleMuted.Render(truncate("  Selected: "+strings.Join(selectedIDs, ", "), innerW)))
+		} else {
+			lines = append(lines, styleMuted.Render(truncate("  (loading ADRs...)", innerW)))
+		}
+	default:
+		lines = append(lines, styleMuted.Render(truncate("  (none available — all Implemented ADRs auto-included)", innerW)))
+	}
+
+	lines = append(lines, styleMuted.Render(truncate("  All Implemented ADRs are automatically included", innerW)))
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) appendModalError(b *strings.Builder, innerW int) {
@@ -824,4 +1093,107 @@ func nodeStatusGlyph(st cartv1.NodeStatus) string {
 	default:
 		return "○"
 	}
+}
+
+func adrStatusBadge(st cartv1.ADRStatus) string {
+	switch st {
+	case cartv1.ADRStatus_ADR_STATUS_PROPOSED:
+		return "[PROPOSED]"
+	case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+		return "[APPROVED]"
+	case cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED:
+		return "[IMPLEMENTED]"
+	default:
+		return "[UNKNOWN]"
+	}
+}
+
+func adrStatusLabel(st cartv1.ADRStatus) string {
+	switch st {
+	case cartv1.ADRStatus_ADR_STATUS_PROPOSED:
+		return "proposed"
+	case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+		return "approved"
+	case cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED:
+		return "implemented"
+	default:
+		return "unknown"
+	}
+}
+
+func (m *Model) adrReviewFooter() string {
+	parts := []string{"↑/↓: scroll"}
+	if m.adrReviewInfo != nil {
+		switch m.adrReviewInfo.GetStatus() {
+		case cartv1.ADRStatus_ADR_STATUS_PROPOSED:
+			parts = append(parts, "a: Approve", "c: Commit")
+		case cartv1.ADRStatus_ADR_STATUS_APPROVED:
+			parts = append(parts, "i: Implement", "c: Commit")
+			if !m.cfg.IsRemote {
+				parts = append(parts, "p: Plan")
+			}
+		}
+	}
+	if !m.cfg.IsRemote {
+		parts = append(parts, "e: Edit")
+	}
+	parts = append(parts, "Esc: back")
+	return strings.Join(parts, "  •  ")
+}
+
+func (m *Model) adrReviewAvailPreview(lay uiLayout) int {
+	innerW := lay.modalW - 6
+	if innerW < 24 {
+		innerW = 24
+	}
+	wrapW := lay.modalW - 4
+	if wrapW < innerW {
+		wrapW = innerW
+	}
+	footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(m.adrReviewFooter()))
+	metaLines := 0
+	if m.adrReviewInfo != nil {
+		metaLines = 1
+	}
+	errLines := 0
+	if m.statusMsg != "" && m.statusErr {
+		errLines = 2
+	}
+	// Overhead: 4 (modal border+padding) + 2 (title+blank) + metaLines + 1 (blank after preview) + errLines + footerLines.
+	avail := lay.h - (7 + metaLines + errLines + footerLines)
+	if avail < 1 {
+		avail = 1
+	}
+	return avail
+}
+
+func adrPreviewWindow(content string, scroll, availPreview int) (start, end, total, maxScroll int) {
+	if availPreview < 1 {
+		availPreview = 1
+	}
+	rawLines := strings.Split(strings.TrimRight(content, "\r\n"), "\n")
+	total = len(rawLines)
+	if total <= availPreview {
+		return 0, total, total, 0
+	}
+	visible := availPreview - 1
+	if visible < 1 {
+		visible = 1
+	}
+	maxScroll = total - visible
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	start = scroll
+	if start < 0 {
+		start = 0
+	}
+	if start > maxScroll {
+		start = maxScroll
+	}
+	end = start + visible
+	if end > total {
+		end = total
+	}
+	return start, end, total, maxScroll
 }

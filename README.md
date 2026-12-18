@@ -56,19 +56,20 @@ Launch the dogfooding TUI to drive the entire workflow from one terminal screen:
 - `--plan <path>`: Default plan file path for Plan and Run modals (defaults to `plan.star`).
 - `--spec <path>`: Optional explicit default specification file path for Analyze actions (defaults to auto-generated unique paths under `docs/cart/YYYY-MM-DD-<slug>-spec.md`).
 
-For interactive tasks—interactive requirements analysis, LLM planning, vendor CLI login, and paused-node shell intervention—`cart tui` temporarily suspends itself and hands your real terminal directly to the PTY session, then resumes automatically when the session exits.
+For interactive tasks—interactive requirements analysis, ADR proposals, LLM planning, vendor CLI login, and paused-node shell intervention—`cart tui` temporarily suspends itself and hands your real terminal directly to the PTY session, then resumes automatically when the session exits.
 
 | Workflow | Keys | Action |
 | --- | --- | --- |
-| **Interactive analysis** | `s` | Launch a full-screen "grill-with-doc" analysis session (`agy`, `claude`, `mock`, or `$SHELL`) producing a unique Markdown spec under `docs/cart/` (or `--spec`), then review/edit the spec and proceed directly to planning (`p`). |
-| **Interactive planning** | `p` | Launch a full-screen planning session (`agy`, `claude`, `mock`, or `$SHELL`) seeded with `cart`'s Plan DSL prompt and an optional approved spec (automatically carrying forward the active session's spec), then evaluate `plan.star` on exit. |
+| **Interactive analysis** | `s` | Launch a full-screen "grill-with-doc" analysis session (`agy`, `claude`, `mock`, or `$SHELL`), optionally selecting related `approved` ADRs, producing a unique Markdown spec under `docs/cart/` (or `--spec`), then review/edit the spec and proceed directly to planning (`p`). |
+| **Interactive planning** | `p` | Launch a full-screen planning session (`agy`, `claude`, `mock`, or `$SHELL`) seeded with `cart`'s Plan DSL prompt, an optional approved spec (automatically carrying forward the active session's spec), and optional related `approved` ADRs, then evaluate `plan.star` on exit. |
+| **ADRs (`A:ADRs`)** | `A` | Open the ADR manager modal to browse `docs/adr/` decisions by status (`proposed`, `approved`, `implemented`), view or edit (`Enter`/`e`), propose a new `proposed` ADR interactively (`n`), approve (`a`) or mark implemented (`i`, with `c` to toggle `--commit`), and refresh (`r`). |
 | **Evaluate, edit & run** | `n` | Open the plan review modal to inspect the compiled graph digest and preview, edit `plan.star` in `$VISUAL`/`$EDITOR` (`e`), toggle `--include-dirty` (`d`) or `--revalidate` (`v`), and approve/start (`Enter`). |
 | **Monitor & inspect** | `1`, `2`, `3` | Follow live run and node status updates; switch inspector tabs between Events (`1`), executor/oracle Log blobs (`2`), and branch Diffs or `plan.star` (`3`). |
 | **Gates & recovery** | `a`, `t`, `i`, `x` | Approve an awaiting gate (`a`), retry a paused node with a hint (`t`), open a paused-node shell (`i`) and verify or reopen the preserved worktree on failure, or reject a run to replan (`x`). |
 | **Harnesses** | `d` | Open the Doctor modal to check harness readiness, acknowledge legal/ToS risk (`k`), or run a vendor CLI's native login (`l`). |
 | **Apply & clean up** | `m`, `c` | Safely integrate a completed run's final branch (`m`, with `Ctrl+F` to toggle `--ff-only`), or remove exported `cart/<run-id>/*` branches (`c`). |
 
-> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`s`, `p`, `e`, local diff, `m`) are cleanly disabled with a notice.
+> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, `A:ADRs` browsing and status transitions (`Enter`, `a`, `i`, `r`), and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`s`, `p`, `e`, local diff, `m`, and ADR `n: Propose`/`e: Edit`) are cleanly disabled with a notice.
 
 ### 3. Headless CLI Workflow
 
@@ -89,25 +90,44 @@ Before executing nodes with a harness, explicitly acknowledge legal/ToS responsi
 ./bin/cart login <harness>   # Optional: opens the unmodified vendor CLI login in a PTY
 ```
 
-#### Analyze requirements and draft a plan interactively (optional)
+#### Manage Architecture Decision Records (optional)
 
-Launch an interactive requirements analysis session (saving a unique Markdown spec under `docs/cart/` by default) and then draft a spec-aware Starlark plan:
+`cart` enforces a 3-status lifecycle for Architecture Decision Records stored under `docs/adr/YYYY-MM-DD-<slug>.md` with human-only status transitions (`proposed` → `approved` → `implemented`):
+
+- **`proposed`:** Drafted by an agent or human; hidden from executor worktrees and blocked from task selection until a human approves it.
+- **`approved`:** Explicitly approved by a human, not yet implemented; accessible to a task only when explicitly selected via `--adr <id>` or `adrs=[...]`.
+- **`implemented`:** Implemented in the codebase and confirmed by a human; automatically included in every task.
 
 ```bash
-./bin/cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]
-./bin/cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]
+./bin/cart adr list [--status <proposed|approved|implemented>] [--json] [--repo <dir>]
+./bin/cart adr show [--repo <dir>] <id>
+./bin/cart adr propose [--harness <name>] [--adr <id>...] [--adr-path <path>] [--repo <dir>] [topic...]
+./bin/cart adr approve [--commit] [--repo <dir>] <id>
+./bin/cart adr implement [--commit] [--repo <dir>] <id>
+./bin/cart adr validate [--repo <dir>]
+```
+
+`approve` and `implement` update the ADR file in the working tree by default; pass `--commit` to commit only that single ADR file. `cart adr validate` exits `0` when `docs/adr/` is valid and `1` otherwise, so it can be used directly as a `plan.star` oracle.
+
+#### Analyze requirements and draft a plan interactively (optional)
+
+Launch an interactive requirements analysis session (saving a unique Markdown spec under `docs/cart/` by default) and then draft a spec-aware Starlark plan. Pass repeatable `--adr <id>` flags (canonical ID or `docs/adr/<id>.md`) to include related `approved` ADRs (`implemented` ADRs are auto-included; `proposed` ADRs are rejected):
+
+```bash
+./bin/cart analyze [--harness <name>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]
+./bin/cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]
 ```
 
 For example:
 
 ```bash
-./bin/cart analyze --harness claude --spec docs/cart/2026-12-17-feature-spec.md "Design the new CLI flag"
-./bin/cart plan --harness claude --spec docs/cart/2026-12-17-feature-spec.md --plan plan.star "Implement the approved spec"
+./bin/cart analyze --harness claude --spec docs/cart/2026-12-17-feature-spec.md --adr 2026-12-17-use-embedded-nats "Design the new CLI flag"
+./bin/cart plan --harness claude --spec docs/cart/2026-12-17-feature-spec.md --adr 2026-12-17-use-embedded-nats --plan plan.star "Implement the approved spec"
 ```
 
 #### Write and evaluate a Starlark plan
 
-A plan defines a pure `plan(root)` function that returns the target snapshot. Save this example as `plan.star`:
+A plan defines a pure `plan(root)` function that returns the target snapshot. Both `node(...)` and `merge(...)` accept an optional `adrs = [...]` list of related `approved` ADR IDs or `docs/adr/<id>.md` paths (see [Starlark Plan DSL](#starlark-plan-dsl)). Save this example as `plan.star`:
 
 ```python
 def plan(root):
@@ -117,6 +137,7 @@ def plan(root):
         goal = "Update documentation for the new CLI flag",
         inputs = ["README.md", "cartd/cmd/cart/main.go"],
         allow_write = ["README.md"],
+        # adrs = ["2026-12-17-use-embedded-nats"],  # optional related approved ADRs
         executor = "agy",
         oracle = hermetic(
             cmd("test -s README.md"),
@@ -233,7 +254,7 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 - **Embedded Event Store & Blobs:** Runs NATS JetStream strictly in-process (no external port) with file-backed persistence for the append-only run log, concurrency-bounded work queues, hermetic oracle cache, and prefix-replay index. Large logs, diffs, and oracle outputs are stored on disk as content-addressed `blobs/<sha256>` files, readable via `cart blob <sha256>`.
 - **Two-Layer Git Snapshots:** Detects whether the target repository uses SHA-1 or SHA-256 objects, maintains a private internal bare Git store (`core.hooksPath=/dev/null`, no `origin` remotes), and launches each attempt in a detached `git worktree` created from an orphan 1-commit base snapshot. Accepted steps export as local branches (`cart/<run-id>/<node-id>`) without modifying your active branch or working tree; failed attempts are discarded.
 - **Executors & Zero Auth Ownership:** Invokes unmodified vendor CLIs behind a pluggable `Runner` interface with per-harness concurrency limits and explicit legal/ToS risk acknowledgment (`cart ack`). `cart` relies on the user's native local CLI authentication and never implements OAuth or extracts/proxies vendor tokens.
-- **Workflow-Scoped PTYs & Shared Protocol:** Manages PTY sessions strictly for interactive requirements analysis (`PTY_KIND_ANALYSIS`), interactive planning, native vendor login, and paused-node intervention shells. If verification fails after a manual intervention, reopening the shell reuses the preserved intervention worktree instead of discarding your edits. All clients share [`proto/cart/v1/cart.proto`](proto/cart/v1/cart.proto) as the single Protobuf/gRPC contract.
+- **Workflow-Scoped PTYs & Shared Protocol:** Manages PTY sessions strictly for interactive requirements analysis (`PTY_KIND_ANALYSIS`), ADR proposals (`PTY_KIND_ADR_PROPOSE`), interactive planning, native vendor login, and paused-node intervention shells. If verification fails after a manual intervention, reopening the shell reuses the preserved intervention worktree instead of discarding your edits. All clients share [`proto/cart/v1/cart.proto`](proto/cart/v1/cart.proto) as the single Protobuf/gRPC contract.
 
 ---
 
@@ -266,6 +287,7 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 │   │   └── cartd/main.go            # Background daemon entrypoint
 │   ├── gen/proto/go/                # Generated Go Protobuf/gRPC stubs
 │   ├── internal/
+│   │   ├── adr/                     # Pure-Go ADR parser, validator, access resolver, and transitions
 │   │   ├── config/                  # Daemon/CLI configuration & per-harness settings
 │   │   ├── engine/                  # Pure run-state reducer and DAG orchestrator
 │   │   ├── plan/                    # Starlark evaluator, graph IR, glob disjointness, planner prompts
@@ -286,13 +308,35 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 
 ## Reference
 
+### Starlark Plan DSL
+
+Every `plan.star` file defines `def plan(root):` in a restricted pure Starlark subset (no `while`, recursion, I/O, or randomness) and returns the target snapshot using these builtins:
+
+- `node(id, base, goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=0)` — Run an untrusted executor in an isolated worktree derived from `base`, verify `allow_write` and ADR trust boundaries, and validate with `oracle`.
+- `join(snapA, snapB, ..., id=...)` — Deterministically combine parallel branches whose cumulative `allow_write` globs since their lowest common ancestor are statically disjoint.
+- `merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=0)` — Reconcile overlapping parallel candidate snapshots through an executor and oracle.
+- `gate(id, base, prompt, inspect=[...])` — Pause execution for explicit human review and approval.
+- Oracles: `cmd("...")` (non-hermetic by default), `hermetic(oracle, env_vars=[...], toolchain=[...])` (opt-in content-addressed cache), and `all_of(o1, o2, ...)`.
+
+**ADR scoping (`adrs=[...]` on `node(...)` and `merge(...)`):**
+- Accepts an optional list of canonical ADR IDs or `docs/adr/<id>.md` paths (canonicalized, deduplicated, and sorted into the graph digest and prefix-replay key).
+- `implemented` ADRs are automatically included in every node's worktree and managed prompt (explicitly selecting one is accepted idempotently).
+- `approved` ADRs are hidden from executor worktrees unless explicitly listed in `adrs=[...]`.
+- `proposed` ADRs are always hidden from executor worktrees and blocked (fail-fast) if referenced in `adrs=[...]` until approved by a human (`cart adr approve`).
+
 ### CLI Subcommands
 
 | Command | Description |
 | --- | --- |
 | `cart tui [--repo <dir>] [--plan <path>] [--spec <path>]` | Launch the interactive dogfooding TUI. |
-| `cart analyze [--harness <name>] [--spec <path>] [--repo <dir>] [goal...]` | Launch an interactive requirements/design analysis session saving a Markdown specification (auto-generated under `docs/cart/` by default). |
-| `cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--repo <dir>] [goal...]` | Launch an interactive LLM planning session to draft `plan.star`, optionally grounded in an approved `--spec`. |
+| `cart adr list [--status <proposed\|approved\|implemented>] [--json] [--repo <dir>]` | List ADRs in `docs/adr/`, optionally filtered by status or formatted as JSON. |
+| `cart adr show [--repo <dir>] <id>` | Print an ADR's full Markdown content to stdout. |
+| `cart adr propose [--harness <name>] [--adr <id>...] [--adr-path <path>] [--repo <dir>] [topic...]` | Launch an interactive PTY session to draft a new `proposed` ADR under `docs/adr/`. |
+| `cart adr approve [--commit] [--repo <dir>] <id>` | Human-only transition of an ADR from `proposed` to `approved` (pass `--commit` to commit only that ADR file). |
+| `cart adr implement [--commit] [--repo <dir>] <id>` | Human-only transition of an ADR from `approved` to `implemented` (pass `--commit` to commit only that ADR file). |
+| `cart adr validate [--repo <dir>]` | Validate all files under `docs/adr/` (exits `0` if valid, `1` if invalid; usable as a `plan.star` oracle). |
+| `cart analyze [--harness <name>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]` | Launch an interactive requirements/design analysis session saving a Markdown specification (auto-generated under `docs/cart/` by default), optionally attaching related `approved` ADRs. |
+| `cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]` | Launch an interactive LLM planning session to draft `plan.star`, optionally grounded in an approved `--spec` and related `approved` ADRs. |
 | `cart eval <plan.star>` | Evaluate a Starlark plan and print the compiled graph preview. |
 | `cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>` | Evaluate a plan, and with `--approve`, freeze and execute it. |
 | `cart status [run-id]` | List runs, or show node states and exported branches for a specific run. |

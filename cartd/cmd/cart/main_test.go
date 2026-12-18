@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -257,8 +259,27 @@ type fakeCartClient struct {
 	startResp     *cartv1.ApproveAndStartRunResponse
 	startErr      error
 
-	preflightReqs []*cartv1.PreflightPlanRequest
-	startReqs     []*cartv1.ApproveAndStartRunRequest
+	doctorResp        *cartv1.DoctorResponse
+	doctorErr         error
+	startPTYResp      *cartv1.StartPTYResponse
+	startPTYErr       error
+	listADRsResp      *cartv1.ListADRsResponse
+	listADRsErr       error
+	getADRResp        *cartv1.GetADRResponse
+	getADRErr         error
+	transitionADRResp *cartv1.TransitionADRResponse
+	transitionADRErr  error
+	validateADRsResp  *cartv1.ValidateADRsResponse
+	validateADRsErr   error
+
+	preflightReqs     []*cartv1.PreflightPlanRequest
+	startReqs         []*cartv1.ApproveAndStartRunRequest
+	doctorReqs        []*cartv1.DoctorRequest
+	startPTYReqs      []*cartv1.StartPTYRequest
+	listADRsReqs      []*cartv1.ListADRsRequest
+	getADRReqs        []*cartv1.GetADRRequest
+	transitionADRReqs []*cartv1.TransitionADRRequest
+	validateADRsReqs  []*cartv1.ValidateADRsRequest
 }
 
 func (f *fakeCartClient) EvalPlan(_ context.Context, _ *cartv1.EvalPlanRequest, _ ...grpc.CallOption) (*cartv1.EvalPlanResponse, error) {
@@ -282,6 +303,54 @@ func (f *fakeCartClient) ApproveAndStartRun(_ context.Context, req *cartv1.Appro
 		return nil, f.startErr
 	}
 	return f.startResp, nil
+}
+
+func (f *fakeCartClient) Doctor(_ context.Context, req *cartv1.DoctorRequest, _ ...grpc.CallOption) (*cartv1.DoctorResponse, error) {
+	f.doctorReqs = append(f.doctorReqs, req)
+	if f.doctorErr != nil {
+		return nil, f.doctorErr
+	}
+	return f.doctorResp, nil
+}
+
+func (f *fakeCartClient) StartPTY(_ context.Context, req *cartv1.StartPTYRequest, _ ...grpc.CallOption) (*cartv1.StartPTYResponse, error) {
+	f.startPTYReqs = append(f.startPTYReqs, req)
+	if f.startPTYErr != nil {
+		return nil, f.startPTYErr
+	}
+	return f.startPTYResp, nil
+}
+
+func (f *fakeCartClient) ListADRs(_ context.Context, req *cartv1.ListADRsRequest, _ ...grpc.CallOption) (*cartv1.ListADRsResponse, error) {
+	f.listADRsReqs = append(f.listADRsReqs, req)
+	if f.listADRsErr != nil {
+		return nil, f.listADRsErr
+	}
+	return f.listADRsResp, nil
+}
+
+func (f *fakeCartClient) GetADR(_ context.Context, req *cartv1.GetADRRequest, _ ...grpc.CallOption) (*cartv1.GetADRResponse, error) {
+	f.getADRReqs = append(f.getADRReqs, req)
+	if f.getADRErr != nil {
+		return nil, f.getADRErr
+	}
+	return f.getADRResp, nil
+}
+
+func (f *fakeCartClient) TransitionADR(_ context.Context, req *cartv1.TransitionADRRequest, _ ...grpc.CallOption) (*cartv1.TransitionADRResponse, error) {
+	f.transitionADRReqs = append(f.transitionADRReqs, req)
+	if f.transitionADRErr != nil {
+		return nil, f.transitionADRErr
+	}
+	return f.transitionADRResp, nil
+}
+
+func (f *fakeCartClient) ValidateADRs(_ context.Context, req *cartv1.ValidateADRsRequest, _ ...grpc.CallOption) (*cartv1.ValidateADRsResponse, error) {
+	f.validateADRsReqs = append(f.validateADRsReqs, req)
+	if f.validateADRsErr != nil {
+		return nil, f.validateADRsErr
+	}
+	return f.validateADRsResp, nil
 }
 
 func writeTempPlanFile(t *testing.T) (string, []byte) {
@@ -554,4 +623,598 @@ func TestRunCmdRun_PreflightRPCErrorExitsNonZero(t *testing.T) {
 	if len(client.startReqs) != 0 {
 		t.Fatalf("expected 0 ApproveAndStartRun calls on preflight error, got %d", len(client.startReqs))
 	}
+}
+
+func TestUsageDocumentsADRCommandsAndFlags(t *testing.T) {
+	var buf bytes.Buffer
+	writeUsage(&buf)
+	out := buf.String()
+	for _, want := range []string{
+		"cart analyze [--harness <name>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]",
+		"cart plan [--harness <name>] [--plan <path>] [--spec <path>] [--adr <id>...] [--repo <dir>] [goal...]",
+		"cart adr list [--status <proposed|approved|implemented>] [--json] [--repo <dir>]",
+		"cart adr show [--repo <dir>] <id>",
+		"cart adr propose [--harness <name>] [--adr <id>...] [--adr-path <path>] [--repo <dir>] [topic...]",
+		"cart adr approve [--commit] [--repo <dir>] <id>",
+		"cart adr implement [--commit] [--repo <dir>] <id>",
+		"cart adr validate [--repo <dir>]",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("usage() missing %q\ngot:\n%s", want, out)
+		}
+	}
+}
+
+func TestRunCmdADR_RoutingAndHelp(t *testing.T) {
+	client := &fakeCartClient{}
+
+	var stdout, stderr bytes.Buffer
+	if code := runCmdADR(context.Background(), client, nil, &stdout, &stderr); code != 2 {
+		t.Fatalf("empty args exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), "cart adr list") {
+		t.Errorf("expected adr usage on stderr, got: %q", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCmdADR(context.Background(), client, []string{"--help"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("--help exit code = %d, want 0", code)
+	}
+	if !strings.Contains(stdout.String(), "cart adr propose") {
+		t.Errorf("expected adr usage on stdout, got: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCmdADR(context.Background(), client, []string{"bogus"}, &stdout, &stderr); code != 2 {
+		t.Fatalf("unknown subcommand exit code = %d, want 2", code)
+	}
+	if !strings.Contains(stderr.String(), `unknown adr subcommand "bogus"`) {
+		t.Errorf("unexpected stderr: %q", stderr.String())
+	}
+}
+
+func TestRunCmdADRList_TableAndStatusFilter(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+
+	client := &fakeCartClient{
+		listADRsResp: &cartv1.ListADRsResponse{
+			Adrs: []*cartv1.ADRInfo{
+				{
+					Id:     "2026-12-17-embedded-nats",
+					Path:   "docs/adr/2026-12-17-embedded-nats.md",
+					Title:  "Use Embedded NATS JetStream",
+					Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED,
+					Date:   "2026-12-17",
+				},
+				{
+					Id:     "2026-12-18-adr-support",
+					Path:   "docs/adr/2026-12-18-adr-support.md",
+					Title:  "ADR Support",
+					Status: cartv1.ADRStatus_ADR_STATUS_APPROVED,
+					Date:   "2026-12-18",
+				},
+			},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCmdADR(context.Background(), client, []string{"list", "--status", "APPROVED", "--repo", repoDir}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("expected empty stderr, got: %q", stderr.String())
+	}
+	if len(client.listADRsReqs) != 1 {
+		t.Fatalf("expected 1 ListADRs call, got %d", len(client.listADRsReqs))
+	}
+	req := client.listADRsReqs[0]
+	if req.GetRepoDir() != repoDir || req.GetStatusFilter() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+		t.Errorf("unexpected ListADRsRequest: %+v", req)
+	}
+
+	lines := strings.Split(strings.TrimRight(stdout.String(), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected header + 2 rows, got %d lines:\n%s", len(lines), stdout.String())
+	}
+	for _, col := range []string{"ID", "STATUS", "DATE", "TITLE", "PATH"} {
+		if !strings.Contains(lines[0], col) {
+			t.Errorf("header line missing column %q: %q", col, lines[0])
+		}
+	}
+	if !strings.Contains(lines[1], "2026-12-17-embedded-nats") || !strings.Contains(lines[1], "implemented") || !strings.Contains(lines[1], "docs/adr/2026-12-17-embedded-nats.md") {
+		t.Errorf("unexpected first row: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "2026-12-18-adr-support") || !strings.Contains(lines[2], "approved") || !strings.Contains(lines[2], "ADR Support") {
+		t.Errorf("unexpected second row: %q", lines[2])
+	}
+}
+
+func TestRunCmdADRList_JSONAndValidationErrors(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+
+	client := &fakeCartClient{
+		listADRsResp: &cartv1.ListADRsResponse{
+			Adrs: []*cartv1.ADRInfo{
+				{
+					Id:         "2026-12-17-use-nats",
+					Path:       "docs/adr/2026-12-17-use-nats.md",
+					Title:      "Use NATS",
+					Status:     cartv1.ADRStatus_ADR_STATUS_APPROVED,
+					Date:       "2026-12-17",
+					ApprovedAt: "2026-12-17T12:00:00Z",
+				},
+			},
+			ValidationErrors: []*cartv1.ADRValidationError{
+				{Path: "docs/adr/bad.md", Message: "invalid filename"},
+			},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCmdADR(context.Background(), client, []string{"list", "--json", "--repo", repoDir}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 when validation_errors non-empty", code)
+	}
+	if !strings.Contains(stderr.String(), "docs/adr/bad.md: invalid filename") {
+		t.Errorf("expected validation error on stderr, got: %q", stderr.String())
+	}
+
+	var decoded []adrJSONRecord
+	if err := json.Unmarshal(stdout.Bytes(), &decoded); err != nil {
+		t.Fatalf("failed to unmarshal --json output: %v\noutput:\n%s", err, stdout.String())
+	}
+	if len(decoded) != 1 {
+		t.Fatalf("expected 1 JSON record, got %d", len(decoded))
+	}
+	if decoded[0].ID != "2026-12-17-use-nats" || decoded[0].Status != "approved" || decoded[0].ApprovedAt != "2026-12-17T12:00:00Z" {
+		t.Errorf("unexpected JSON record: %+v", decoded[0])
+	}
+}
+
+func TestRunCmdADRList_InvalidStatusAndEmptyJSON(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+	client := &fakeCartClient{
+		listADRsResp: &cartv1.ListADRsResponse{},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCmdADR(context.Background(), client, []string{"list", "--status", "rejected", "--repo", repoDir}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for invalid --status")
+	}
+	if len(client.listADRsReqs) != 0 {
+		t.Fatalf("expected 0 RPC calls on invalid --status, got %d", len(client.listADRsReqs))
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = runCmdADR(context.Background(), client, []string{"list", "--json", "--repo", repoDir}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if strings.TrimSpace(stdout.String()) != "[]" {
+		t.Errorf("expected empty JSON array [], got: %q", stdout.String())
+	}
+}
+
+func TestRunCmdADRShow(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+	rawMD := "---\ntitle: Use Embedded NATS\nstatus: implemented\ndate: 2026-12-17\n---\n\n# Use Embedded NATS\n"
+
+	client := &fakeCartClient{
+		getADRResp: &cartv1.GetADRResponse{
+			Info:    &cartv1.ADRInfo{Id: "2026-12-17-use-nats"},
+			Content: rawMD,
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCmdADR(context.Background(), client, []string{"show", "--repo", repoDir, "2026-12-17-use-nats"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if stdout.String() != rawMD {
+		t.Errorf("stdout = %q, want %q", stdout.String(), rawMD)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("expected empty stderr, got: %q", stderr.String())
+	}
+	if len(client.getADRReqs) != 1 || client.getADRReqs[0].GetRepoDir() != repoDir || client.getADRReqs[0].GetId() != "2026-12-17-use-nats" {
+		t.Errorf("unexpected GetADRRequest: %+v", client.getADRReqs)
+	}
+
+	// Missing <id> exits non-zero without calling RPC.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCmdADR(context.Background(), client, []string{"show", "--repo", repoDir}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected non-zero exit code when <id> missing")
+	}
+
+	// RPC error exits 1.
+	client.getADRErr = errors.New("not found")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCmdADR(context.Background(), client, []string{"show", "--repo", repoDir, "2026-12-17-missing"}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "error: get ADR: not found") {
+		t.Errorf("unexpected stderr: %q", stderr.String())
+	}
+}
+
+func TestRunCmdADRApproveAndImplement(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+
+	const wantReminder = "Note: updated in working tree; commit it or pass --include-dirty to 'cart run' so HEAD reflects the approved status."
+
+	tests := []struct {
+		name           string
+		args           []string
+		wantTarget     cartv1.ADRStatus
+		wantCommit     bool
+		resp           *cartv1.TransitionADRResponse
+		wantInStdout   []string
+		wantNoReminder bool
+	}{
+		{
+			name:       "approve without commit prints working-tree reminder",
+			args:       []string{"approve", "--repo", repoDir, "2026-12-17-my-adr"},
+			wantTarget: cartv1.ADRStatus_ADR_STATUS_APPROVED,
+			wantCommit: false,
+			resp: &cartv1.TransitionADRResponse{
+				Info:   &cartv1.ADRInfo{Id: "2026-12-17-my-adr", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED},
+				Detail: "updated docs/adr/2026-12-17-my-adr.md to approved in working tree",
+			},
+			wantInStdout: []string{
+				"updated docs/adr/2026-12-17-my-adr.md to approved in working tree",
+				wantReminder,
+			},
+		},
+		{
+			name:       "approve with commit omits working-tree reminder",
+			args:       []string{"approve", "--commit", "--repo", repoDir, "2026-12-17-my-adr"},
+			wantTarget: cartv1.ADRStatus_ADR_STATUS_APPROVED,
+			wantCommit: true,
+			resp: &cartv1.TransitionADRResponse{
+				Info:      &cartv1.ADRInfo{Id: "2026-12-17-my-adr", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED},
+				Committed: true,
+				CommitSha: "abc1234",
+				Detail:    "updated docs/adr/2026-12-17-my-adr.md to approved and committed abc1234",
+			},
+			wantInStdout: []string{
+				"updated docs/adr/2026-12-17-my-adr.md to approved and committed abc1234",
+			},
+			wantNoReminder: true,
+		},
+		{
+			name:       "implement without commit prints same working-tree reminder",
+			args:       []string{"implement", "--repo", repoDir, "2026-12-17-my-adr"},
+			wantTarget: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED,
+			wantCommit: false,
+			resp: &cartv1.TransitionADRResponse{
+				Info: &cartv1.ADRInfo{Id: "2026-12-17-my-adr", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED},
+			},
+			wantInStdout: []string{
+				"2026-12-17-my-adr: implemented",
+				wantReminder,
+			},
+		},
+		{
+			name:       "implement with commit omits working-tree reminder",
+			args:       []string{"implement", "--commit", "--repo", repoDir, "2026-12-17-my-adr"},
+			wantTarget: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED,
+			wantCommit: true,
+			resp: &cartv1.TransitionADRResponse{
+				Info:      &cartv1.ADRInfo{Id: "2026-12-17-my-adr", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED},
+				Committed: true,
+				CommitSha: "def5678",
+			},
+			wantInStdout: []string{
+				"2026-12-17-my-adr: implemented (committed def5678)",
+			},
+			wantNoReminder: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeCartClient{transitionADRResp: tc.resp}
+			var stdout, stderr bytes.Buffer
+			code := runCmdADR(context.Background(), client, tc.args, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("expected empty stderr, got: %q", stderr.String())
+			}
+			if len(client.transitionADRReqs) != 1 {
+				t.Fatalf("expected 1 TransitionADR call, got %d", len(client.transitionADRReqs))
+			}
+			req := client.transitionADRReqs[0]
+			if req.GetRepoDir() != repoDir || req.GetId() != "2026-12-17-my-adr" || req.GetTargetStatus() != tc.wantTarget || req.GetCommit() != tc.wantCommit {
+				t.Errorf("unexpected TransitionADRRequest: %+v", req)
+			}
+			for _, want := range tc.wantInStdout {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("stdout missing %q; got:\n%s", want, stdout.String())
+				}
+			}
+			if tc.wantNoReminder && strings.Contains(stdout.String(), wantReminder) {
+				t.Errorf("expected no working-tree reminder when --commit is true; got:\n%s", stdout.String())
+			}
+		})
+	}
+
+	// RPC error propagates exit code 1.
+	client := &fakeCartClient{transitionADRErr: errors.New("cannot transition proposed to implemented")}
+	var stdout, stderr bytes.Buffer
+	code := runCmdADR(context.Background(), client, []string{"implement", "--repo", repoDir, "2026-12-17-my-adr"}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "error: implement ADR: cannot transition proposed to implemented") {
+		t.Errorf("unexpected stderr: %q", stderr.String())
+	}
+}
+
+func TestRunCmdADRValidate(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+
+	// Valid ADRs -> exit 0 and "OK: N ADRs validated".
+	client := &fakeCartClient{
+		validateADRsResp: &cartv1.ValidateADRsResponse{
+			Valid: true,
+			Adrs: []*cartv1.ADRInfo{
+				{Id: "2026-12-17-one"},
+				{Id: "2026-12-17-two"},
+			},
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	code := runCmdADR(context.Background(), client, []string{"validate", "--repo", repoDir}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if stdout.String() != "OK: 2 ADRs validated\n" {
+		t.Errorf("stdout = %q, want %q", stdout.String(), "OK: 2 ADRs validated\n")
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("expected empty stderr, got: %q", stderr.String())
+	}
+	if len(client.validateADRsReqs) != 1 || client.validateADRsReqs[0].GetRepoDir() != repoDir {
+		t.Errorf("unexpected ValidateADRsRequests: %+v", client.validateADRsReqs)
+	}
+
+	// Invalid ADRs -> exit 1 and "<path>: <message>" per error.
+	client.validateADRsResp = &cartv1.ValidateADRsResponse{
+		Valid: false,
+		Errors: []*cartv1.ADRValidationError{
+			{Path: "docs/adr/bad.md", Message: "invalid filename"},
+			{Path: "docs/adr/2026-12-17-broken.md", Message: "missing status"},
+		},
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runCmdADR(context.Background(), client, []string{"validate", "--repo", repoDir}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected empty stdout on invalid ADRs, got: %q", stdout.String())
+	}
+	wantErr := "docs/adr/bad.md: invalid filename\ndocs/adr/2026-12-17-broken.md: missing status\n"
+	if stderr.String() != wantErr {
+		t.Errorf("stderr = %q, want %q", stderr.String(), wantErr)
+	}
+
+	// RPC error -> exit 1.
+	client.validateADRsErr = errors.New("daemon unavailable")
+	stdout.Reset()
+	stderr.Reset()
+	if code := runCmdADR(context.Background(), client, []string{"validate", "--repo", repoDir}, &stdout, &stderr); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+}
+
+func TestRepeatableADRFlagParsing(t *testing.T) {
+	var stderr bytes.Buffer
+
+	opts, code, ok := parseAnalyzeArgs([]string{
+		"--adr", "2026-12-17-first",
+		"--adr", " docs/adr/2026-12-18-second.md ",
+		"--spec", "docs/cart/spec.md",
+		"--harness", "claude",
+		"design", "auth",
+	}, &stderr)
+	if !ok || code != 0 {
+		t.Fatalf("parseAnalyzeArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+	}
+	wantADRs := []string{"2026-12-17-first", "docs/adr/2026-12-18-second.md"}
+	if !reflect.DeepEqual(opts.adrIDs, wantADRs) {
+		t.Errorf("adrIDs = %v, want %v", opts.adrIDs, wantADRs)
+	}
+	if opts.prompt != "design auth" || opts.specPath != "docs/cart/spec.md" || opts.harness != "claude" {
+		t.Errorf("unexpected analyzeOptions: %+v", opts)
+	}
+
+	// Empty --adr value is rejected.
+	stderr.Reset()
+	if _, code, ok := parseAnalyzeArgs([]string{"--adr", "   "}, &stderr); ok || code != 2 {
+		t.Fatalf("expected parse error for blank --adr, got ok=%v code=%d", ok, code)
+	}
+
+	// --help exits cleanly without error.
+	stderr.Reset()
+	if _, code, ok := parseADRProposeArgs([]string{"--help"}, &stderr); ok || code != 0 {
+		t.Fatalf("expected help handled cleanly, got ok=%v code=%d", ok, code)
+	}
+	if !strings.Contains(stderr.String(), "--adr") || !strings.Contains(stderr.String(), "--adr-path") {
+		t.Errorf("expected adr propose usage to mention --adr and --adr-path, got:\n%s", stderr.String())
+	}
+}
+
+func TestStartPTYWiring_AnalyzePlanAndADRPropose(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+
+	// 1. cart analyze forwards PTY_KIND_ANALYSIS and repeatable AdrIds.
+	t.Run("analyze", func(t *testing.T) {
+		client := &fakeCartClient{
+			doctorResp: &cartv1.DoctorResponse{
+				Harnesses: []*cartv1.HarnessStatus{
+					{Name: "mock", Ready: true},
+					{Name: "codex", Ready: true},
+				},
+			},
+			startPTYResp: &cartv1.StartPTYResponse{SessionId: "sess-analyze"},
+		}
+		var stderr bytes.Buffer
+		opts, code, ok := parseAnalyzeArgs([]string{
+			"--spec", "docs/cart/2026-12-18-demo-spec.md",
+			"--adr", "2026-12-17-alpha",
+			"--adr", "2026-12-18-beta",
+			"--repo", repoDir,
+			"build", "feature",
+		}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parseAnalyzeArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		sessID, gotRepo, gotSpec, err := startAnalyzePTY(context.Background(), client, opts, 40, 120, &stderr)
+		if err != nil {
+			t.Fatalf("startAnalyzePTY error: %v", err)
+		}
+		if sessID != "sess-analyze" || gotRepo != repoDir || gotSpec != "docs/cart/2026-12-18-demo-spec.md" {
+			t.Fatalf("unexpected return values: sessID=%q repo=%q spec=%q", sessID, gotRepo, gotSpec)
+		}
+		if len(client.startPTYReqs) != 1 {
+			t.Fatalf("expected 1 StartPTY call, got %d", len(client.startPTYReqs))
+		}
+		req := client.startPTYReqs[0]
+		if req.GetKind() != cartv1.PTYKind_PTY_KIND_ANALYSIS ||
+			req.GetHarness() != "codex" ||
+			req.GetRepoDir() != repoDir ||
+			req.GetRows() != 40 ||
+			req.GetCols() != 120 ||
+			req.GetPrompt() != "build feature" ||
+			req.GetSpecPath() != "docs/cart/2026-12-18-demo-spec.md" ||
+			!reflect.DeepEqual(req.GetAdrIds(), []string{"2026-12-17-alpha", "2026-12-18-beta"}) {
+			t.Errorf("unexpected StartPTYRequest for analyze: %+v", req)
+		}
+	})
+
+	// 2. cart plan forwards PTY_KIND_PLANNING, PlanPath, SpecPath, and repeatable AdrIds.
+	t.Run("plan", func(t *testing.T) {
+		client := &fakeCartClient{
+			startPTYResp: &cartv1.StartPTYResponse{SessionId: "sess-plan"},
+		}
+		var stderr bytes.Buffer
+		opts, code, ok := parsePlanArgs([]string{
+			"--harness", "claude",
+			"--plan", "custom.star",
+			"--spec", "docs/cart/spec.md",
+			"--adr", "2026-12-17-one",
+			"--adr", "docs/adr/2026-12-18-two.md",
+			"--repo", repoDir,
+			"wire", "plan",
+		}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parsePlanArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		sessID, err := startPlanPTY(context.Background(), client, opts, 30, 100, &stderr)
+		if err != nil {
+			t.Fatalf("startPlanPTY error: %v", err)
+		}
+		if sessID != "sess-plan" {
+			t.Fatalf("sessionID = %q, want %q", sessID, "sess-plan")
+		}
+		if len(client.startPTYReqs) != 1 {
+			t.Fatalf("expected 1 StartPTY call, got %d", len(client.startPTYReqs))
+		}
+		req := client.startPTYReqs[0]
+		if req.GetKind() != cartv1.PTYKind_PTY_KIND_PLANNING ||
+			req.GetHarness() != "claude" ||
+			req.GetRepoDir() != repoDir ||
+			req.GetPlanPath() != "custom.star" ||
+			req.GetSpecPath() != "docs/cart/spec.md" ||
+			req.GetPrompt() != "wire plan" ||
+			!reflect.DeepEqual(req.GetAdrIds(), []string{"2026-12-17-one", "docs/adr/2026-12-18-two.md"}) {
+			t.Errorf("unexpected StartPTYRequest for plan: %+v", req)
+		}
+	})
+
+	// 3. cart adr propose forwards PTY_KIND_ADR_PROPOSE, AdrIds, and AdrPath.
+	t.Run("adr propose", func(t *testing.T) {
+		client := &fakeCartClient{
+			doctorResp: &cartv1.DoctorResponse{
+				Harnesses: []*cartv1.HarnessStatus{
+					{Name: "mock", Ready: true},
+					{Name: "agy", Ready: true},
+				},
+			},
+			startPTYResp: &cartv1.StartPTYResponse{SessionId: "sess-adr"},
+		}
+		var stderr bytes.Buffer
+		opts, code, ok := parseADRProposeArgs([]string{
+			"--adr", "2026-12-17-base",
+			"--adr", "2026-12-18-extra",
+			"--adr-path", "docs/adr/2026-12-18-custom-topic.md",
+			"--repo", repoDir,
+			"adopt", "sqlite",
+		}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parseADRProposeArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		sessID, err := startADRProposePTY(context.Background(), client, opts, 24, 80, &stderr)
+		if err != nil {
+			t.Fatalf("startADRProposePTY error: %v", err)
+		}
+		if sessID != "sess-adr" {
+			t.Fatalf("sessionID = %q, want %q", sessID, "sess-adr")
+		}
+		if len(client.startPTYReqs) != 1 {
+			t.Fatalf("expected 1 StartPTY call, got %d", len(client.startPTYReqs))
+		}
+		req := client.startPTYReqs[0]
+		if req.GetKind() != cartv1.PTYKind_PTY_KIND_ADR_PROPOSE ||
+			req.GetHarness() != "agy" ||
+			req.GetRepoDir() != repoDir ||
+			req.GetRows() != 24 ||
+			req.GetCols() != 80 ||
+			req.GetPrompt() != "adopt sqlite" ||
+			req.GetAdrPath() != "docs/adr/2026-12-18-custom-topic.md" ||
+			!reflect.DeepEqual(req.GetAdrIds(), []string{"2026-12-17-base", "2026-12-18-extra"}) {
+			t.Errorf("unexpected StartPTYRequest for adr propose: %+v", req)
+		}
+	})
+
+	// 4. cart adr propose with --harness shell and omitted --adr-path leaves AdrPath empty for server generation.
+	t.Run("adr propose shell default path", func(t *testing.T) {
+		client := &fakeCartClient{
+			startPTYResp: &cartv1.StartPTYResponse{SessionId: "sess-shell"},
+		}
+		var stderr bytes.Buffer
+		opts, code, ok := parseADRProposeArgs([]string{"--harness", "shell", "--repo", repoDir, "caching"}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parseADRProposeArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		if _, err := startADRProposePTY(context.Background(), client, opts, 24, 80, &stderr); err != nil {
+			t.Fatalf("startADRProposePTY error: %v", err)
+		}
+		req := client.startPTYReqs[0]
+		if req.GetKind() != cartv1.PTYKind_PTY_KIND_ADR_PROPOSE || req.GetHarness() != "" || req.GetAdrPath() != "" || len(req.GetAdrIds()) != 0 {
+			t.Errorf("unexpected StartPTYRequest: %+v", req)
+		}
+		if len(client.doctorReqs) != 0 {
+			t.Errorf("expected 0 Doctor calls when --harness shell specified, got %d", len(client.doctorReqs))
+		}
+	})
 }
