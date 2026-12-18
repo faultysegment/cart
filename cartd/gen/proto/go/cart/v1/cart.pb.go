@@ -270,6 +270,7 @@ const (
 	PTYKind_PTY_KIND_VENDOR_LOGIN      PTYKind = 2
 	PTYKind_PTY_KIND_PAUSED_NODE_SHELL PTYKind = 3
 	PTYKind_PTY_KIND_ANALYSIS          PTYKind = 4
+	PTYKind_PTY_KIND_ADR_PROPOSE       PTYKind = 5
 )
 
 // Enum value maps for PTYKind.
@@ -280,6 +281,7 @@ var (
 		2: "PTY_KIND_VENDOR_LOGIN",
 		3: "PTY_KIND_PAUSED_NODE_SHELL",
 		4: "PTY_KIND_ANALYSIS",
+		5: "PTY_KIND_ADR_PROPOSE",
 	}
 	PTYKind_value = map[string]int32{
 		"PTY_KIND_UNSPECIFIED":       0,
@@ -287,6 +289,7 @@ var (
 		"PTY_KIND_VENDOR_LOGIN":      2,
 		"PTY_KIND_PAUSED_NODE_SHELL": 3,
 		"PTY_KIND_ANALYSIS":          4,
+		"PTY_KIND_ADR_PROPOSE":       5,
 	}
 )
 
@@ -376,6 +379,58 @@ func (x InputIssueKind) Number() protoreflect.EnumNumber {
 // Deprecated: Use InputIssueKind.Descriptor instead.
 func (InputIssueKind) EnumDescriptor() ([]byte, []int) {
 	return file_cart_v1_cart_proto_rawDescGZIP(), []int{5}
+}
+
+type ADRStatus int32
+
+const (
+	ADRStatus_ADR_STATUS_UNSPECIFIED ADRStatus = 0
+	ADRStatus_ADR_STATUS_PROPOSED    ADRStatus = 1
+	ADRStatus_ADR_STATUS_APPROVED    ADRStatus = 2
+	ADRStatus_ADR_STATUS_IMPLEMENTED ADRStatus = 3
+)
+
+// Enum value maps for ADRStatus.
+var (
+	ADRStatus_name = map[int32]string{
+		0: "ADR_STATUS_UNSPECIFIED",
+		1: "ADR_STATUS_PROPOSED",
+		2: "ADR_STATUS_APPROVED",
+		3: "ADR_STATUS_IMPLEMENTED",
+	}
+	ADRStatus_value = map[string]int32{
+		"ADR_STATUS_UNSPECIFIED": 0,
+		"ADR_STATUS_PROPOSED":    1,
+		"ADR_STATUS_APPROVED":    2,
+		"ADR_STATUS_IMPLEMENTED": 3,
+	}
+)
+
+func (x ADRStatus) Enum() *ADRStatus {
+	p := new(ADRStatus)
+	*p = x
+	return p
+}
+
+func (x ADRStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ADRStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_cart_v1_cart_proto_enumTypes[6].Descriptor()
+}
+
+func (ADRStatus) Type() protoreflect.EnumType {
+	return &file_cart_v1_cart_proto_enumTypes[6]
+}
+
+func (x ADRStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ADRStatus.Descriptor instead.
+func (ADRStatus) EnumDescriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{6}
 }
 
 type OracleSpec struct {
@@ -477,6 +532,7 @@ type NodeSpec struct {
 	Executor      string                 `protobuf:"bytes,11,opt,name=executor,proto3" json:"executor,omitempty"`
 	Oracle        *OracleSpec            `protobuf:"bytes,12,opt,name=oracle,proto3" json:"oracle,omitempty"`
 	Retries       int32                  `protobuf:"varint,13,opt,name=retries,proto3" json:"retries,omitempty"`
+	Adrs          []string               `protobuf:"bytes,14,rep,name=adrs,proto3" json:"adrs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -600,6 +656,13 @@ func (x *NodeSpec) GetRetries() int32 {
 		return x.Retries
 	}
 	return 0
+}
+
+func (x *NodeSpec) GetAdrs() []string {
+	if x != nil {
+		return x.Adrs
+	}
+	return nil
 }
 
 type GraphIR struct {
@@ -1935,7 +1998,13 @@ type StartPTYRequest struct {
 	PlanPath string                 `protobuf:"bytes,9,opt,name=plan_path,json=planPath,proto3" json:"plan_path,omitempty"`
 	// Optional Markdown specification file path used as the target output for
 	// PTY_KIND_ANALYSIS and as an optional input reference for PTY_KIND_PLANNING.
-	SpecPath      string `protobuf:"bytes,10,opt,name=spec_path,json=specPath,proto3" json:"spec_path,omitempty"`
+	SpecPath string `protobuf:"bytes,10,opt,name=spec_path,json=specPath,proto3" json:"spec_path,omitempty"`
+	// Optional selected Approved ADR IDs for PTY_KIND_ANALYSIS,
+	// PTY_KIND_PLANNING, and PTY_KIND_ADR_PROPOSE.
+	AdrIds []string `protobuf:"bytes,11,rep,name=adr_ids,json=adrIds,proto3" json:"adr_ids,omitempty"`
+	// Optional target ADR file path for PTY_KIND_ADR_PROPOSE (auto-generated
+	// under docs/adr/YYYY-MM-DD-<slug>.md if omitted).
+	AdrPath       string `protobuf:"bytes,12,opt,name=adr_path,json=adrPath,proto3" json:"adr_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2036,6 +2105,20 @@ func (x *StartPTYRequest) GetPlanPath() string {
 func (x *StartPTYRequest) GetSpecPath() string {
 	if x != nil {
 		return x.SpecPath
+	}
+	return ""
+}
+
+func (x *StartPTYRequest) GetAdrIds() []string {
+	if x != nil {
+		return x.AdrIds
+	}
+	return nil
+}
+
+func (x *StartPTYRequest) GetAdrPath() string {
+	if x != nil {
+		return x.AdrPath
 	}
 	return ""
 }
@@ -2512,6 +2595,598 @@ func (x *PreflightPlanResponse) GetDirtyInputs() []*InputIssue {
 	return nil
 }
 
+type ADRInfo struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Path          string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
+	Title         string                 `protobuf:"bytes,3,opt,name=title,proto3" json:"title,omitempty"`
+	Status        ADRStatus              `protobuf:"varint,4,opt,name=status,proto3,enum=cart.v1.ADRStatus" json:"status,omitempty"`
+	Date          string                 `protobuf:"bytes,5,opt,name=date,proto3" json:"date,omitempty"`
+	ApprovedAt    string                 `protobuf:"bytes,6,opt,name=approved_at,json=approvedAt,proto3" json:"approved_at,omitempty"`
+	ImplementedAt string                 `protobuf:"bytes,7,opt,name=implemented_at,json=implementedAt,proto3" json:"implemented_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ADRInfo) Reset() {
+	*x = ADRInfo{}
+	mi := &file_cart_v1_cart_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ADRInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ADRInfo) ProtoMessage() {}
+
+func (x *ADRInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ADRInfo.ProtoReflect.Descriptor instead.
+func (*ADRInfo) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *ADRInfo) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *ADRInfo) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ADRInfo) GetTitle() string {
+	if x != nil {
+		return x.Title
+	}
+	return ""
+}
+
+func (x *ADRInfo) GetStatus() ADRStatus {
+	if x != nil {
+		return x.Status
+	}
+	return ADRStatus_ADR_STATUS_UNSPECIFIED
+}
+
+func (x *ADRInfo) GetDate() string {
+	if x != nil {
+		return x.Date
+	}
+	return ""
+}
+
+func (x *ADRInfo) GetApprovedAt() string {
+	if x != nil {
+		return x.ApprovedAt
+	}
+	return ""
+}
+
+func (x *ADRInfo) GetImplementedAt() string {
+	if x != nil {
+		return x.ImplementedAt
+	}
+	return ""
+}
+
+type ADRValidationError struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ADRValidationError) Reset() {
+	*x = ADRValidationError{}
+	mi := &file_cart_v1_cart_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ADRValidationError) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ADRValidationError) ProtoMessage() {}
+
+func (x *ADRValidationError) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ADRValidationError.ProtoReflect.Descriptor instead.
+func (*ADRValidationError) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *ADRValidationError) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ADRValidationError) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+type ListADRsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RepoDir       string                 `protobuf:"bytes,1,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
+	StatusFilter  ADRStatus              `protobuf:"varint,2,opt,name=status_filter,json=statusFilter,proto3,enum=cart.v1.ADRStatus" json:"status_filter,omitempty"` // optional; UNSPECIFIED returns all statuses
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListADRsRequest) Reset() {
+	*x = ListADRsRequest{}
+	mi := &file_cart_v1_cart_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListADRsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListADRsRequest) ProtoMessage() {}
+
+func (x *ListADRsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListADRsRequest.ProtoReflect.Descriptor instead.
+func (*ListADRsRequest) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *ListADRsRequest) GetRepoDir() string {
+	if x != nil {
+		return x.RepoDir
+	}
+	return ""
+}
+
+func (x *ListADRsRequest) GetStatusFilter() ADRStatus {
+	if x != nil {
+		return x.StatusFilter
+	}
+	return ADRStatus_ADR_STATUS_UNSPECIFIED
+}
+
+type ListADRsResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Adrs             []*ADRInfo             `protobuf:"bytes,1,rep,name=adrs,proto3" json:"adrs,omitempty"`
+	ValidationErrors []*ADRValidationError  `protobuf:"bytes,2,rep,name=validation_errors,json=validationErrors,proto3" json:"validation_errors,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ListADRsResponse) Reset() {
+	*x = ListADRsResponse{}
+	mi := &file_cart_v1_cart_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListADRsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListADRsResponse) ProtoMessage() {}
+
+func (x *ListADRsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListADRsResponse.ProtoReflect.Descriptor instead.
+func (*ListADRsResponse) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *ListADRsResponse) GetAdrs() []*ADRInfo {
+	if x != nil {
+		return x.Adrs
+	}
+	return nil
+}
+
+func (x *ListADRsResponse) GetValidationErrors() []*ADRValidationError {
+	if x != nil {
+		return x.ValidationErrors
+	}
+	return nil
+}
+
+type GetADRRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RepoDir       string                 `protobuf:"bytes,1,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
+	Id            string                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetADRRequest) Reset() {
+	*x = GetADRRequest{}
+	mi := &file_cart_v1_cart_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetADRRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetADRRequest) ProtoMessage() {}
+
+func (x *GetADRRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetADRRequest.ProtoReflect.Descriptor instead.
+func (*GetADRRequest) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *GetADRRequest) GetRepoDir() string {
+	if x != nil {
+		return x.RepoDir
+	}
+	return ""
+}
+
+func (x *GetADRRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type GetADRResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Info          *ADRInfo               `protobuf:"bytes,1,opt,name=info,proto3" json:"info,omitempty"`
+	Content       string                 `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetADRResponse) Reset() {
+	*x = GetADRResponse{}
+	mi := &file_cart_v1_cart_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetADRResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetADRResponse) ProtoMessage() {}
+
+func (x *GetADRResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetADRResponse.ProtoReflect.Descriptor instead.
+func (*GetADRResponse) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *GetADRResponse) GetInfo() *ADRInfo {
+	if x != nil {
+		return x.Info
+	}
+	return nil
+}
+
+func (x *GetADRResponse) GetContent() string {
+	if x != nil {
+		return x.Content
+	}
+	return ""
+}
+
+type TransitionADRRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RepoDir       string                 `protobuf:"bytes,1,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
+	Id            string                 `protobuf:"bytes,2,opt,name=id,proto3" json:"id,omitempty"`
+	TargetStatus  ADRStatus              `protobuf:"varint,3,opt,name=target_status,json=targetStatus,proto3,enum=cart.v1.ADRStatus" json:"target_status,omitempty"` // APPROVED or IMPLEMENTED
+	Commit        bool                   `protobuf:"varint,4,opt,name=commit,proto3" json:"commit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TransitionADRRequest) Reset() {
+	*x = TransitionADRRequest{}
+	mi := &file_cart_v1_cart_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransitionADRRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransitionADRRequest) ProtoMessage() {}
+
+func (x *TransitionADRRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransitionADRRequest.ProtoReflect.Descriptor instead.
+func (*TransitionADRRequest) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *TransitionADRRequest) GetRepoDir() string {
+	if x != nil {
+		return x.RepoDir
+	}
+	return ""
+}
+
+func (x *TransitionADRRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *TransitionADRRequest) GetTargetStatus() ADRStatus {
+	if x != nil {
+		return x.TargetStatus
+	}
+	return ADRStatus_ADR_STATUS_UNSPECIFIED
+}
+
+func (x *TransitionADRRequest) GetCommit() bool {
+	if x != nil {
+		return x.Commit
+	}
+	return false
+}
+
+type TransitionADRResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Info          *ADRInfo               `protobuf:"bytes,1,opt,name=info,proto3" json:"info,omitempty"`
+	Committed     bool                   `protobuf:"varint,2,opt,name=committed,proto3" json:"committed,omitempty"`
+	CommitSha     string                 `protobuf:"bytes,3,opt,name=commit_sha,json=commitSha,proto3" json:"commit_sha,omitempty"`
+	Detail        string                 `protobuf:"bytes,4,opt,name=detail,proto3" json:"detail,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TransitionADRResponse) Reset() {
+	*x = TransitionADRResponse{}
+	mi := &file_cart_v1_cart_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TransitionADRResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TransitionADRResponse) ProtoMessage() {}
+
+func (x *TransitionADRResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TransitionADRResponse.ProtoReflect.Descriptor instead.
+func (*TransitionADRResponse) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *TransitionADRResponse) GetInfo() *ADRInfo {
+	if x != nil {
+		return x.Info
+	}
+	return nil
+}
+
+func (x *TransitionADRResponse) GetCommitted() bool {
+	if x != nil {
+		return x.Committed
+	}
+	return false
+}
+
+func (x *TransitionADRResponse) GetCommitSha() string {
+	if x != nil {
+		return x.CommitSha
+	}
+	return ""
+}
+
+func (x *TransitionADRResponse) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+type ValidateADRsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RepoDir       string                 `protobuf:"bytes,1,opt,name=repo_dir,json=repoDir,proto3" json:"repo_dir,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ValidateADRsRequest) Reset() {
+	*x = ValidateADRsRequest{}
+	mi := &file_cart_v1_cart_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ValidateADRsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ValidateADRsRequest) ProtoMessage() {}
+
+func (x *ValidateADRsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ValidateADRsRequest.ProtoReflect.Descriptor instead.
+func (*ValidateADRsRequest) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *ValidateADRsRequest) GetRepoDir() string {
+	if x != nil {
+		return x.RepoDir
+	}
+	return ""
+}
+
+type ValidateADRsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Valid         bool                   `protobuf:"varint,1,opt,name=valid,proto3" json:"valid,omitempty"`
+	Adrs          []*ADRInfo             `protobuf:"bytes,2,rep,name=adrs,proto3" json:"adrs,omitempty"`
+	Errors        []*ADRValidationError  `protobuf:"bytes,3,rep,name=errors,proto3" json:"errors,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ValidateADRsResponse) Reset() {
+	*x = ValidateADRsResponse{}
+	mi := &file_cart_v1_cart_proto_msgTypes[42]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ValidateADRsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ValidateADRsResponse) ProtoMessage() {}
+
+func (x *ValidateADRsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cart_v1_cart_proto_msgTypes[42]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ValidateADRsResponse.ProtoReflect.Descriptor instead.
+func (*ValidateADRsResponse) Descriptor() ([]byte, []int) {
+	return file_cart_v1_cart_proto_rawDescGZIP(), []int{42}
+}
+
+func (x *ValidateADRsResponse) GetValid() bool {
+	if x != nil {
+		return x.Valid
+	}
+	return false
+}
+
+func (x *ValidateADRsResponse) GetAdrs() []*ADRInfo {
+	if x != nil {
+		return x.Adrs
+	}
+	return nil
+}
+
+func (x *ValidateADRsResponse) GetErrors() []*ADRValidationError {
+	if x != nil {
+		return x.Errors
+	}
+	return nil
+}
+
 var File_cart_v1_cart_proto protoreflect.FileDescriptor
 
 const file_cart_v1_cart_proto_rawDesc = "" +
@@ -2524,7 +3199,7 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\bhermetic\x18\x03 \x01(\bR\bhermetic\x12\x19\n" +
 	"\benv_vars\x18\x04 \x03(\tR\aenvVars\x12\x1c\n" +
 	"\ttoolchain\x18\x05 \x03(\tR\ttoolchain\x12/\n" +
-	"\bchildren\x18\x06 \x03(\v2\x13.cart.v1.OracleSpecR\bchildren\"\x80\x03\n" +
+	"\bchildren\x18\x06 \x03(\v2\x13.cart.v1.OracleSpecR\bchildren\"\x94\x03\n" +
 	"\bNodeSpec\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
 	"\x04kind\x18\x02 \x01(\x0e2\x11.cart.v1.NodeKindR\x04kind\x12\x17\n" +
@@ -2541,7 +3216,8 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"allowWrite\x12\x1a\n" +
 	"\bexecutor\x18\v \x01(\tR\bexecutor\x12+\n" +
 	"\x06oracle\x18\f \x01(\v2\x13.cart.v1.OracleSpecR\x06oracle\x12\x18\n" +
-	"\aretries\x18\r \x01(\x05R\aretries\"\x96\x01\n" +
+	"\aretries\x18\r \x01(\x05R\aretries\x12\x12\n" +
+	"\x04adrs\x18\x0e \x03(\tR\x04adrs\"\x96\x01\n" +
 	"\aGraphIR\x12\x16\n" +
 	"\x06digest\x18\x01 \x01(\tR\x06digest\x12\x17\n" +
 	"\aroot_id\x18\x02 \x01(\tR\x06rootId\x12\x1b\n" +
@@ -2638,7 +3314,7 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x16\n" +
-	"\x06detail\x18\x03 \x01(\tR\x06detail\"\x96\x02\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\"\xca\x02\n" +
 	"\x0fStartPTYRequest\x12$\n" +
 	"\x04kind\x18\x01 \x01(\x0e2\x10.cart.v1.PTYKindR\x04kind\x12\x18\n" +
 	"\aharness\x18\x02 \x01(\tR\aharness\x12\x15\n" +
@@ -2650,7 +3326,9 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\x06prompt\x18\b \x01(\tR\x06prompt\x12\x1b\n" +
 	"\tplan_path\x18\t \x01(\tR\bplanPath\x12\x1b\n" +
 	"\tspec_path\x18\n" +
-	" \x01(\tR\bspecPath\"1\n" +
+	" \x01(\tR\bspecPath\x12\x17\n" +
+	"\aadr_ids\x18\v \x03(\tR\x06adrIds\x12\x19\n" +
+	"\badr_path\x18\f \x01(\tR\aadrPath\"1\n" +
 	"\x10StartPTYResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"3\n" +
@@ -2684,7 +3362,48 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\x15PreflightPlanResponse\x12!\n" +
 	"\fgraph_digest\x18\x01 \x01(\tR\vgraphDigest\x12:\n" +
 	"\x0emissing_inputs\x18\x02 \x03(\v2\x13.cart.v1.InputIssueR\rmissingInputs\x126\n" +
-	"\fdirty_inputs\x18\x03 \x03(\v2\x13.cart.v1.InputIssueR\vdirtyInputs*v\n" +
+	"\fdirty_inputs\x18\x03 \x03(\v2\x13.cart.v1.InputIssueR\vdirtyInputs\"\xcb\x01\n" +
+	"\aADRInfo\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
+	"\x04path\x18\x02 \x01(\tR\x04path\x12\x14\n" +
+	"\x05title\x18\x03 \x01(\tR\x05title\x12*\n" +
+	"\x06status\x18\x04 \x01(\x0e2\x12.cart.v1.ADRStatusR\x06status\x12\x12\n" +
+	"\x04date\x18\x05 \x01(\tR\x04date\x12\x1f\n" +
+	"\vapproved_at\x18\x06 \x01(\tR\n" +
+	"approvedAt\x12%\n" +
+	"\x0eimplemented_at\x18\a \x01(\tR\rimplementedAt\"B\n" +
+	"\x12ADRValidationError\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"e\n" +
+	"\x0fListADRsRequest\x12\x19\n" +
+	"\brepo_dir\x18\x01 \x01(\tR\arepoDir\x127\n" +
+	"\rstatus_filter\x18\x02 \x01(\x0e2\x12.cart.v1.ADRStatusR\fstatusFilter\"\x82\x01\n" +
+	"\x10ListADRsResponse\x12$\n" +
+	"\x04adrs\x18\x01 \x03(\v2\x10.cart.v1.ADRInfoR\x04adrs\x12H\n" +
+	"\x11validation_errors\x18\x02 \x03(\v2\x1b.cart.v1.ADRValidationErrorR\x10validationErrors\":\n" +
+	"\rGetADRRequest\x12\x19\n" +
+	"\brepo_dir\x18\x01 \x01(\tR\arepoDir\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\"P\n" +
+	"\x0eGetADRResponse\x12$\n" +
+	"\x04info\x18\x01 \x01(\v2\x10.cart.v1.ADRInfoR\x04info\x12\x18\n" +
+	"\acontent\x18\x02 \x01(\tR\acontent\"\x92\x01\n" +
+	"\x14TransitionADRRequest\x12\x19\n" +
+	"\brepo_dir\x18\x01 \x01(\tR\arepoDir\x12\x0e\n" +
+	"\x02id\x18\x02 \x01(\tR\x02id\x127\n" +
+	"\rtarget_status\x18\x03 \x01(\x0e2\x12.cart.v1.ADRStatusR\ftargetStatus\x12\x16\n" +
+	"\x06commit\x18\x04 \x01(\bR\x06commit\"\x92\x01\n" +
+	"\x15TransitionADRResponse\x12$\n" +
+	"\x04info\x18\x01 \x01(\v2\x10.cart.v1.ADRInfoR\x04info\x12\x1c\n" +
+	"\tcommitted\x18\x02 \x01(\bR\tcommitted\x12\x1d\n" +
+	"\n" +
+	"commit_sha\x18\x03 \x01(\tR\tcommitSha\x12\x16\n" +
+	"\x06detail\x18\x04 \x01(\tR\x06detail\"0\n" +
+	"\x13ValidateADRsRequest\x12\x19\n" +
+	"\brepo_dir\x18\x01 \x01(\tR\arepoDir\"\x87\x01\n" +
+	"\x14ValidateADRsResponse\x12\x14\n" +
+	"\x05valid\x18\x01 \x01(\bR\x05valid\x12$\n" +
+	"\x04adrs\x18\x02 \x03(\v2\x10.cart.v1.ADRInfoR\x04adrs\x123\n" +
+	"\x06errors\x18\x03 \x03(\v2\x1b.cart.v1.ADRValidationErrorR\x06errors*v\n" +
 	"\bNodeKind\x12\x19\n" +
 	"\x15NODE_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eNODE_KIND_NODE\x10\x01\x12\x12\n" +
@@ -2716,13 +3435,14 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"!HUMAN_ACTION_KIND_RETRY_WITH_HINT\x10\x02\x12,\n" +
 	"(HUMAN_ACTION_KIND_START_PTY_INTERVENTION\x10\x03\x12/\n" +
 	"+HUMAN_ACTION_KIND_COMPLETE_PTY_INTERVENTION\x10\x04\x12&\n" +
-	"\"HUMAN_ACTION_KIND_REJECT_TO_REPLAN\x10\x05*\x8c\x01\n" +
+	"\"HUMAN_ACTION_KIND_REJECT_TO_REPLAN\x10\x05*\xa6\x01\n" +
 	"\aPTYKind\x12\x18\n" +
 	"\x14PTY_KIND_UNSPECIFIED\x10\x00\x12\x15\n" +
 	"\x11PTY_KIND_PLANNING\x10\x01\x12\x19\n" +
 	"\x15PTY_KIND_VENDOR_LOGIN\x10\x02\x12\x1e\n" +
 	"\x1aPTY_KIND_PAUSED_NODE_SHELL\x10\x03\x12\x15\n" +
-	"\x11PTY_KIND_ANALYSIS\x10\x04*\xe9\x01\n" +
+	"\x11PTY_KIND_ANALYSIS\x10\x04\x12\x18\n" +
+	"\x14PTY_KIND_ADR_PROPOSE\x10\x05*\xe9\x01\n" +
 	"\x0eInputIssueKind\x12 \n" +
 	"\x1cINPUT_ISSUE_KIND_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17INPUT_ISSUE_KIND_ABSENT\x10\x01\x12\x1b\n" +
@@ -2730,7 +3450,12 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\x1aINPUT_ISSUE_KIND_UNTRACKED\x10\x03\x12\x1c\n" +
 	"\x18INPUT_ISSUE_KIND_IGNORED\x10\x04\x12\x1e\n" +
 	"\x1aINPUT_ISSUE_KIND_DIRECTORY\x10\x05\x12\x1d\n" +
-	"\x19INPUT_ISSUE_KIND_MODIFIED\x10\x062\x97\a\n" +
+	"\x19INPUT_ISSUE_KIND_MODIFIED\x10\x06*u\n" +
+	"\tADRStatus\x12\x1a\n" +
+	"\x16ADR_STATUS_UNSPECIFIED\x10\x00\x12\x17\n" +
+	"\x13ADR_STATUS_PROPOSED\x10\x01\x12\x17\n" +
+	"\x13ADR_STATUS_APPROVED\x10\x02\x12\x1a\n" +
+	"\x16ADR_STATUS_IMPLEMENTED\x10\x032\xb0\t\n" +
 	"\vCartService\x12?\n" +
 	"\bEvalPlan\x12\x18.cart.v1.EvalPlanRequest\x1a\x19.cart.v1.EvalPlanResponse\x12N\n" +
 	"\rPreflightPlan\x12\x1d.cart.v1.PreflightPlanRequest\x1a\x1e.cart.v1.PreflightPlanResponse\x12]\n" +
@@ -2744,7 +3469,11 @@ const file_cart_v1_cart_proto_rawDesc = "" +
 	"\vHumanAction\x12\x1b.cart.v1.HumanActionRequest\x1a\x1c.cart.v1.HumanActionResponse\x12?\n" +
 	"\bStartPTY\x12\x18.cart.v1.StartPTYRequest\x1a\x19.cart.v1.StartPTYResponse\x125\n" +
 	"\tAttachPTY\x12\x11.cart.v1.PTYFrame\x1a\x11.cart.v1.PTYFrame(\x010\x01\x12?\n" +
-	"\bCleanRun\x12\x18.cart.v1.CleanRunRequest\x1a\x19.cart.v1.CleanRunResponseBAZ?github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1;cartv1b\x06proto3"
+	"\bCleanRun\x12\x18.cart.v1.CleanRunRequest\x1a\x19.cart.v1.CleanRunResponse\x12?\n" +
+	"\bListADRs\x12\x18.cart.v1.ListADRsRequest\x1a\x19.cart.v1.ListADRsResponse\x129\n" +
+	"\x06GetADR\x12\x16.cart.v1.GetADRRequest\x1a\x17.cart.v1.GetADRResponse\x12N\n" +
+	"\rTransitionADR\x12\x1d.cart.v1.TransitionADRRequest\x1a\x1e.cart.v1.TransitionADRResponse\x12K\n" +
+	"\fValidateADRs\x12\x1c.cart.v1.ValidateADRsRequest\x1a\x1d.cart.v1.ValidateADRsResponseBAZ?github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1;cartv1b\x06proto3"
 
 var (
 	file_cart_v1_cart_proto_rawDescOnce sync.Once
@@ -2758,8 +3487,8 @@ func file_cart_v1_cart_proto_rawDescGZIP() []byte {
 	return file_cart_v1_cart_proto_rawDescData
 }
 
-var file_cart_v1_cart_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_cart_v1_cart_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
+var file_cart_v1_cart_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_cart_v1_cart_proto_msgTypes = make([]protoimpl.MessageInfo, 43)
 var file_cart_v1_cart_proto_goTypes = []any{
 	(NodeKind)(0),                      // 0: cart.v1.NodeKind
 	(NodeStatus)(0),                    // 1: cart.v1.NodeStatus
@@ -2767,91 +3496,119 @@ var file_cart_v1_cart_proto_goTypes = []any{
 	(HumanActionKind)(0),               // 3: cart.v1.HumanActionKind
 	(PTYKind)(0),                       // 4: cart.v1.PTYKind
 	(InputIssueKind)(0),                // 5: cart.v1.InputIssueKind
-	(*OracleSpec)(nil),                 // 6: cart.v1.OracleSpec
-	(*NodeSpec)(nil),                   // 7: cart.v1.NodeSpec
-	(*GraphIR)(nil),                    // 8: cart.v1.GraphIR
-	(*EvalPlanRequest)(nil),            // 9: cart.v1.EvalPlanRequest
-	(*EvalPlanResponse)(nil),           // 10: cart.v1.EvalPlanResponse
-	(*ApproveAndStartRunRequest)(nil),  // 11: cart.v1.ApproveAndStartRunRequest
-	(*ApproveAndStartRunResponse)(nil), // 12: cart.v1.ApproveAndStartRunResponse
-	(*NodeState)(nil),                  // 13: cart.v1.NodeState
-	(*RunSummary)(nil),                 // 14: cart.v1.RunSummary
-	(*GetRunRequest)(nil),              // 15: cart.v1.GetRunRequest
-	(*GetRunResponse)(nil),             // 16: cart.v1.GetRunResponse
-	(*ListRunsRequest)(nil),            // 17: cart.v1.ListRunsRequest
-	(*ListRunsResponse)(nil),           // 18: cart.v1.ListRunsResponse
-	(*SubscribeRunEventsRequest)(nil),  // 19: cart.v1.SubscribeRunEventsRequest
-	(*RunEvent)(nil),                   // 20: cart.v1.RunEvent
-	(*GetBlobRequest)(nil),             // 21: cart.v1.GetBlobRequest
-	(*GetBlobResponse)(nil),            // 22: cart.v1.GetBlobResponse
-	(*DoctorRequest)(nil),              // 23: cart.v1.DoctorRequest
-	(*HarnessStatus)(nil),              // 24: cart.v1.HarnessStatus
-	(*DoctorResponse)(nil),             // 25: cart.v1.DoctorResponse
-	(*AckHarnessRiskRequest)(nil),      // 26: cart.v1.AckHarnessRiskRequest
-	(*AckHarnessRiskResponse)(nil),     // 27: cart.v1.AckHarnessRiskResponse
-	(*HumanActionRequest)(nil),         // 28: cart.v1.HumanActionRequest
-	(*HumanActionResponse)(nil),        // 29: cart.v1.HumanActionResponse
-	(*StartPTYRequest)(nil),            // 30: cart.v1.StartPTYRequest
-	(*StartPTYResponse)(nil),           // 31: cart.v1.StartPTYResponse
-	(*PTYResize)(nil),                  // 32: cart.v1.PTYResize
-	(*PTYFrame)(nil),                   // 33: cart.v1.PTYFrame
-	(*CleanRunRequest)(nil),            // 34: cart.v1.CleanRunRequest
-	(*CleanRunResponse)(nil),           // 35: cart.v1.CleanRunResponse
-	(*InputIssue)(nil),                 // 36: cart.v1.InputIssue
-	(*PreflightPlanRequest)(nil),       // 37: cart.v1.PreflightPlanRequest
-	(*PreflightPlanResponse)(nil),      // 38: cart.v1.PreflightPlanResponse
+	(ADRStatus)(0),                     // 6: cart.v1.ADRStatus
+	(*OracleSpec)(nil),                 // 7: cart.v1.OracleSpec
+	(*NodeSpec)(nil),                   // 8: cart.v1.NodeSpec
+	(*GraphIR)(nil),                    // 9: cart.v1.GraphIR
+	(*EvalPlanRequest)(nil),            // 10: cart.v1.EvalPlanRequest
+	(*EvalPlanResponse)(nil),           // 11: cart.v1.EvalPlanResponse
+	(*ApproveAndStartRunRequest)(nil),  // 12: cart.v1.ApproveAndStartRunRequest
+	(*ApproveAndStartRunResponse)(nil), // 13: cart.v1.ApproveAndStartRunResponse
+	(*NodeState)(nil),                  // 14: cart.v1.NodeState
+	(*RunSummary)(nil),                 // 15: cart.v1.RunSummary
+	(*GetRunRequest)(nil),              // 16: cart.v1.GetRunRequest
+	(*GetRunResponse)(nil),             // 17: cart.v1.GetRunResponse
+	(*ListRunsRequest)(nil),            // 18: cart.v1.ListRunsRequest
+	(*ListRunsResponse)(nil),           // 19: cart.v1.ListRunsResponse
+	(*SubscribeRunEventsRequest)(nil),  // 20: cart.v1.SubscribeRunEventsRequest
+	(*RunEvent)(nil),                   // 21: cart.v1.RunEvent
+	(*GetBlobRequest)(nil),             // 22: cart.v1.GetBlobRequest
+	(*GetBlobResponse)(nil),            // 23: cart.v1.GetBlobResponse
+	(*DoctorRequest)(nil),              // 24: cart.v1.DoctorRequest
+	(*HarnessStatus)(nil),              // 25: cart.v1.HarnessStatus
+	(*DoctorResponse)(nil),             // 26: cart.v1.DoctorResponse
+	(*AckHarnessRiskRequest)(nil),      // 27: cart.v1.AckHarnessRiskRequest
+	(*AckHarnessRiskResponse)(nil),     // 28: cart.v1.AckHarnessRiskResponse
+	(*HumanActionRequest)(nil),         // 29: cart.v1.HumanActionRequest
+	(*HumanActionResponse)(nil),        // 30: cart.v1.HumanActionResponse
+	(*StartPTYRequest)(nil),            // 31: cart.v1.StartPTYRequest
+	(*StartPTYResponse)(nil),           // 32: cart.v1.StartPTYResponse
+	(*PTYResize)(nil),                  // 33: cart.v1.PTYResize
+	(*PTYFrame)(nil),                   // 34: cart.v1.PTYFrame
+	(*CleanRunRequest)(nil),            // 35: cart.v1.CleanRunRequest
+	(*CleanRunResponse)(nil),           // 36: cart.v1.CleanRunResponse
+	(*InputIssue)(nil),                 // 37: cart.v1.InputIssue
+	(*PreflightPlanRequest)(nil),       // 38: cart.v1.PreflightPlanRequest
+	(*PreflightPlanResponse)(nil),      // 39: cart.v1.PreflightPlanResponse
+	(*ADRInfo)(nil),                    // 40: cart.v1.ADRInfo
+	(*ADRValidationError)(nil),         // 41: cart.v1.ADRValidationError
+	(*ListADRsRequest)(nil),            // 42: cart.v1.ListADRsRequest
+	(*ListADRsResponse)(nil),           // 43: cart.v1.ListADRsResponse
+	(*GetADRRequest)(nil),              // 44: cart.v1.GetADRRequest
+	(*GetADRResponse)(nil),             // 45: cart.v1.GetADRResponse
+	(*TransitionADRRequest)(nil),       // 46: cart.v1.TransitionADRRequest
+	(*TransitionADRResponse)(nil),      // 47: cart.v1.TransitionADRResponse
+	(*ValidateADRsRequest)(nil),        // 48: cart.v1.ValidateADRsRequest
+	(*ValidateADRsResponse)(nil),       // 49: cart.v1.ValidateADRsResponse
 }
 var file_cart_v1_cart_proto_depIdxs = []int32{
-	6,  // 0: cart.v1.OracleSpec.children:type_name -> cart.v1.OracleSpec
+	7,  // 0: cart.v1.OracleSpec.children:type_name -> cart.v1.OracleSpec
 	0,  // 1: cart.v1.NodeSpec.kind:type_name -> cart.v1.NodeKind
-	6,  // 2: cart.v1.NodeSpec.oracle:type_name -> cart.v1.OracleSpec
-	7,  // 3: cart.v1.GraphIR.nodes:type_name -> cart.v1.NodeSpec
-	8,  // 4: cart.v1.EvalPlanResponse.graph:type_name -> cart.v1.GraphIR
+	7,  // 2: cart.v1.NodeSpec.oracle:type_name -> cart.v1.OracleSpec
+	8,  // 3: cart.v1.GraphIR.nodes:type_name -> cart.v1.NodeSpec
+	9,  // 4: cart.v1.EvalPlanResponse.graph:type_name -> cart.v1.GraphIR
 	0,  // 5: cart.v1.NodeState.kind:type_name -> cart.v1.NodeKind
 	1,  // 6: cart.v1.NodeState.status:type_name -> cart.v1.NodeStatus
 	2,  // 7: cart.v1.RunSummary.status:type_name -> cart.v1.RunStatus
-	14, // 8: cart.v1.GetRunResponse.summary:type_name -> cart.v1.RunSummary
-	8,  // 9: cart.v1.GetRunResponse.graph:type_name -> cart.v1.GraphIR
-	13, // 10: cart.v1.GetRunResponse.nodes:type_name -> cart.v1.NodeState
-	14, // 11: cart.v1.ListRunsResponse.runs:type_name -> cart.v1.RunSummary
-	24, // 12: cart.v1.DoctorResponse.harnesses:type_name -> cart.v1.HarnessStatus
+	15, // 8: cart.v1.GetRunResponse.summary:type_name -> cart.v1.RunSummary
+	9,  // 9: cart.v1.GetRunResponse.graph:type_name -> cart.v1.GraphIR
+	14, // 10: cart.v1.GetRunResponse.nodes:type_name -> cart.v1.NodeState
+	15, // 11: cart.v1.ListRunsResponse.runs:type_name -> cart.v1.RunSummary
+	25, // 12: cart.v1.DoctorResponse.harnesses:type_name -> cart.v1.HarnessStatus
 	3,  // 13: cart.v1.HumanActionRequest.action:type_name -> cart.v1.HumanActionKind
 	4,  // 14: cart.v1.StartPTYRequest.kind:type_name -> cart.v1.PTYKind
-	32, // 15: cart.v1.PTYFrame.resize:type_name -> cart.v1.PTYResize
+	33, // 15: cart.v1.PTYFrame.resize:type_name -> cart.v1.PTYResize
 	5,  // 16: cart.v1.InputIssue.kind:type_name -> cart.v1.InputIssueKind
-	36, // 17: cart.v1.PreflightPlanResponse.missing_inputs:type_name -> cart.v1.InputIssue
-	36, // 18: cart.v1.PreflightPlanResponse.dirty_inputs:type_name -> cart.v1.InputIssue
-	9,  // 19: cart.v1.CartService.EvalPlan:input_type -> cart.v1.EvalPlanRequest
-	37, // 20: cart.v1.CartService.PreflightPlan:input_type -> cart.v1.PreflightPlanRequest
-	11, // 21: cart.v1.CartService.ApproveAndStartRun:input_type -> cart.v1.ApproveAndStartRunRequest
-	15, // 22: cart.v1.CartService.GetRun:input_type -> cart.v1.GetRunRequest
-	17, // 23: cart.v1.CartService.ListRuns:input_type -> cart.v1.ListRunsRequest
-	19, // 24: cart.v1.CartService.SubscribeRunEvents:input_type -> cart.v1.SubscribeRunEventsRequest
-	21, // 25: cart.v1.CartService.GetBlob:input_type -> cart.v1.GetBlobRequest
-	23, // 26: cart.v1.CartService.Doctor:input_type -> cart.v1.DoctorRequest
-	26, // 27: cart.v1.CartService.AckHarnessRisk:input_type -> cart.v1.AckHarnessRiskRequest
-	28, // 28: cart.v1.CartService.HumanAction:input_type -> cart.v1.HumanActionRequest
-	30, // 29: cart.v1.CartService.StartPTY:input_type -> cart.v1.StartPTYRequest
-	33, // 30: cart.v1.CartService.AttachPTY:input_type -> cart.v1.PTYFrame
-	34, // 31: cart.v1.CartService.CleanRun:input_type -> cart.v1.CleanRunRequest
-	10, // 32: cart.v1.CartService.EvalPlan:output_type -> cart.v1.EvalPlanResponse
-	38, // 33: cart.v1.CartService.PreflightPlan:output_type -> cart.v1.PreflightPlanResponse
-	12, // 34: cart.v1.CartService.ApproveAndStartRun:output_type -> cart.v1.ApproveAndStartRunResponse
-	16, // 35: cart.v1.CartService.GetRun:output_type -> cart.v1.GetRunResponse
-	18, // 36: cart.v1.CartService.ListRuns:output_type -> cart.v1.ListRunsResponse
-	20, // 37: cart.v1.CartService.SubscribeRunEvents:output_type -> cart.v1.RunEvent
-	22, // 38: cart.v1.CartService.GetBlob:output_type -> cart.v1.GetBlobResponse
-	25, // 39: cart.v1.CartService.Doctor:output_type -> cart.v1.DoctorResponse
-	27, // 40: cart.v1.CartService.AckHarnessRisk:output_type -> cart.v1.AckHarnessRiskResponse
-	29, // 41: cart.v1.CartService.HumanAction:output_type -> cart.v1.HumanActionResponse
-	31, // 42: cart.v1.CartService.StartPTY:output_type -> cart.v1.StartPTYResponse
-	33, // 43: cart.v1.CartService.AttachPTY:output_type -> cart.v1.PTYFrame
-	35, // 44: cart.v1.CartService.CleanRun:output_type -> cart.v1.CleanRunResponse
-	32, // [32:45] is the sub-list for method output_type
-	19, // [19:32] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	37, // 17: cart.v1.PreflightPlanResponse.missing_inputs:type_name -> cart.v1.InputIssue
+	37, // 18: cart.v1.PreflightPlanResponse.dirty_inputs:type_name -> cart.v1.InputIssue
+	6,  // 19: cart.v1.ADRInfo.status:type_name -> cart.v1.ADRStatus
+	6,  // 20: cart.v1.ListADRsRequest.status_filter:type_name -> cart.v1.ADRStatus
+	40, // 21: cart.v1.ListADRsResponse.adrs:type_name -> cart.v1.ADRInfo
+	41, // 22: cart.v1.ListADRsResponse.validation_errors:type_name -> cart.v1.ADRValidationError
+	40, // 23: cart.v1.GetADRResponse.info:type_name -> cart.v1.ADRInfo
+	6,  // 24: cart.v1.TransitionADRRequest.target_status:type_name -> cart.v1.ADRStatus
+	40, // 25: cart.v1.TransitionADRResponse.info:type_name -> cart.v1.ADRInfo
+	40, // 26: cart.v1.ValidateADRsResponse.adrs:type_name -> cart.v1.ADRInfo
+	41, // 27: cart.v1.ValidateADRsResponse.errors:type_name -> cart.v1.ADRValidationError
+	10, // 28: cart.v1.CartService.EvalPlan:input_type -> cart.v1.EvalPlanRequest
+	38, // 29: cart.v1.CartService.PreflightPlan:input_type -> cart.v1.PreflightPlanRequest
+	12, // 30: cart.v1.CartService.ApproveAndStartRun:input_type -> cart.v1.ApproveAndStartRunRequest
+	16, // 31: cart.v1.CartService.GetRun:input_type -> cart.v1.GetRunRequest
+	18, // 32: cart.v1.CartService.ListRuns:input_type -> cart.v1.ListRunsRequest
+	20, // 33: cart.v1.CartService.SubscribeRunEvents:input_type -> cart.v1.SubscribeRunEventsRequest
+	22, // 34: cart.v1.CartService.GetBlob:input_type -> cart.v1.GetBlobRequest
+	24, // 35: cart.v1.CartService.Doctor:input_type -> cart.v1.DoctorRequest
+	27, // 36: cart.v1.CartService.AckHarnessRisk:input_type -> cart.v1.AckHarnessRiskRequest
+	29, // 37: cart.v1.CartService.HumanAction:input_type -> cart.v1.HumanActionRequest
+	31, // 38: cart.v1.CartService.StartPTY:input_type -> cart.v1.StartPTYRequest
+	34, // 39: cart.v1.CartService.AttachPTY:input_type -> cart.v1.PTYFrame
+	35, // 40: cart.v1.CartService.CleanRun:input_type -> cart.v1.CleanRunRequest
+	42, // 41: cart.v1.CartService.ListADRs:input_type -> cart.v1.ListADRsRequest
+	44, // 42: cart.v1.CartService.GetADR:input_type -> cart.v1.GetADRRequest
+	46, // 43: cart.v1.CartService.TransitionADR:input_type -> cart.v1.TransitionADRRequest
+	48, // 44: cart.v1.CartService.ValidateADRs:input_type -> cart.v1.ValidateADRsRequest
+	11, // 45: cart.v1.CartService.EvalPlan:output_type -> cart.v1.EvalPlanResponse
+	39, // 46: cart.v1.CartService.PreflightPlan:output_type -> cart.v1.PreflightPlanResponse
+	13, // 47: cart.v1.CartService.ApproveAndStartRun:output_type -> cart.v1.ApproveAndStartRunResponse
+	17, // 48: cart.v1.CartService.GetRun:output_type -> cart.v1.GetRunResponse
+	19, // 49: cart.v1.CartService.ListRuns:output_type -> cart.v1.ListRunsResponse
+	21, // 50: cart.v1.CartService.SubscribeRunEvents:output_type -> cart.v1.RunEvent
+	23, // 51: cart.v1.CartService.GetBlob:output_type -> cart.v1.GetBlobResponse
+	26, // 52: cart.v1.CartService.Doctor:output_type -> cart.v1.DoctorResponse
+	28, // 53: cart.v1.CartService.AckHarnessRisk:output_type -> cart.v1.AckHarnessRiskResponse
+	30, // 54: cart.v1.CartService.HumanAction:output_type -> cart.v1.HumanActionResponse
+	32, // 55: cart.v1.CartService.StartPTY:output_type -> cart.v1.StartPTYResponse
+	34, // 56: cart.v1.CartService.AttachPTY:output_type -> cart.v1.PTYFrame
+	36, // 57: cart.v1.CartService.CleanRun:output_type -> cart.v1.CleanRunResponse
+	43, // 58: cart.v1.CartService.ListADRs:output_type -> cart.v1.ListADRsResponse
+	45, // 59: cart.v1.CartService.GetADR:output_type -> cart.v1.GetADRResponse
+	47, // 60: cart.v1.CartService.TransitionADR:output_type -> cart.v1.TransitionADRResponse
+	49, // 61: cart.v1.CartService.ValidateADRs:output_type -> cart.v1.ValidateADRsResponse
+	45, // [45:62] is the sub-list for method output_type
+	28, // [28:45] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_cart_v1_cart_proto_init() }
@@ -2864,8 +3621,8 @@ func file_cart_v1_cart_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cart_v1_cart_proto_rawDesc), len(file_cart_v1_cart_proto_rawDesc)),
-			NumEnums:      6,
-			NumMessages:   33,
+			NumEnums:      7,
+			NumMessages:   43,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

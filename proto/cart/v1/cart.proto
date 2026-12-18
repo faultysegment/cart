@@ -18,6 +18,10 @@ service CartService {
   rpc StartPTY(StartPTYRequest) returns (StartPTYResponse);
   rpc AttachPTY(stream PTYFrame) returns (stream PTYFrame);
   rpc CleanRun(CleanRunRequest) returns (CleanRunResponse);
+  rpc ListADRs(ListADRsRequest) returns (ListADRsResponse);
+  rpc GetADR(GetADRRequest) returns (GetADRResponse);
+  rpc TransitionADR(TransitionADRRequest) returns (TransitionADRResponse);
+  rpc ValidateADRs(ValidateADRsRequest) returns (ValidateADRsResponse);
 }
 
 enum NodeKind {
@@ -65,6 +69,7 @@ enum PTYKind {
   PTY_KIND_VENDOR_LOGIN = 2;
   PTY_KIND_PAUSED_NODE_SHELL = 3;
   PTY_KIND_ANALYSIS = 4;
+  PTY_KIND_ADR_PROPOSE = 5;
 }
 
 enum InputIssueKind {
@@ -75,6 +80,13 @@ enum InputIssueKind {
   INPUT_ISSUE_KIND_IGNORED = 4;
   INPUT_ISSUE_KIND_DIRECTORY = 5;
   INPUT_ISSUE_KIND_MODIFIED = 6;
+}
+
+enum ADRStatus {
+  ADR_STATUS_UNSPECIFIED = 0;
+  ADR_STATUS_PROPOSED = 1;
+  ADR_STATUS_APPROVED = 2;
+  ADR_STATUS_IMPLEMENTED = 3;
 }
 
 message OracleSpec {
@@ -100,6 +112,7 @@ message NodeSpec {
   string executor = 11;
   OracleSpec oracle = 12;
   int32 retries = 13;
+  repeated string adrs = 14;
 }
 
 message GraphIR {
@@ -245,6 +258,12 @@ message StartPTYRequest {
   // Optional Markdown specification file path used as the target output for
   // PTY_KIND_ANALYSIS and as an optional input reference for PTY_KIND_PLANNING.
   string spec_path = 10;
+  // Optional selected Approved ADR IDs for PTY_KIND_ANALYSIS,
+  // PTY_KIND_PLANNING, and PTY_KIND_ADR_PROPOSE.
+  repeated string adr_ids = 11;
+  // Optional target ADR file path for PTY_KIND_ADR_PROPOSE (auto-generated
+  // under docs/adr/YYYY-MM-DD-<slug>.md if omitted).
+  string adr_path = 12;
 }
 
 message StartPTYResponse {
@@ -292,4 +311,63 @@ message PreflightPlanResponse {
   string graph_digest = 1;
   repeated InputIssue missing_inputs = 2;
   repeated InputIssue dirty_inputs = 3;
+}
+
+message ADRInfo {
+  string id = 1;
+  string path = 2;
+  string title = 3;
+  ADRStatus status = 4;
+  string date = 5;
+  string approved_at = 6;
+  string implemented_at = 7;
+}
+
+message ADRValidationError {
+  string path = 1;
+  string message = 2;
+}
+
+message ListADRsRequest {
+  string repo_dir = 1;
+  ADRStatus status_filter = 2; // optional; UNSPECIFIED returns all statuses
+}
+
+message ListADRsResponse {
+  repeated ADRInfo adrs = 1;
+  repeated ADRValidationError validation_errors = 2;
+}
+
+message GetADRRequest {
+  string repo_dir = 1;
+  string id = 2;
+}
+
+message GetADRResponse {
+  ADRInfo info = 1;
+  string content = 2;
+}
+
+message TransitionADRRequest {
+  string repo_dir = 1;
+  string id = 2;
+  ADRStatus target_status = 3; // APPROVED or IMPLEMENTED
+  bool commit = 4;
+}
+
+message TransitionADRResponse {
+  ADRInfo info = 1;
+  bool committed = 2;
+  string commit_sha = 3;
+  string detail = 4;
+}
+
+message ValidateADRsRequest {
+  string repo_dir = 1;
+}
+
+message ValidateADRsResponse {
+  bool valid = 1;
+  repeated ADRInfo adrs = 2;
+  repeated ADRValidationError errors = 3;
 }

@@ -223,3 +223,109 @@ done:
 		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
 	}
 }
+
+func TestPTYKindADRProposeAllowed(t *testing.T) {
+	mgr := NewManager(16 * 1024)
+	defer mgr.CloseAll()
+
+	// Unknown kind must remain rejected and list adr_propose as an allowed kind.
+	_, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    Kind("unknown_adr_kind"),
+		Command: []string{"sh"},
+	})
+	if err == nil {
+		t.Fatal("expected unknown PTY kind to be rejected")
+	}
+	if !strings.Contains(err.Error(), string(KindADRPropose)) {
+		t.Fatalf("expected unsupported-kind error to mention %q, got %v", KindADRPropose, err)
+	}
+
+	dir := t.TempDir()
+	sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    KindADRPropose,
+		Command: []string{"sh", "-c", "printf 'adr-propose-ready\\n'"},
+		Dir:     dir,
+		Harness: "mock",
+	})
+	if err != nil {
+		t.Fatalf("StartSession(KindADRPropose): %v", err)
+	}
+
+	info, err := mgr.GetInfo(sessID)
+	if err != nil {
+		t.Fatalf("GetInfo: %v", err)
+	}
+	if info.Kind != KindADRPropose {
+		t.Fatalf("expected session kind %q, got %q", KindADRPropose, info.Kind)
+	}
+	if info.Dir != dir {
+		t.Fatalf("expected dir %q, got %q", dir, info.Dir)
+	}
+	if info.Harness != "mock" {
+		t.Fatalf("expected harness %q, got %q", "mock", info.Harness)
+	}
+
+	replay, live, detach, err := mgr.Attach(sessID)
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	defer detach()
+
+	var out strings.Builder
+	out.Write(replay)
+	deadline := time.After(3 * time.Second)
+	for !strings.Contains(out.String(), "adr-propose-ready") {
+		select {
+		case chunk, ok := <-live:
+			if !ok {
+				goto done
+			}
+			out.Write(chunk)
+		case <-deadline:
+			t.Fatalf("timed out waiting for adr-propose-ready, got %q", out.String())
+		}
+	}
+done:
+	if !strings.Contains(out.String(), "adr-propose-ready") {
+		t.Fatalf("expected adr-propose-ready output, got %q", out.String())
+	}
+	code, err := mgr.Wait(sessID)
+	if err != nil || code != 0 {
+		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
+	}
+	if err := mgr.WriteInput(sessID, []byte("after-exit\n")); err == nil {
+		t.Fatal("expected WriteInput after exit to fail on closed session")
+	}
+
+	// Verify active KindADRPropose sessions clean up properly on CloseAll.
+	longID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    KindADRPropose,
+		Command: []string{"sh", "-c", "sleep 30"},
+		Dir:     dir,
+	})
+	if err != nil {
+		t.Fatalf("StartSession(KindADRPropose long-lived): %v", err)
+	}
+	longInfo, err := mgr.GetInfo(longID)
+	if err != nil {
+		t.Fatalf("GetInfo(long): %v", err)
+	}
+	if longInfo.Kind != KindADRPropose {
+		t.Fatalf("expected long session kind %q, got %q", KindADRPropose, longInfo.Kind)
+	}
+	doneCh, err := mgr.Done(longID)
+	if err != nil {
+		t.Fatalf("Done(long): %v", err)
+	}
+
+	mgr.CloseAll()
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for KindADRPropose session cleanup after CloseAll")
+	}
+	if err := mgr.WriteInput(longID, []byte("after-close\n")); err == nil {
+		t.Fatal("expected WriteInput after CloseAll to fail on closed session")
+	}
+}
