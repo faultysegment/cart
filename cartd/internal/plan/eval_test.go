@@ -1,9 +1,14 @@
 package plan
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
+
+	"go.starlark.net/resolve"
+	"go.starlark.net/starlark"
+	"go.starlark.net/syntax"
 )
 
 const validFullPlan = `
@@ -512,4 +517,319 @@ def plan(root):
 			}
 		})
 	}
+}
+
+func TestEvalJoinListAndTupleMatchVariadic(t *testing.T) {
+	makePlan := func(joinExpr string) string {
+		return `
+def plan(root):
+    a = node(
+        id = "step-a",
+        base = root,
+        goal = "Build A",
+        inputs = ["a/**"],
+        allow_write = ["a/**"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    b = node(
+        id = "step-b",
+        base = root,
+        goal = "Build B",
+        inputs = ["b/**"],
+        allow_write = ["b/**"],
+        executor = "mock",
+        oracle = cmd("true"),
+        retries = 0,
+    )
+    branches = [a, b]
+    return ` + joinExpr + `
+`
+	}
+
+	opts := DefaultEvalOptions()
+
+	t.Run("explicit id", func(t *testing.T) {
+		gVariadic, err := Eval("plan.star", []byte(makePlan(`join(a, b, id="merge-ab")`)), opts)
+		if err != nil {
+			t.Fatalf("variadic Eval failed: %v", err)
+		}
+		gList, err := Eval("plan.star", []byte(makePlan(`join([a, b], id="merge-ab")`)), opts)
+		if err != nil {
+			t.Fatalf("list Eval failed: %v", err)
+		}
+		gVarList, err := Eval("plan.star", []byte(makePlan(`join(branches, id="merge-ab")`)), opts)
+		if err != nil {
+			t.Fatalf("list variable Eval failed: %v", err)
+		}
+		gTuple, err := Eval("plan.star", []byte(makePlan(`join((a, b), id="merge-ab")`)), opts)
+		if err != nil {
+			t.Fatalf("tuple Eval failed: %v", err)
+		}
+
+		for name, got := range map[string]*GraphIR{
+			"list literal":  gList,
+			"list variable": gVarList,
+			"tuple literal": gTuple,
+		} {
+			if got.Digest != gVariadic.Digest {
+				t.Errorf("%s digest = %q, want %q", name, got.Digest, gVariadic.Digest)
+			}
+			if !reflect.DeepEqual(got, gVariadic) {
+				t.Errorf("%s GraphIR mismatch:\ngot:  %+v\nwant: %+v", name, got, gVariadic)
+			}
+		}
+	})
+
+	t.Run("default id", func(t *testing.T) {
+		gVariadic, err := Eval("plan.star", []byte(makePlan(`join(a, b)`)), opts)
+		if err != nil {
+			t.Fatalf("variadic Eval failed: %v", err)
+		}
+		gList, err := Eval("plan.star", []byte(makePlan(`join([a, b])`)), opts)
+		if err != nil {
+			t.Fatalf("list Eval failed: %v", err)
+		}
+		gTuple, err := Eval("plan.star", []byte(makePlan(`join((a, b))`)), opts)
+		if err != nil {
+			t.Fatalf("tuple Eval failed: %v", err)
+		}
+
+		if gList.Digest != gVariadic.Digest || !reflect.DeepEqual(gList, gVariadic) {
+			t.Fatalf("list default-id GraphIR/digest mismatch: got %+v, want %+v", gList, gVariadic)
+		}
+		if gTuple.Digest != gVariadic.Digest || !reflect.DeepEqual(gTuple, gVariadic) {
+			t.Fatalf("tuple default-id GraphIR/digest mismatch: got %+v, want %+v", gTuple, gVariadic)
+		}
+	})
+}
+
+func TestEvalJoinRejectsInvalidShapes(t *testing.T) {
+	cases := []struct {
+		name         string
+		joinExpr     string
+		wantContains []string
+	}{
+		{
+			name:         "empty list",
+			joinExpr:     `join([])`,
+			wantContains: []string{"join requires at least 2 snapshot arguments"},
+		},
+		{
+			name:         "empty tuple",
+			joinExpr:     `join(())`,
+			wantContains: []string{"join requires at least 2 snapshot arguments"},
+		},
+		{
+			name:         "single element list",
+			joinExpr:     `join([a])`,
+			wantContains: []string{"join requires at least 2 snapshot arguments"},
+		},
+		{
+			name:         "single element tuple",
+			joinExpr:     `join((a,))`,
+			wantContains: []string{"join requires at least 2 snapshot arguments"},
+		},
+		{
+			name:         "duplicate snapshot in list",
+			joinExpr:     `join([a, a])`,
+			wantContains: []string{`join received duplicate snapshot "a"`},
+		},
+		{
+			name:         "duplicate snapshot in tuple",
+			joinExpr:     `join((a, a))`,
+			wantContains: []string{`join received duplicate snapshot "a"`},
+		},
+		{
+			name:         "non-snapshot element in list",
+			joinExpr:     `join([a, "x"])`,
+			wantContains: []string{"join arguments must be snapshots", "got string"},
+		},
+		{
+			name:         "non-snapshot element in tuple",
+			joinExpr:     `join((a, "x"))`,
+			wantContains: []string{"join arguments must be snapshots", "got string"},
+		},
+		{
+			name:         "mixed list and snapshot",
+			joinExpr:     `join([a, b], c)`,
+			wantContains: []string{"join arguments must be snapshots", "got list"},
+		},
+		{
+			name:         "mixed tuple and snapshot",
+			joinExpr:     `join((a, b), c)`,
+			wantContains: []string{"join arguments must be snapshots", "got tuple"},
+		},
+		{
+			name:         "unknown keyword arg with list",
+			joinExpr:     `join([a, b], name="x")`,
+			wantContains: []string{"join only accepts optional keyword argument 'id'"},
+		},
+		{
+			name:         "non-string id with list",
+			joinExpr:     `join([a, b], id=123)`,
+			wantContains: []string{"join id must be a string"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := `
+def plan(root):
+    a = node(id="a", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    b = node(id="b", base=root, goal="B", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    c = node(id="c", base=root, goal="C", inputs=[], allow_write=["c/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return ` + tc.joinExpr + `
+`
+			_, err := Eval("bad_join.star", []byte(src), DefaultEvalOptions())
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.joinExpr)
+			}
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error %q missing expected substring %q", err.Error(), sub)
+				}
+			}
+		})
+	}
+}
+
+func TestEvalStarlarkErrorFormattingAndBacktrace(t *testing.T) {
+	t.Run("keyword after star args preserves filename line col", func(t *testing.T) {
+		src := "def plan(root):\n" +
+			"    a = node(id=\"a\", base=root, goal=\"A\", inputs=[], allow_write=[\"a/**\"], executor=\"mock\", oracle=cmd(\"true\"), retries=0)\n" +
+			"    branches = [a]\n" +
+			"    return join(*branches, id=\"x\")\n"
+
+		_, err := Eval("plan.star", []byte(src), DefaultEvalOptions())
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.HasPrefix(err.Error(), "starlark eval plan.star: ") {
+			t.Errorf("expected prefix 'starlark eval plan.star: ', got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "plan.star:4:28:") {
+			t.Errorf("expected filename:line:col 'plan.star:4:28:' in %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "keyword argument may not follow *args") {
+			t.Errorf("expected Starlark argument-order message in %q", err.Error())
+		}
+		var resolveErrs resolve.ErrorList
+		if !errors.As(err, &resolveErrs) {
+			t.Errorf("expected errors.As(err, &resolve.ErrorList) to be true, got %T", err)
+		}
+	})
+
+	t.Run("syntax error preserves filename line col", func(t *testing.T) {
+		src := "def plan(root):\n" +
+			"    return = root\n"
+
+		_, err := Eval("syntax.star", []byte(src), DefaultEvalOptions())
+		if err == nil {
+			t.Fatal("expected syntax error, got nil")
+		}
+		if !strings.HasPrefix(err.Error(), "starlark eval syntax.star: ") {
+			t.Errorf("expected prefix 'starlark eval syntax.star: ', got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "syntax.star:2:12:") {
+			t.Errorf("expected filename:line:col 'syntax.star:2:12:' in %q", err.Error())
+		}
+		var syntaxErr syntax.Error
+		if !errors.As(err, &syntaxErr) {
+			t.Errorf("expected errors.As(err, &syntax.Error) to be true, got %T", err)
+		}
+	})
+
+	t.Run("resolve error preserves filename line col", func(t *testing.T) {
+		src := "def plan(root):\n" +
+			"    return undefined_snap\n"
+
+		_, err := Eval("resolve.star", []byte(src), DefaultEvalOptions())
+		if err == nil {
+			t.Fatal("expected resolve error, got nil")
+		}
+		if !strings.HasPrefix(err.Error(), "starlark eval resolve.star: ") {
+			t.Errorf("expected prefix 'starlark eval resolve.star: ', got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "resolve.star:2:") {
+			t.Errorf("expected filename:line 'resolve.star:2:' in %q", err.Error())
+		}
+		var resolveErrs resolve.ErrorList
+		if !errors.As(err, &resolveErrs) {
+			t.Errorf("expected errors.As(err, &resolve.ErrorList) to be true, got %T", err)
+		}
+	})
+
+	t.Run("runtime error in helper called from plan includes backtrace", func(t *testing.T) {
+		src := "def inner_helper(snap):\n" +
+			"    return join([snap])\n" +
+			"\n" +
+			"def outer_helper(snap):\n" +
+			"    return inner_helper(snap)\n" +
+			"\n" +
+			"def plan(root):\n" +
+			"    return outer_helper(root)\n"
+
+		_, err := Eval("runtime.star", []byte(src), DefaultEvalOptions())
+		if err == nil {
+			t.Fatal("expected runtime error, got nil")
+		}
+		msg := err.Error()
+		if !strings.HasPrefix(msg, "plan(root) failed: ") {
+			t.Errorf("expected prefix 'plan(root) failed: ', got %q", msg)
+		}
+		for _, want := range []string{
+			"Traceback (most recent call last):",
+			"runtime.star:8:",
+			"in plan",
+			"runtime.star:5:",
+			"in outer_helper",
+			"runtime.star:2:",
+			"in inner_helper",
+			"join requires at least 2 snapshot arguments",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("expected error to contain %q, got:\n%s", want, msg)
+			}
+		}
+		var evalErr *starlark.EvalError
+		if !errors.As(err, &evalErr) {
+			t.Errorf("expected errors.As(err, &evalErr) to be true, got %T", err)
+		}
+	})
+
+	t.Run("top-level runtime error includes backtrace", func(t *testing.T) {
+		src := "def boom():\n" +
+			"    return 1 // 0\n" +
+			"\n" +
+			"X = boom()\n" +
+			"\n" +
+			"def plan(root):\n" +
+			"    return root\n"
+
+		_, err := Eval("toplevel.star", []byte(src), DefaultEvalOptions())
+		if err == nil {
+			t.Fatal("expected top-level runtime error, got nil")
+		}
+		msg := err.Error()
+		if !strings.HasPrefix(msg, "starlark eval toplevel.star: ") {
+			t.Errorf("expected prefix 'starlark eval toplevel.star: ', got %q", msg)
+		}
+		for _, want := range []string{
+			"Traceback (most recent call last):",
+			"toplevel.star:4:",
+			"in <toplevel>",
+			"toplevel.star:2:",
+			"in boom",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("expected error to contain %q, got:\n%s", want, msg)
+			}
+		}
+		var evalErr *starlark.EvalError
+		if !errors.As(err, &evalErr) {
+			t.Errorf("expected errors.As(err, &evalErr) to be true, got %T", err)
+		}
+	})
 }

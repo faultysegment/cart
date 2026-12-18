@@ -1,6 +1,7 @@
 package plan
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -96,6 +97,29 @@ func (b *builder) register(n NodeIR) (*snapshotVal, error) {
 	return &snapshotVal{id: n.ID}, nil
 }
 
+type starlarkBacktraceError struct {
+	err       error
+	backtrace string
+}
+
+func (e *starlarkBacktraceError) Error() string {
+	return e.backtrace
+}
+
+func (e *starlarkBacktraceError) Unwrap() error {
+	return e.err
+}
+
+func formatStarlarkError(err error) error {
+	var evalErr *starlark.EvalError
+	if errors.As(err, &evalErr) {
+		if bt := strings.TrimSpace(evalErr.Backtrace()); bt != "" {
+			return &starlarkBacktraceError{err: err, backtrace: bt}
+		}
+	}
+	return err
+}
+
 // Eval evaluates a pure Starlark plan file, runs all static graph checks, and returns a frozen GraphIR.
 func Eval(filename string, src []byte, opts EvalOptions) (*GraphIR, error) {
 	if opts.MaxSteps == 0 {
@@ -128,7 +152,7 @@ func Eval(filename string, src []byte, opts EvalOptions) (*GraphIR, error) {
 
 	globals, err := starlark.ExecFileOptions(fileOpts, thread, filename, src, predeclared)
 	if err != nil {
-		return nil, fmt.Errorf("starlark eval %s: %w", filename, err)
+		return nil, fmt.Errorf("starlark eval %s: %w", filename, formatStarlarkError(err))
 	}
 	planFn, ok := globals["plan"]
 	if !ok {
@@ -137,7 +161,7 @@ func Eval(filename string, src []byte, opts EvalOptions) (*GraphIR, error) {
 	root := &snapshotVal{id: RootSnapshotID}
 	res, err := starlark.Call(thread, planFn, starlark.Tuple{root}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("plan(root) failed: %w", err)
+		return nil, fmt.Errorf("plan(root) failed: %w", formatStarlarkError(err))
 	}
 	target, ok := res.(*snapshotVal)
 	if !ok {
@@ -379,15 +403,31 @@ func (b *builder) builtinJoin(_ *starlark.Thread, _ *starlark.Builtin, args star
 		}
 		customID = string(v)
 	}
-	if len(args) < 2 {
+	var items []starlark.Value
+	if len(args) == 1 {
+		switch seq := args[0].(type) {
+		case *starlark.List:
+			items = make([]starlark.Value, seq.Len())
+			for i := 0; i < seq.Len(); i++ {
+				items[i] = seq.Index(i)
+			}
+		case starlark.Tuple:
+			items = []starlark.Value(seq)
+		default:
+			items = []starlark.Value(args)
+		}
+	} else {
+		items = []starlark.Value(args)
+	}
+	if len(items) < 2 {
 		return nil, fmt.Errorf("join requires at least 2 snapshot arguments")
 	}
-	parents := make([]string, 0, len(args))
-	seen := make(map[string]bool)
-	for _, a := range args {
+	parents := make([]string, 0, len(items))
+	seen := make(map[string]bool, len(items))
+	for _, a := range items {
 		sv, ok := a.(*snapshotVal)
 		if !ok {
-			return nil, fmt.Errorf("join arguments must be snapshots, got %s", a.Type())
+			return nil, fmt.Errorf("join arguments must be snapshots (or a single list/tuple of snapshots), got %s", a.Type())
 		}
 		if seen[sv.id] {
 			return nil, fmt.Errorf("join received duplicate snapshot %q", sv.id)
