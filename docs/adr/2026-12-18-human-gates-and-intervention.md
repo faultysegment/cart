@@ -1,7 +1,9 @@
 ---
 title: Human Gates, Pausing, and Non-Mutating Recovery
-status: proposed
+status: implemented
 date: 2026-12-18
+approved_at: 2026-12-18T18:15:55Z
+implemented_at: 2026-12-18T18:15:55Z
 ---
 
 # Human Gates, Pausing, and Non-Mutating Recovery

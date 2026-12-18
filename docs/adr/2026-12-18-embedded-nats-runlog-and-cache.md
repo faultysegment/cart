@@ -1,7 +1,9 @@
 ---
 title: Embedded NATS JetStream Run Log, Queues, and Effect Cache
-status: proposed
+status: implemented
 date: 2026-12-18
+approved_at: 2026-12-18T18:15:55Z
+implemented_at: 2026-12-18T18:15:55Z
 ---
 
 # Embedded NATS JetStream Run Log, Queues, and Effect Cache

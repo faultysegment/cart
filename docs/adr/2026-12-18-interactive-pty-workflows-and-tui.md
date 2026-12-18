@@ -1,7 +1,9 @@
 ---
 title: Interactive PTY Workflows and the Dogfooding TUI
-status: proposed
+status: implemented
 date: 2026-12-18
+approved_at: 2026-12-18T18:15:55Z
+implemented_at: 2026-12-18T18:15:55Z
 ---
 
 # Interactive PTY Workflows and the Dogfooding TUI

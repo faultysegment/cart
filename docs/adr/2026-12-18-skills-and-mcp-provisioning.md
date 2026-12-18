@@ -1,7 +1,8 @@
 ---
 title: Milestone 4: Skills and MCP Provisioning for Isolated Agents
-status: proposed
+status: approved
 date: 2026-12-18
+approved_at: 2026-12-18T18:15:55Z
 ---
 
 # Milestone 4: Skills and MCP Provisioning for Isolated Agents

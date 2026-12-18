@@ -1,7 +1,8 @@
 ---
 title: Post-Prototype Native GPU GUI (`cart-gui`)
-status: proposed
+status: approved
 date: 2026-12-18
+approved_at: 2026-12-18T18:15:55Z
 ---
 
 # Post-Prototype Native GPU GUI (`cart-gui`)
