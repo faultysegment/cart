@@ -17,6 +17,8 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Model implements tea.Model for the interactive cart dogfooding TUI.
@@ -451,7 +453,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.planReviewSource = msg.source
 		if msg.err != nil {
 			m.planEval = nil
-			m.planReviewErr = msg.err.Error()
+			m.planReviewErr = unwrapRPCError(msg.err)
 			m.planPreflightSeq++
 			m.planPreflightLoading = false
 			m.planPreflight = nil
@@ -1204,11 +1206,15 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "r":
+			m.setStatus("", false)
 			if m.planReviewErr == "" && m.planEval != nil {
-				m.setStatus("", false)
 				return m, m.startPlanPreflight()
 			}
-			return m, nil
+			planPath := strings.TrimSpace(m.planReviewPath)
+			if planPath == "" {
+				planPath = m.cfg.PlanPath
+			}
+			return m, evalPlanFileCmd(m.client, m.cfg.RepoDir, planPath)
 		case "v":
 			m.planRevalidate = !m.planRevalidate
 			return m, nil
@@ -1219,7 +1225,15 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.planPreflightSeq++
 			m.planPreflightLoading = false
-			return m, m.openPlanModalWithADRs(m.lastPlanSpecPath, m.lastPlanSelectedADRs)
+			planPath := strings.TrimSpace(m.planReviewPath)
+			if planPath == "" {
+				planPath = m.cfg.PlanPath
+			}
+			initialGoal := ""
+			if m.planReviewErr != "" {
+				initialGoal = buildPlanRepairGoal(planPath, m.planReviewErr)
+			}
+			return m, m.openPlanModalWithOptions(m.lastPlanSpecPath, planPath, initialGoal, m.lastPlanSelectedADRs)
 		case "e":
 			if m.cfg.IsRemote {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
@@ -1941,20 +1955,53 @@ func (m *Model) openPlanModal(specPath string) tea.Cmd {
 }
 
 func (m *Model) openPlanModalWithADRs(specPath string, preselectedADRs []string) tea.Cmd {
+	return m.openPlanModalWithOptions(specPath, m.cfg.PlanPath, "", preselectedADRs)
+}
+
+func (m *Model) openPlanModalWithOptions(specPath, planPath, initialGoal string, preselectedADRs []string) tea.Cmd {
 	m.setStatus("", false)
 	m.modal = ModalPlan
 	m.planFocusField = 0
 	m.textInput.Placeholder = "Optional task description (e.g. Add README.md)..."
-	m.textInput.SetValue("")
+	m.textInput.SetValue(initialGoal)
+	m.textInput.CursorEnd()
 	m.specPathInput.Placeholder = "Optional spec file (e.g. docs/cart/YYYY-MM-DD-topic-spec.md)"
 	m.specPathInput.SetValue(specPath)
 	m.specPathInput.CursorEnd()
+	planPath = strings.TrimSpace(planPath)
+	if planPath == "" {
+		planPath = m.cfg.PlanPath
+	}
 	m.planPathInput.Placeholder = "plan.star"
-	m.planPathInput.SetValue(m.cfg.PlanPath)
+	m.planPathInput.SetValue(planPath)
+	m.planPathInput.CursorEnd()
 	m.initADRPickerSelection(preselectedADRs)
 	m.refreshPlannerHarnessChoices()
 	m.syncPlanModalFocus()
 	return m.fetchADRsForPicker()
+}
+
+const maxRepairGoalErrRunes = 300
+
+func buildPlanRepairGoal(planPath, evalErr string) string {
+	compact := strings.Join(strings.Fields(sanitizeSingleLine(evalErr)), " ")
+	if compact == "" {
+		return ""
+	}
+	if runes := []rune(compact); len(runes) > maxRepairGoalErrRunes {
+		compact = strings.TrimRight(string(runes[:maxRepairGoalErrRunes-3]), " ") + "..."
+	}
+	return fmt.Sprintf("Fix evaluation error in %s: %s", planPath, compact)
+}
+
+func unwrapRPCError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if st, ok := status.FromError(err); ok && st.Code() != codes.OK && strings.TrimSpace(st.Message()) != "" {
+		return st.Message()
+	}
+	return err.Error()
 }
 
 func (m *Model) syncPlanModalFocus() {

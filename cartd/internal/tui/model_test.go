@@ -15,6 +15,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
@@ -3645,5 +3646,402 @@ func TestStartPTYCmdsSortAndDeduplicateADRIds(t *testing.T) {
 				t.Fatalf("call %d: expected AdrIds[%d]=%q, got %q (full=%v)", i, j, want[j], got[j], got)
 			}
 		}
+	}
+}
+
+func TestUnwrapRPCError(t *testing.T) {
+	if got := unwrapRPCError(nil); got != "" {
+		t.Fatalf("unwrapRPCError(nil) = %q, want empty", got)
+	}
+	grpcErr := status.Error(codes.InvalidArgument, "starlark eval plan.star: plan.star:534:26: keyword argument may not follow *args")
+	if got := unwrapRPCError(grpcErr); got != "starlark eval plan.star: plan.star:534:26: keyword argument may not follow *args" {
+		t.Fatalf("unwrapRPCError(grpcErr) = %q", got)
+	}
+	if strings.Contains(unwrapRPCError(grpcErr), "rpc error: code = InvalidArgument desc = ") {
+		t.Fatalf("expected gRPC prefix stripped, got %q", unwrapRPCError(grpcErr))
+	}
+
+	blankGRPC := status.Error(codes.InvalidArgument, "   ")
+	if got := unwrapRPCError(blankGRPC); got != blankGRPC.Error() {
+		t.Fatalf("unwrapRPCError(blankGRPC) = %q, want fallback %q", got, blankGRPC.Error())
+	}
+
+	okStatusErr := status.Error(codes.OK, "ignored")
+	if got := unwrapRPCError(okStatusErr); got != "" {
+		t.Fatalf("unwrapRPCError(codes.OK) = %q, want empty", got)
+	}
+
+	plainErr := errors.New("read plan.star: no such file or directory")
+	if got := unwrapRPCError(plainErr); got != plainErr.Error() {
+		t.Fatalf("unwrapRPCError(plainErr) = %q, want %q", got, plainErr.Error())
+	}
+}
+
+func TestWrapTextNormalizationWhitespaceAndHardBreak(t *testing.T) {
+	// Normalizes \r\n, \r, and \t (two spaces), preserves blank lines, and prefers whitespace breaks.
+	got := wrapText("alpha beta gamma\r\n\r\n\tindented line\rdelta", 12)
+	want := []string{"alpha beta", "gamma", "", "  indented", "line", "delta"}
+	if len(got) != len(want) {
+		t.Fatalf("wrapText lines = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("wrapText[%d] = %q, want %q (all=%#v)", i, got[i], want[i], got)
+		}
+		if w := lipgloss.Width(got[i]); w > 12 {
+			t.Fatalf("wrapText[%d] visual width %d > 12: %q", i, w, got[i])
+		}
+	}
+
+	// Hard-breaks unbroken tokens exceeding maxW without losing characters.
+	longToken := strings.Repeat("abcdefghij", 12) // 120 chars
+	wrapped := wrapText("prefix "+longToken, 30)
+	if len(wrapped) < 5 {
+		t.Fatalf("expected long token wrapped across >=5 lines, got %#v", wrapped)
+	}
+	for i, line := range wrapped {
+		if w := lipgloss.Width(line); w > 30 {
+			t.Fatalf("wrapped[%d] width %d > 30: %q", i, w, line)
+		}
+	}
+	rejoined := strings.Join(wrapped, "")
+	if !strings.Contains(rejoined, longToken) {
+		t.Fatalf("expected all characters of long token preserved after hard-break, got %q", rejoined)
+	}
+
+	// Wide Unicode characters respect visual cell width.
+	cjk := wrapText("日本語テスト文字", 6)
+	for i, line := range cjk {
+		if w := lipgloss.Width(line); w > 6 {
+			t.Fatalf("cjk[%d] visual width %d > 6: %q", i, w, line)
+		}
+	}
+}
+
+func TestModelPlanReviewErrorUnwrapWrappingAndViewportBounds(t *testing.T) {
+	repo := t.TempDir()
+	planFile := filepath.Join(repo, "plan.star")
+	if err := os.WriteFile(planFile, []byte("invalid starlark\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	longPathToken := "/very/long/unbroken/path/segment/" + strings.Repeat("component_", 18) + "plan.star:534:26"
+	var bt strings.Builder
+	bt.WriteString("starlark eval plan.star: plan(root) failed: Traceback (most recent call last):\r\n")
+	bt.WriteString("\t" + longPathToken + ": in plan\r\n")
+	for i := 1; i <= 14; i++ {
+		fmt.Fprintf(&bt, "  plan.star:%d:5: in helper_frame_%02d (keyword argument may not follow *args)\n", i*10, i)
+	}
+	bt.WriteString("Error in join: join requires at least 2 snapshot arguments")
+	fc.evalErr = status.Error(codes.InvalidArgument, bt.String())
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Trigger evaluation via ModalRunPlan -> ModalPlanReview error state.
+	_, _ = m.Update(keyMsg("n"))
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+
+	if m.modal != ModalPlanReview {
+		t.Fatalf("expected ModalPlanReview, got %v", m.modal)
+	}
+	if strings.Contains(m.planReviewErr, "rpc error: code = InvalidArgument desc = ") {
+		t.Fatalf("expected gRPC status prefix stripped from planReviewErr, got %q", m.planReviewErr)
+	}
+	if !strings.Contains(m.planReviewErr, "starlark eval plan.star:") || !strings.Contains(m.planReviewErr, "Traceback (most recent call last):") {
+		t.Fatalf("expected unwrapped Starlark backtrace in planReviewErr, got %q", m.planReviewErr)
+	}
+
+	// Verify narrow & short viewports (80x16, 60x12, 40x12) with and without transient status error banner.
+	for _, withStatusErr := range []bool{false, true} {
+		if withStatusErr {
+			m.setStatus("Remote mode (CART_REMOTE): sample transient error banner", true)
+		} else {
+			m.setStatus("", false)
+		}
+		for _, sz := range [][2]int{{80, 16}, {60, 12}, {40, 12}} {
+			_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+			v := m.View()
+			lines := strings.Split(v, "\n")
+			if len(lines) > sz[1] {
+				t.Fatalf("ModalPlanReview error overflowed vertically at %dx%d (statusErr=%v): %d > %d:\n%s",
+					sz[0], sz[1], withStatusErr, len(lines), sz[1], v)
+			}
+			for i, line := range lines {
+				if w := lipgloss.Width(line); w > sz[0] {
+					t.Fatalf("ModalPlanReview error line %d overflowed width at %dx%d (statusErr=%v): %d > %d: %q",
+						i, sz[0], sz[1], withStatusErr, w, sz[0], line)
+				}
+			}
+			if strings.Contains(v, "rpc error:") {
+				t.Fatalf("raw gRPC prefix leaked into view at %dx%d:\n%s", sz[0], sz[1], v)
+			}
+			for _, want := range []string{
+				"Plan Review:",
+				"Evaluation failed:",
+				"... (+",
+				"more lines)",
+				"r: Re-evaluate",
+				"Esc: close",
+				"╔",
+				"╚",
+			} {
+				if !strings.Contains(v, want) {
+					t.Fatalf("expected %q in ModalPlanReview error view at %dx%d (statusErr=%v):\n%s",
+						want, sz[0], sz[1], withStatusErr, v)
+				}
+			}
+			// Collapse modal borders and whitespace to verify wrapped footer hints are all intact.
+			innerText := strings.Join(strings.Fields(strings.NewReplacer("╔", " ", "╗", " ", "╚", " ", "╝", " ", "═", " ", "║", " ").Replace(v)), " ")
+			for _, want := range []string{
+				"r: Re-evaluate",
+				"p: Re-open Planner",
+				"e: Edit in $EDITOR",
+				"Esc: close",
+			} {
+				if !strings.Contains(innerText, want) {
+					t.Fatalf("expected footer hint %q in ModalPlanReview error view at %dx%d (statusErr=%v):\n%s",
+						want, sz[0], sz[1], withStatusErr, v)
+				}
+			}
+			// Verify box border alignment: top and bottom borders exist and have identical width <= sz[0].
+			var topW, botW int
+			for _, line := range lines {
+				trimmed := strings.TrimSpace(line)
+				if strings.HasPrefix(trimmed, "╔") && strings.HasSuffix(trimmed, "╗") {
+					topW = lipgloss.Width(trimmed)
+				}
+				if strings.HasPrefix(trimmed, "╚") && strings.HasSuffix(trimmed, "╝") {
+					botW = lipgloss.Width(trimmed)
+				}
+			}
+			if topW == 0 || botW == 0 || topW != botW || topW > sz[0] {
+				t.Fatalf("modal borders misaligned at %dx%d (statusErr=%v): topW=%d botW=%d\n%s",
+					sz[0], sz[1], withStatusErr, topW, botW, v)
+			}
+		}
+	}
+
+	// Also verify availErrLines == 1 fallback does not emit "... (+N more lines)" and renders safely.
+	m.setStatus("status error", true)
+	tiny := m.renderModal(uiLayout{w: 60, h: 9, modalW: 52})
+	if !strings.Contains(tiny, "Evaluation failed:") || !strings.Contains(tiny, "starlark eval plan.star:") {
+		t.Fatalf("expected first error line rendered when availErrLines==1:\n%s", tiny)
+	}
+	if strings.Contains(tiny, "more lines)") {
+		t.Fatalf("did not expect overflow indicator when availErrLines==1:\n%s", tiny)
+	}
+}
+
+func TestModelPlanReviewReevaluateRecoveryFromErrorState(t *testing.T) {
+	repo := t.TempDir()
+	customRel := "custom/my.star"
+	customAbs := filepath.Join(repo, filepath.FromSlash(customRel))
+	if err := os.MkdirAll(filepath.Dir(customAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customAbs, []byte("broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	fc.evalErr = status.Error(codes.InvalidArgument, "starlark eval my.star: my.star:1:1: syntax error")
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
+
+	// Open review for custom/my.star in error state.
+	drainCmd(m, evalPlanFileCmd(fc, repo, customRel))
+	if m.modal != ModalPlanReview || m.planReviewErr == "" || m.planEval != nil || m.planReviewPath != customRel {
+		t.Fatalf("expected ModalPlanReview error for %q, got modal=%v err=%q eval=%+v path=%q",
+			customRel, m.modal, m.planReviewErr, m.planEval, m.planReviewPath)
+	}
+	if len(fc.preflightCalls) != 0 {
+		t.Fatalf("expected 0 preflight calls on failed eval, got %d", len(fc.preflightCalls))
+	}
+
+	// Set a transient status error; pressing 'r' must clear it and re-evaluate custom/my.star.
+	m.setStatus("previous transient error", true)
+	if err := os.WriteFile(customAbs, []byte("def plan(root):\n    return root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fc.evalErr = nil
+
+	_, cmd := m.Update(keyMsg("r"))
+	if m.statusMsg != "" || m.statusErr {
+		t.Fatalf("expected 'r' in error state to clear transient status, got msg=%q err=%v", m.statusMsg, m.statusErr)
+	}
+	drainCmd(m, cmd)
+
+	if m.modal != ModalPlanReview || m.planReviewErr != "" || m.planEval == nil {
+		t.Fatalf("expected clean transition to valid ModalPlanReview after 'r', got modal=%v err=%q eval=%+v",
+			m.modal, m.planReviewErr, m.planEval)
+	}
+	if len(fc.preflightCalls) != 1 || fc.preflightCalls[0].GetFilename() != "my.star" {
+		t.Fatalf("expected PreflightPlan triggered for my.star after recovery, got %+v", fc.preflightCalls)
+	}
+	v := m.View()
+	if !strings.Contains(v, "Graph Digest: digest-new") || !strings.Contains(v, "Enter: Approve & Run") {
+		t.Fatalf("expected valid preview and Approve & Run footer after recovery:\n%s", v)
+	}
+
+	// Pressing 'r' when m.planEval == nil (even if planReviewErr == "") also triggers re-evaluation.
+	m.planEval = nil
+	m.planReviewErr = ""
+	_, cmd = m.Update(keyMsg("r"))
+	drainCmd(m, cmd)
+	if m.planEval == nil || m.planReviewErr != "" {
+		t.Fatalf("expected 'r' with planEval==nil to re-evaluate plan, got eval=%+v err=%q", m.planEval, m.planReviewErr)
+	}
+}
+
+func TestModelPlanReviewReopenPlannerPreservesContextAndPrefillsRepairGoal(t *testing.T) {
+	repo := t.TempDir()
+	customRel := "custom/my.star"
+	customAbs := filepath.Join(repo, filepath.FromSlash(customRel))
+	if err := os.MkdirAll(filepath.Dir(customAbs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(customAbs, []byte("def plan(root):\n    return root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-17-adr-a", Path: "docs/adr/2026-12-17-adr-a.md", Title: "ADR A", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+		{Id: "2026-12-18-adr-b", Path: "docs/adr/2026-12-18-adr-b.md", Title: "ADR B", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-18"},
+	}
+	longErr := "starlark eval my.star: plan(root) failed:\r\n\tmy.star:534:26: keyword argument may not follow *args\n" +
+		strings.Repeat("detail_frame_context ", 25)
+	fc.evalErr = status.Error(codes.InvalidArgument, longErr)
+
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Seed prior planning context (spec path + selected ADRs) while cfg.PlanPath remains "plan.star".
+	m.lastPlanSpecPath = "docs/cart/2026-12-18-feature-spec.md"
+	m.lastPlanSelectedADRs = []string{"2026-12-17-adr-a", "2026-12-18-adr-b"}
+
+	// Evaluate custom/my.star -> ModalPlanReview error state.
+	drainCmd(m, evalPlanFileCmd(fc, repo, customRel))
+	if m.modal != ModalPlanReview || m.planReviewErr == "" {
+		t.Fatalf("expected ModalPlanReview error state, got modal=%v err=%q", m.modal, m.planReviewErr)
+	}
+
+	// Press 'p' -> opens ModalPlan preserving custom/my.star, spec path, ADRs, and pre-filled single-line repair goal.
+	_, cmd := m.Update(keyMsg("p"))
+	drainCmd(m, cmd)
+
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan after pressing 'p', got %v", m.modal)
+	}
+	if got := m.planPathInput.Value(); got != customRel {
+		t.Fatalf("expected planPathInput preserved as %q, got %q", customRel, got)
+	}
+	if got := m.specPathInput.Value(); got != "docs/cart/2026-12-18-feature-spec.md" {
+		t.Fatalf("expected specPathInput preserved, got %q", got)
+	}
+	if sel := m.selectedADRList(); len(sel) != 2 || sel[0] != "2026-12-17-adr-a" || sel[1] != "2026-12-18-adr-b" {
+		t.Fatalf("expected selected ADRs preserved, got %+v", sel)
+	}
+
+	goal := m.textInput.Value()
+	wantPrefix := "Fix evaluation error in " + customRel + ": "
+	if !strings.HasPrefix(goal, wantPrefix) {
+		t.Fatalf("expected repair goal prefixed with %q, got %q", wantPrefix, goal)
+	}
+	if strings.ContainsAny(goal, "\n\r\t") {
+		t.Fatalf("expected single-line sanitized repair goal without newlines/tabs, got %q", goal)
+	}
+	if !strings.HasSuffix(goal, "...") {
+		t.Fatalf("expected long repair goal capped with '...' suffix, got %q", goal)
+	}
+	errPart := strings.TrimPrefix(goal, wantPrefix)
+	if len([]rune(errPart)) > maxRepairGoalErrRunes {
+		t.Fatalf("expected compact error portion <= %d runes, got %d: %q", maxRepairGoalErrRunes, len([]rune(errPart)), errPart)
+	}
+	if !strings.Contains(errPart, "my.star:534:26: keyword argument may not follow *args") {
+		t.Fatalf("expected repair goal to retain file:line and cause, got %q", errPart)
+	}
+	if pos := m.textInput.Position(); pos != len([]rune(goal)) {
+		t.Fatalf("expected cursor at end of repair goal (%d), got %d", len([]rune(goal)), pos)
+	}
+
+	// Launching planner forwards the repair goal, custom plan path, spec path, and ADRs.
+	fc.evalErr = nil
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	req := fc.startPTYCalls[0]
+	if req.GetKind() != cartv1.PTYKind_PTY_KIND_PLANNING ||
+		req.GetPrompt() != goal ||
+		req.GetPlanPath() != customRel ||
+		req.GetSpecPath() != "docs/cart/2026-12-18-feature-spec.md" ||
+		len(req.GetAdrIds()) != 2 {
+		t.Fatalf("unexpected repair PLANNING StartPTY request: %+v", req)
+	}
+
+	// Now in valid ModalPlanReview (m.planReviewErr == "") with a distinct custom review path:
+	// pressing 'p' keeps m.textInput empty while still preserving m.planReviewPath.
+	m.cfg.PlanPath = "plan.star"
+	m.planReviewPath = "other/valid.star"
+	_, cmd = m.Update(keyMsg("p"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan from valid review, got %v", m.modal)
+	}
+	if m.textInput.Value() != "" {
+		t.Fatalf("expected empty textInput when reopening planner from valid review, got %q", m.textInput.Value())
+	}
+	if m.planPathInput.Value() != "other/valid.star" {
+		t.Fatalf("expected planPathInput preserved as 'other/valid.star' on valid review, got %q", m.planPathInput.Value())
+	}
+
+	// Empty m.planReviewPath falls back to m.cfg.PlanPath in planPathInput and repair goal.
+	m.modal = ModalPlanReview
+	m.planReviewPath = ""
+	m.planReviewErr = "starlark eval plan.star: unexpected EOF"
+	_, cmd = m.Update(keyMsg("p"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan || m.planPathInput.Value() != "plan.star" {
+		t.Fatalf("expected empty planReviewPath fallback to cfg.PlanPath 'plan.star', modal=%v path=%q", m.modal, m.planPathInput.Value())
+	}
+	if !strings.HasPrefix(m.textInput.Value(), "Fix evaluation error in plan.star: ") {
+		t.Fatalf("expected repair goal using fallback plan path, got %q", m.textInput.Value())
+	}
+
+	// Remote mode continues blocking 'p' and 'e' in ModalPlanReview error state.
+	mRemote := NewModel(fc, Config{RepoDir: "/remote/repo", PlanPath: "plan.star", IsRemote: true})
+	mRemote.exec = &fakeExecFactory{}
+	drainCmd(mRemote, mRemote.Init())
+	_, _ = mRemote.Update(tea.WindowSizeMsg{Width: 60, Height: 12})
+	mRemote.modal = ModalPlanReview
+	mRemote.planReviewPath = customRel
+	mRemote.planReviewErr = "starlark eval my.star: syntax error"
+
+	_, _ = mRemote.Update(keyMsg("p"))
+	if mRemote.modal != ModalPlanReview || !mRemote.statusErr || !strings.Contains(strings.ToLower(mRemote.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for 'p' in ModalPlanReview error state, modal=%v err=%v msg=%q",
+			mRemote.modal, mRemote.statusErr, mRemote.statusMsg)
+	}
+	vRemote := mRemote.View()
+	if gotLines := len(strings.Split(vRemote, "\n")); gotLines > 12 {
+		t.Fatalf("expected remote ModalPlanReview error with status banner within 12 rows, got %d:\n%s", gotLines, vRemote)
+	}
+	mRemote.setStatus("", false)
+	_, _ = mRemote.Update(keyMsg("e"))
+	if mRemote.modal != ModalPlanReview || !mRemote.statusErr || !strings.Contains(strings.ToLower(mRemote.statusMsg), "remote") {
+		t.Fatalf("expected remote guard for 'e' in ModalPlanReview error state, modal=%v err=%v msg=%q",
+			mRemote.modal, mRemote.statusErr, mRemote.statusMsg)
 	}
 }

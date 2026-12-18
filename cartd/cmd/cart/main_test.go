@@ -15,6 +15,8 @@ import (
 
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func initTestGitRepo(t *testing.T) string {
@@ -272,6 +274,7 @@ type fakeCartClient struct {
 	validateADRsResp  *cartv1.ValidateADRsResponse
 	validateADRsErr   error
 
+	evalReqs          []*cartv1.EvalPlanRequest
 	preflightReqs     []*cartv1.PreflightPlanRequest
 	startReqs         []*cartv1.ApproveAndStartRunRequest
 	doctorReqs        []*cartv1.DoctorRequest
@@ -282,7 +285,8 @@ type fakeCartClient struct {
 	validateADRsReqs  []*cartv1.ValidateADRsRequest
 }
 
-func (f *fakeCartClient) EvalPlan(_ context.Context, _ *cartv1.EvalPlanRequest, _ ...grpc.CallOption) (*cartv1.EvalPlanResponse, error) {
+func (f *fakeCartClient) EvalPlan(_ context.Context, req *cartv1.EvalPlanRequest, _ ...grpc.CallOption) (*cartv1.EvalPlanResponse, error) {
+	f.evalReqs = append(f.evalReqs, req)
 	if f.evalErr != nil {
 		return nil, f.evalErr
 	}
@@ -1217,4 +1221,284 @@ func TestStartPTYWiring_AnalyzePlanAndADRPropose(t *testing.T) {
 			t.Errorf("expected 0 Doctor calls when --harness shell specified, got %d", len(client.doctorReqs))
 		}
 	})
+}
+
+func TestUnwrapRPCError(t *testing.T) {
+	if got := unwrapRPCError(nil); got != "" {
+		t.Fatalf("unwrapRPCError(nil) = %q, want empty", got)
+	}
+
+	grpcErr := status.Error(codes.InvalidArgument, "starlark eval plan.star: plan.star:534:26: keyword argument may not follow *args")
+	if got := unwrapRPCError(grpcErr); got != "starlark eval plan.star: plan.star:534:26: keyword argument may not follow *args" {
+		t.Errorf("unwrapRPCError(InvalidArgument) = %q", got)
+	}
+	if strings.Contains(unwrapRPCError(grpcErr), "rpc error: code =") {
+		t.Errorf("unwrapRPCError did not strip gRPC prefix: %q", unwrapRPCError(grpcErr))
+	}
+
+	blankMsgErr := status.Error(codes.Internal, "   ")
+	if got := unwrapRPCError(blankMsgErr); got != blankMsgErr.Error() {
+		t.Errorf("unwrapRPCError(blank message) = %q, want %q", got, blankMsgErr.Error())
+	}
+
+	plainErr := errors.New("plain failure")
+	if got := unwrapRPCError(plainErr); got != "plain failure" {
+		t.Errorf("unwrapRPCError(plainErr) = %q, want %q", got, "plain failure")
+	}
+}
+
+func TestRunCmdEval_UnwrapsGRPCErrorAndPrintsPreview(t *testing.T) {
+	planPath, src := writeTempPlanFile(t)
+
+	t.Run("valid plan prints preview", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph:   &cartv1.GraphIR{Digest: "sha256:abc"},
+				Preview: "Graph digest: sha256:abc\n",
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdEval(context.Background(), client, []string{planPath}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if stdout.String() != "Graph digest: sha256:abc\n" {
+			t.Errorf("stdout = %q, want preview", stdout.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected empty stderr, got %q", stderr.String())
+		}
+		if len(client.evalReqs) != 1 || client.evalReqs[0].GetFilename() != "plan.star" || !bytes.Equal(client.evalReqs[0].GetSource(), src) {
+			t.Errorf("unexpected EvalPlanRequest: %+v", client.evalReqs)
+		}
+	})
+
+	t.Run("gRPC InvalidArgument error is unwrapped cleanly", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalErr: status.Error(codes.InvalidArgument, "starlark eval plan.star: plan.star:10:5: keyword argument may not follow *args"),
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdEval(context.Background(), client, []string{planPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout, got %q", stdout.String())
+		}
+		want := "error: eval failed: starlark eval plan.star: plan.star:10:5: keyword argument may not follow *args\n"
+		if stderr.String() != want {
+			t.Errorf("stderr = %q, want %q", stderr.String(), want)
+		}
+		if strings.Contains(stderr.String(), "rpc error: code =") {
+			t.Errorf("stderr should not contain raw gRPC prefix: %q", stderr.String())
+		}
+	})
+
+	t.Run("missing file returns 1 without RPC", func(t *testing.T) {
+		client := &fakeCartClient{}
+		var stdout, stderr bytes.Buffer
+		code := runCmdEval(context.Background(), client, []string{filepath.Join(t.TempDir(), "nope.star")}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "read plan:") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+		if len(client.evalReqs) != 0 {
+			t.Errorf("expected 0 EvalPlan calls, got %d", len(client.evalReqs))
+		}
+	})
+}
+
+func TestPostPlanEvalCheck_ValidPlan(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+
+	t.Run("relative plan path", func(t *testing.T) {
+		repoDir := t.TempDir()
+		relPlan := filepath.Join("plans", "custom.star")
+		absPlan := filepath.Join(repoDir, relPlan)
+		if err := os.MkdirAll(filepath.Dir(absPlan), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		src := []byte("def plan(root):\n    return root\n")
+		if err := os.WriteFile(absPlan, src, 0o644); err != nil {
+			t.Fatalf("write plan: %v", err)
+		}
+
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:1234abcd",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "root"},
+						{Id: "step-1"},
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := postPlanEvalCheck(context.Background(), client, repoDir, relPlan, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected empty stderr, got %q", stderr.String())
+		}
+		for _, want := range []string{"sha256:1234abcd", "2", "cart run --approve " + relPlan} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Errorf("stdout missing %q; got:\n%s", want, stdout.String())
+			}
+		}
+		if len(client.evalReqs) != 1 || client.evalReqs[0].GetFilename() != "custom.star" || !bytes.Equal(client.evalReqs[0].GetSource(), src) {
+			t.Errorf("unexpected EvalPlanRequest: %+v", client.evalReqs)
+		}
+	})
+
+	t.Run("blank plan path defaults to plan.star", func(t *testing.T) {
+		repoDir := t.TempDir()
+		src := []byte("def plan(root):\n    return root\n")
+		if err := os.WriteFile(filepath.Join(repoDir, "plan.star"), src, 0o644); err != nil {
+			t.Fatalf("write plan: %v", err)
+		}
+
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:defaultdigest",
+					Nodes:  []*cartv1.NodeSpec{{Id: "root"}},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := postPlanEvalCheck(context.Background(), client, repoDir, "   ", &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		for _, want := range []string{"sha256:defaultdigest", "1", "cart run --approve plan.star"} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Errorf("stdout missing %q; got:\n%s", want, stdout.String())
+			}
+		}
+		if len(client.evalReqs) != 1 || client.evalReqs[0].GetFilename() != "plan.star" {
+			t.Errorf("unexpected EvalPlanRequest: %+v", client.evalReqs)
+		}
+	})
+
+	t.Run("absolute plan path used as-is", func(t *testing.T) {
+		repoDir := t.TempDir()
+		absPlan, src := writeTempPlanFile(t)
+
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:absdigest",
+					Nodes:  []*cartv1.NodeSpec{{Id: "root"}, {Id: "n1"}, {Id: "n2"}},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := postPlanEvalCheck(context.Background(), client, repoDir, absPlan, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		for _, want := range []string{"sha256:absdigest", "3", "cart run --approve " + absPlan} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Errorf("stdout missing %q; got:\n%s", want, stdout.String())
+			}
+		}
+		if len(client.evalReqs) != 1 || client.evalReqs[0].GetFilename() != filepath.Base(absPlan) || !bytes.Equal(client.evalReqs[0].GetSource(), src) {
+			t.Errorf("unexpected EvalPlanRequest: %+v", client.evalReqs)
+		}
+	})
+}
+
+func TestPostPlanEvalCheck_MissingOrUnreadableFile(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+	client := &fakeCartClient{}
+
+	var stdout, stderr bytes.Buffer
+	code := postPlanEvalCheck(context.Background(), client, repoDir, "plan.star", &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected empty stdout, got %q", stdout.String())
+	}
+	for _, want := range []string{"plan evaluation failed:", "cart plan", "cart eval plan.star"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("stderr missing %q; got:\n%s", want, stderr.String())
+		}
+	}
+	if len(client.evalReqs) != 0 {
+		t.Errorf("expected 0 EvalPlan calls for missing file, got %d", len(client.evalReqs))
+	}
+
+	// Directory instead of file is unreadable.
+	dirAsPlan := filepath.Join(repoDir, "adir")
+	if err := os.MkdirAll(dirAsPlan, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = postPlanEvalCheck(context.Background(), client, repoDir, "adir", &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code for directory = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "plan evaluation failed:") {
+		t.Errorf("unexpected stderr for directory: %q", stderr.String())
+	}
+	if len(client.evalReqs) != 0 {
+		t.Errorf("expected 0 EvalPlan calls for directory, got %d", len(client.evalReqs))
+	}
+}
+
+func TestPostPlanEvalCheck_InvalidPlanUnwrapsGRPCError(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "plan.star"), []byte("bad("), 0o644); err != nil {
+		t.Fatalf("write plan: %v", err)
+	}
+
+	client := &fakeCartClient{
+		evalErr: status.Error(codes.InvalidArgument, "starlark eval plan.star: plan.star:534:26: keyword argument may not follow *args"),
+	}
+	var stdout, stderr bytes.Buffer
+	code := postPlanEvalCheck(context.Background(), client, repoDir, "plan.star", &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected empty stdout, got %q", stdout.String())
+	}
+	got := stderr.String()
+	for _, want := range []string{
+		"plan evaluation failed:\nstarlark eval plan.star: plan.star:534:26: keyword argument may not follow *args\n",
+		"Fix plan.star and verify with 'cart eval plan.star', or re-run 'cart plan'.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stderr missing %q; got:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "rpc error: code =") {
+		t.Errorf("stderr should not contain raw gRPC error prefix; got:\n%s", got)
+	}
+}
+
+func TestPostPlanEvalCheck_SkipsWhenCartRemoteSet(t *testing.T) {
+	t.Setenv("CART_REMOTE", "127.0.0.1:9443")
+	client := &fakeCartClient{
+		evalErr: status.Error(codes.InvalidArgument, "should not be called"),
+	}
+	var stdout, stderr bytes.Buffer
+	code := postPlanEvalCheck(context.Background(), client, t.TempDir(), "nonexistent.star", &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 when CART_REMOTE is set", code)
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Errorf("expected empty stdout/stderr when skipped, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if len(client.evalReqs) != 0 {
+		t.Errorf("expected 0 EvalPlan calls when CART_REMOTE is set, got %d", len(client.evalReqs))
+	}
 }

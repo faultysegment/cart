@@ -116,14 +116,33 @@ func BuildPlannerPromptWithSpecAndADRs(planPath string, userGoal string, specPat
 	b.WriteString("- File MUST define `def plan(root):` and return the final snapshot.\n")
 	b.WriteString("- Available builtins:\n")
 	b.WriteString("  - `node(id, base, goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)`\n")
-	b.WriteString("  - `join(snapA, snapB, ..., id=...)` (branches since LCA MUST have disjoint `allow_write` globs)\n")
+	b.WriteString("  - `join(snapA, snapB, ..., id=...)` or `join([snapA, snapB, ...], id=...)` (prefer passing a list variable `join(branches, id=...)` when joining dynamically built branches; branches since LCA MUST have disjoint `allow_write` globs)\n")
 	b.WriteString("  - `merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)`\n")
 	b.WriteString("  - `gate(id, base, prompt, inspect=[...])` (pauses for explicit human review/approval)\n")
 	b.WriteString("  - Oracles: `cmd(\"...\")` (non-hermetic by default), `hermetic(oracle, env_vars=[...], toolchain=[...])`, `all_of(o1, o2, ...)`\n")
+	b.WriteString("- Starlark call syntax: Starlark forbids keyword arguments after `*args` (never write `fn(*items, id=...)`; pass a list to `join(branches, id=...)` or put keyword arguments before `*args`).\n")
 	b.WriteString("- ADRs (`adrs=[...]` on `node(...)` and `merge(...)`): all `Implemented` ADRs are automatically included for every node; use `adrs=[...]` only to attach related `Approved` ADRs (canonical IDs or `docs/adr/<id>.md` paths) to relevant nodes (`Proposed` ADRs cannot be referenced until human-approved).\n")
 	fmt.Fprintf(&b, "- Configured executors: %s\n", harnessList)
-	fmt.Fprintf(&b, "- Write the resulting plan to `%s`. When done, tell the user they can exit to review and run it in `cart tui`.\n", target)
+	evalCmd := "cart eval " + shellQuotePath(target)
+	fmt.Fprintf(&b, "- Mandatory self-validation before finishing: write the resulting plan to `%s`, run `%s` and inspect its output. If `cart eval` reports any syntax, evaluation, or graph errors, fix `%s` and re-run `%s` until it succeeds with exit code 0. Only after `%s` passes, tell the user they can exit to review and run it in `cart tui` (or `cart run`).\n", target, evalCmd, target, evalCmd, evalCmd)
 	return b.String()
+}
+
+func shellQuotePath(p string) string {
+	if p == "" {
+		return "''"
+	}
+	for _, r := range p {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case strings.ContainsRune("_./:-+@", r):
+		default:
+			return "'" + strings.ReplaceAll(p, "'", "'\"'\"'") + "'"
+		}
+	}
+	return p
 }
 
 // BuildADRProposePrompt constructs a deterministic initial prompt for interactive

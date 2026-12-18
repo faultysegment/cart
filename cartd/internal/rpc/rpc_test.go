@@ -2141,3 +2141,310 @@ func TestStartPTYADRProposeAndADRIdsInjection(t *testing.T) {
 		}
 	}
 }
+
+func TestAugmentPlanningEnv(t *testing.T) {
+	sep := string(os.PathListSeparator)
+
+	lookupAll := func(env []string, key string) []string {
+		prefix := key + "="
+		var vals []string
+		for _, kv := range env {
+			if strings.HasPrefix(kv, prefix) {
+				vals = append(vals, strings.TrimPrefix(kv, prefix))
+			}
+		}
+		return vals
+	}
+
+	t.Run("sets CART_SOCKET and prepends siblingDir without mutating baseEnv", func(t *testing.T) {
+		base := []string{"HOME=/tmp/home", "PATH=/usr/bin" + sep + "/bin"}
+		baseCopy := append([]string(nil), base...)
+
+		got := augmentPlanningEnv(base, "/run/cart/cartd.sock", "/opt/cart/bin")
+
+		for i := range base {
+			if base[i] != baseCopy[i] {
+				t.Fatalf("baseEnv mutated at %d: got %q, want %q", i, base[i], baseCopy[i])
+			}
+		}
+		if vals := lookupAll(got, "CART_SOCKET"); len(vals) != 1 || vals[0] != "/run/cart/cartd.sock" {
+			t.Fatalf("CART_SOCKET = %v, want [/run/cart/cartd.sock]", vals)
+		}
+		wantPath := "/opt/cart/bin" + sep + "/usr/bin" + sep + "/bin"
+		if vals := lookupAll(got, "PATH"); len(vals) != 1 || vals[0] != wantPath {
+			t.Fatalf("PATH = %v, want [%s]", vals, wantPath)
+		}
+		if vals := lookupAll(got, "HOME"); len(vals) != 1 || vals[0] != "/tmp/home" {
+			t.Fatalf("HOME = %v, want [/tmp/home]", vals)
+		}
+	})
+
+	t.Run("empty socketPath never injects CART_SOCKET", func(t *testing.T) {
+		base := []string{"HOME=/tmp/home", "PATH=/usr/bin"}
+		got := augmentPlanningEnv(base, "", "/opt/cart/bin")
+
+		if vals := lookupAll(got, "CART_SOCKET"); len(vals) != 0 {
+			t.Fatalf("expected no CART_SOCKET when socketPath is empty, got %v", vals)
+		}
+		wantPath := "/opt/cart/bin" + sep + "/usr/bin"
+		if vals := lookupAll(got, "PATH"); len(vals) != 1 || vals[0] != wantPath {
+			t.Fatalf("PATH = %v, want [%s]", vals, wantPath)
+		}
+	})
+
+	t.Run("missing PATH adds PATH with no trailing separator", func(t *testing.T) {
+		base := []string{"HOME=/tmp/home"}
+		got := augmentPlanningEnv(base, "/tmp/cart.sock", "/opt/cart/bin")
+
+		if vals := lookupAll(got, "PATH"); len(vals) != 1 || vals[0] != "/opt/cart/bin" {
+			t.Fatalf("PATH = %v, want [/opt/cart/bin]", vals)
+		}
+		if vals := lookupAll(got, "CART_SOCKET"); len(vals) != 1 || vals[0] != "/tmp/cart.sock" {
+			t.Fatalf("CART_SOCKET = %v, want [/tmp/cart.sock]", vals)
+		}
+	})
+
+	t.Run("empty PATH value gets siblingDir with no trailing separator", func(t *testing.T) {
+		base := []string{"PATH="}
+		got := augmentPlanningEnv(base, "", "/opt/cart/bin")
+
+		if vals := lookupAll(got, "PATH"); len(vals) != 1 || vals[0] != "/opt/cart/bin" {
+			t.Fatalf("PATH = %v, want [/opt/cart/bin]", vals)
+		}
+	})
+
+	t.Run("duplicate first PATH prefix is not duplicated", func(t *testing.T) {
+		existing := "/opt/cart/bin" + sep + "/usr/bin"
+		got := augmentPlanningEnv([]string{"PATH=" + existing}, "", "/opt/cart/bin")
+		if vals := lookupAll(got, "PATH"); len(vals) != 1 || vals[0] != existing {
+			t.Fatalf("PATH = %v, want [%s]", vals, existing)
+		}
+
+		gotSingle := augmentPlanningEnv([]string{"PATH=/opt/cart/bin"}, "", "/opt/cart/bin")
+		if vals := lookupAll(gotSingle, "PATH"); len(vals) != 1 || vals[0] != "/opt/cart/bin" {
+			t.Fatalf("PATH = %v, want [/opt/cart/bin]", vals)
+		}
+
+		// Similar directory name prefix must still prepend siblingDir.
+		similar := "/opt/cart/bin2" + sep + "/usr/bin"
+		gotSimilar := augmentPlanningEnv([]string{"PATH=" + similar}, "", "/opt/cart/bin")
+		wantSimilar := "/opt/cart/bin" + sep + similar
+		if vals := lookupAll(gotSimilar, "PATH"); len(vals) != 1 || vals[0] != wantSimilar {
+			t.Fatalf("PATH = %v, want [%s]", vals, wantSimilar)
+		}
+	})
+
+	t.Run("replaces existing CART_SOCKET without duplicates", func(t *testing.T) {
+		base := []string{"CART_SOCKET=/old1.sock", "HOME=/tmp/home", "CART_SOCKET=/old2.sock"}
+		got := augmentPlanningEnv(base, "/new.sock", "")
+
+		if vals := lookupAll(got, "CART_SOCKET"); len(vals) != 1 || vals[0] != "/new.sock" {
+			t.Fatalf("CART_SOCKET = %v, want [/new.sock]", vals)
+		}
+	})
+}
+
+func TestActiveUnixSocketPathLifecycleAndFallback(t *testing.T) {
+	// Nil config with no active listener returns empty string.
+	bare := NewServer(Deps{})
+	if got := bare.activeUnixSocketPath(); got != "" {
+		t.Fatalf("bare.activeUnixSocketPath() = %q, want empty", got)
+	}
+
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	cfgSock := srv.deps.Config.SocketPath
+	if cfgSock == "" {
+		t.Fatal("expected non-empty default test config SocketPath")
+	}
+	if got := srv.activeUnixSocketPath(); got != cfgSock {
+		t.Fatalf("activeUnixSocketPath() before ServeUnix = %q, want fallback %q", got, cfgSock)
+	}
+
+	activeSock := filepath.Join(t.TempDir(), "active-cartd.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.ServeUnix(ctx, activeSock)
+	}()
+	waitForUnixSocket(t, activeSock)
+
+	// Concurrent reads while active must see activeSock and be race-free.
+	doneReads := make(chan struct{})
+	go func() {
+		defer close(doneReads)
+		for i := 0; i < 50; i++ {
+			_ = srv.activeUnixSocketPath()
+		}
+	}()
+	if got := srv.activeUnixSocketPath(); got != activeSock {
+		t.Fatalf("activeUnixSocketPath() while serving = %q, want %q", got, activeSock)
+	}
+	<-doneReads
+
+	// After ServeUnix exits, unixSocketPath must be cleared and fall back to Config.SocketPath.
+	cancel()
+	select {
+	case <-serveDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ServeUnix to exit")
+	}
+	if got := srv.activeUnixSocketPath(); got != cfgSock {
+		t.Fatalf("activeUnixSocketPath() after ServeUnix exit = %q, want fallback %q", got, cfgSock)
+	}
+}
+
+func TestSiblingCartDirResolution(t *testing.T) {
+	t.Run("regular executable sibling cart resolves directory", func(t *testing.T) {
+		dir := t.TempDir()
+		cartBin := filepath.Join(dir, "cart")
+		if err := os.WriteFile(cartBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got := siblingCartDirForExecutable(filepath.Join(dir, "cartd"))
+		if got != dir {
+			t.Fatalf("siblingCartDirForExecutable() = %q, want %q", got, dir)
+		}
+	})
+
+	t.Run("missing sibling cart returns empty", func(t *testing.T) {
+		dir := t.TempDir()
+		if got := siblingCartDirForExecutable(filepath.Join(dir, "cartd")); got != "" {
+			t.Fatalf("siblingCartDirForExecutable() = %q, want empty", got)
+		}
+	})
+
+	t.Run("non-executable sibling cart file returns empty", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "cart"), []byte("not executable"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := siblingCartDirForExecutable(filepath.Join(dir, "cartd")); got != "" {
+			t.Fatalf("siblingCartDirForExecutable() = %q, want empty", got)
+		}
+	})
+
+	t.Run("directory named cart returns empty", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "cart"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := siblingCartDirForExecutable(filepath.Join(dir, "cartd")); got != "" {
+			t.Fatalf("siblingCartDirForExecutable() = %q, want empty", got)
+		}
+	})
+}
+
+func TestStartPTYPlanningEnvIsolationAndSocketInjection(t *testing.T) {
+	t.Setenv("CART_SOCKET", "/stale/host/cartd.sock")
+	t.Setenv("CART_BEARER_TOKEN", "secret-bearer-token-xyz")
+	t.Setenv("CART_REMOTE", "127.0.0.1:9443")
+	t.Setenv("CART_TLS_CA", "/etc/cart/ca.pem")
+	t.Setenv("CART_MOCK_PLAN_CMD", `printf 'SOCK=[%s]\nPATH=[%s]\nBEARER=[%s]\nREMOTE=[%s]\nTLS_CA=[%s]\n' "$CART_SOCKET" "$PATH" "$CART_BEARER_TOKEN" "$CART_REMOTE" "$CART_TLS_CA"`)
+	t.Setenv("SHELL", "/bin/sh")
+
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	siblingDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siblingDir, "cart"), []byte("#!/bin/sh\necho sibling-cart-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.executablePath = func() (string, error) {
+		return filepath.Join(siblingDir, "cartd"), nil
+	}
+
+	sockPath := filepath.Join(t.TempDir(), "planning-env.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	repo := t.TempDir()
+	sep := string(os.PathListSeparator)
+
+	// 1) PTY_KIND_PLANNING receives active CART_SOCKET (not stale host env) and sibling PATH prefix while scrubbing secrets.
+	planResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_PLANNING,
+		Harness: "mock",
+		RepoDir: repo,
+		Rows:    24,
+		Cols:    200,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(PLANNING): %v", err)
+	}
+	planOut := readPTYOutput(t, ctx, client, planResp.GetSessionId())
+	for _, want := range []string{
+		"SOCK=[" + sockPath + "]",
+		"PATH=[" + siblingDir + sep,
+		"BEARER=[]",
+		"REMOTE=[]",
+		"TLS_CA=[]",
+	} {
+		if !strings.Contains(planOut, want) {
+			t.Fatalf("PTY_KIND_PLANNING output missing %q:\n%s", want, planOut)
+		}
+	}
+	for _, forbidden := range []string{"/stale/host/cartd.sock", "secret-bearer-token-xyz", "127.0.0.1:9443", "/etc/cart/ca.pem"} {
+		if strings.Contains(planOut, forbidden) {
+			t.Fatalf("PTY_KIND_PLANNING leaked %q:\n%s", forbidden, planOut)
+		}
+	}
+
+	// 2) PTY_KIND_ANALYSIS must NOT receive CART_SOCKET or sibling PATH injection, and must scrub secrets.
+	analysisResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		Harness: "mock",
+		RepoDir: repo,
+		Rows:    24,
+		Cols:    200,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(ANALYSIS): %v", err)
+	}
+	analysisOut := readPTYOutput(t, ctx, client, analysisResp.GetSessionId())
+	for _, want := range []string{
+		"SOCK=[]",
+		"BEARER=[]",
+		"REMOTE=[]",
+		"TLS_CA=[]",
+	} {
+		if !strings.Contains(analysisOut, want) {
+			t.Fatalf("PTY_KIND_ANALYSIS output missing %q:\n%s", want, analysisOut)
+		}
+	}
+	for _, forbidden := range []string{sockPath, "/stale/host/cartd.sock", siblingDir, "secret-bearer-token-xyz", "127.0.0.1:9443", "/etc/cart/ca.pem"} {
+		if strings.Contains(analysisOut, forbidden) {
+			t.Fatalf("PTY_KIND_ANALYSIS unexpectedly contained %q:\n%s", forbidden, analysisOut)
+		}
+	}
+
+	// 3) PTY_KIND_ADR_PROPOSE must NOT receive CART_SOCKET or sibling PATH injection.
+	adrResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+		Harness: "mock",
+		RepoDir: repo,
+		Rows:    24,
+		Cols:    200,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(ADR_PROPOSE): %v", err)
+	}
+	adrOut := readPTYOutput(t, ctx, client, adrResp.GetSessionId())
+	if !strings.Contains(adrOut, "SOCK=[]") {
+		t.Fatalf("PTY_KIND_ADR_PROPOSE expected empty CART_SOCKET, got:\n%s", adrOut)
+	}
+	for _, forbidden := range []string{sockPath, "/stale/host/cartd.sock", siblingDir, "secret-bearer-token-xyz", "127.0.0.1:9443", "/etc/cart/ca.pem"} {
+		if strings.Contains(adrOut, forbidden) {
+			t.Fatalf("PTY_KIND_ADR_PROPOSE unexpectedly contained %q:\n%s", forbidden, adrOut)
+		}
+	}
+}

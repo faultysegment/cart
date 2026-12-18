@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
@@ -137,6 +138,9 @@ func (m *Model) View() string {
 	lay := computeLayout(m.width, m.height)
 
 	if m.modal != ModalNone {
+		if m.height > 0 && m.height < lay.h {
+			lay.h = m.height
+		}
 		return m.renderModal(lay)
 	}
 
@@ -514,9 +518,62 @@ func (m *Model) renderModal(lay uiLayout) string {
 	case ModalPlanReview:
 		b.WriteString(styleTitle.Render(truncate("Plan Review: "+m.planReviewPath, innerW)) + "\n")
 		if m.planReviewErr != "" {
-			b.WriteString("\n" + styleStatusErr.Render("Evaluation failed:\n"+m.planReviewErr) + "\n\n")
-			m.appendModalError(&b, innerW)
-			b.WriteString(styleMuted.Render("p: Re-open Planner  •  e: Edit in $EDITOR  •  Esc: close"))
+			footer := "r: Re-evaluate  •  p: Re-open Planner  •  e: Edit in $EDITOR  •  Esc: close"
+			wrapW := modalW - 4
+			if wrapW < innerW {
+				wrapW = innerW
+			}
+			footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(footer))
+			hasErr := m.statusMsg != "" && m.statusErr
+			errLines := 0
+			if hasErr {
+				errLines = 2
+			}
+			// Check whether airy double-newline gaps fit; fall back to compact single-newline gaps on short terminals.
+			tight := lay.h-(8+errLines+footerLines) < 3
+			gap := "\n\n"
+			baseOverhead := 8 // 4(chrome) + 2(title+gap) + 1(heading) + 1(body gap)
+			if tight {
+				gap = "\n"
+				baseOverhead = 6 // 4(chrome) + 1(title) + 1(heading)
+				if hasErr {
+					errLines = 1
+				}
+			}
+
+			availErrLines := lay.h - (baseOverhead + errLines + footerLines)
+			if availErrLines < 1 {
+				availErrLines = 1
+			}
+
+			wrappedLines := wrapText(strings.TrimRight(m.planReviewErr, "\r\n"), innerW)
+			rendered := make([]string, 0, availErrLines)
+			if len(wrappedLines) > availErrLines {
+				if availErrLines >= 2 {
+					showCount := availErrLines - 1
+					for i := 0; i < showCount; i++ {
+						rendered = append(rendered, styleStatusErr.Render(wrappedLines[i]))
+					}
+					more := fmt.Sprintf("... (+%d more lines)", len(wrappedLines)-showCount)
+					rendered = append(rendered, styleMuted.Render(truncate(more, innerW)))
+				} else {
+					rendered = append(rendered, styleStatusErr.Render(wrappedLines[0]))
+				}
+			} else {
+				for _, line := range wrappedLines {
+					rendered = append(rendered, styleStatusErr.Render(line))
+				}
+			}
+
+			if !tight {
+				b.WriteString("\n")
+			}
+			b.WriteString(styleStatusErr.Render(truncate("Evaluation failed:", innerW)) + "\n")
+			b.WriteString(strings.Join(rendered, "\n") + gap)
+			if hasErr {
+				b.WriteString(styleStatusErr.Render("! "+truncate(sanitizeSingleLine(m.statusMsg), innerW-2)) + gap)
+			}
+			b.WriteString(styleMuted.Render(footer))
 		} else if m.planEval != nil {
 			footer := "Enter: Approve & Run  •  r: Re-check  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
 			if len(m.planPreflight.GetMissingInputs()) > 0 {
@@ -1019,8 +1076,112 @@ func renderInputIssues(issues []*cartv1.InputIssue, bullet string, defaultCap, m
 }
 
 func sanitizeSingleLine(s string) string {
-	r := strings.NewReplacer("\r\n", " | ", "\n", " | ", "\r", " | ")
+	r := strings.NewReplacer("\r\n", " | ", "\n", " | ", "\r", " | ", "\t", " ")
 	return strings.TrimSpace(r.Replace(s))
+}
+
+func wrapText(text string, maxW int) []string {
+	if maxW < 1 {
+		maxW = 1
+	}
+	norm := strings.ReplaceAll(text, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	norm = strings.ReplaceAll(norm, "\t", "  ")
+
+	rawLines := strings.Split(norm, "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, raw := range rawLines {
+		raw = strings.TrimRight(raw, " ")
+		if raw == "" {
+			out = append(out, "")
+			continue
+		}
+		if lipgloss.Width(raw) <= maxW {
+			out = append(out, raw)
+			continue
+		}
+		out = append(out, wrapLine(raw, maxW)...)
+	}
+	return out
+}
+
+func wrapLine(line string, maxW int) []string {
+	runes := []rune(line)
+	var out []string
+	start := 0
+	for start < len(runes) {
+		if start > 0 {
+			for start < len(runes) && unicode.IsSpace(runes[start]) {
+				start++
+			}
+			if start >= len(runes) {
+				break
+			}
+		}
+
+		curW := 0
+		end := start
+		lastSpace := -1
+		seenNonSpace := false
+
+		for end < len(runes) {
+			r := runes[end]
+			rw := 1
+			if r < 0x20 || r >= 0x7f {
+				rw = lipgloss.Width(string(r))
+			}
+			if curW+rw > maxW {
+				break
+			}
+			curW += rw
+			if unicode.IsSpace(r) {
+				if seenNonSpace {
+					lastSpace = end
+				}
+			} else {
+				seenNonSpace = true
+			}
+			end++
+		}
+
+		if end == start {
+			end = start + 1
+		}
+
+		if end >= len(runes) {
+			seg := strings.TrimRightFunc(string(runes[start:]), unicode.IsSpace)
+			if seg != "" || len(out) == 0 {
+				out = append(out, seg)
+			}
+			break
+		}
+
+		if !seenNonSpace {
+			for end < len(runes) && unicode.IsSpace(runes[end]) {
+				end++
+			}
+			start = end
+			continue
+		}
+
+		if unicode.IsSpace(runes[end]) {
+			seg := strings.TrimRightFunc(string(runes[start:end]), unicode.IsSpace)
+			out = append(out, seg)
+			start = end
+			continue
+		}
+
+		if lastSpace > start {
+			seg := strings.TrimRightFunc(string(runes[start:lastSpace]), unicode.IsSpace)
+			out = append(out, seg)
+			start = lastSpace + 1
+			continue
+		}
+
+		out = append(out, string(runes[start:end]))
+		start = end
+	}
+	return out
 }
 
 func truncate(s string, max int) string {
