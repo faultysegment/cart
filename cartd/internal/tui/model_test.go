@@ -360,6 +360,8 @@ func keyMsg(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyRight}
 	case "backspace":
 		return tea.KeyMsg{Type: tea.KeyBackspace}
+	case "space":
+		return tea.KeyMsg{Type: tea.KeySpace}
 	case "ctrl+u":
 		return tea.KeyMsg{Type: tea.KeyCtrlU}
 	default:
@@ -1100,8 +1102,8 @@ func TestModelDirectPlanEmptyAndManualSpecPathAndFieldCycling(t *testing.T) {
 		t.Fatalf("expected direct 'p' to leave specPathInput blank, got %q", m.specPathInput.Value())
 	}
 
-	// Verify 4 Tab-cycled fields: 0 -> 1 -> 2 -> 3 -> 0.
-	for _, want := range []int{1, 2, 3, 0} {
+	// Verify 5 Tab-cycled fields: 0 -> 1 -> 2 -> 3 -> 4 -> 0.
+	for _, want := range []int{1, 2, 3, 4, 0} {
 		_, _ = m.Update(keyMsg("tab"))
 		if m.planFocusField != want {
 			t.Fatalf("expected planFocusField=%d after tab, got %d", want, m.planFocusField)
@@ -1115,7 +1117,7 @@ func TestModelDirectPlanEmptyAndManualSpecPathAndFieldCycling(t *testing.T) {
 		t.Fatalf("expected direct PLANNING call with empty SpecPath, got %+v", fc.startPTYCalls)
 	}
 
-	// Close review modal, open 'p' again, enter manual spec_path on field 1, custom plan_path on field 2, harness on field 3.
+	// Close review modal, open 'p' again, enter manual spec_path on field 1, custom plan_path on field 2, ADRs on field 3, harness on field 4.
 	_, _ = m.Update(keyMsg("esc"))
 	_, _ = m.Update(keyMsg("p"))
 	_, _ = m.Update(keyMsg("tab")) // field 1: specPathInput
@@ -1258,7 +1260,7 @@ func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing
 	m.nowFn = func() time.Time { return time.Date(2026, 12, 16, 14, 30, 0, 0, time.UTC) }
 	drainCmd(m, m.Init())
 
-	// 1) ModalAnalyze: Shift+Tab reverse cycling (0 -> 2 -> 1 -> 0) and blink routing per field.
+	// 1) ModalAnalyze: Shift+Tab reverse cycling (0 -> 3 -> 2 -> 1 -> 0) and blink routing per field.
 	_, _ = m.Update(keyMsg("s"))
 	if m.modal != ModalAnalyze || m.analyzeFocusField != 0 {
 		t.Fatalf("expected ModalAnalyze field 0, got modal=%v field=%d", m.modal, m.analyzeFocusField)
@@ -1267,8 +1269,15 @@ func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing
 		t.Fatal("expected non-nil blink cmd for ModalAnalyze field 0 (textInput)")
 	}
 	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.analyzeFocusField != 3 {
+		t.Fatalf("expected analyzeFocusField=3 after Shift+Tab from 0, got %d", m.analyzeFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd != nil {
+		t.Fatal("expected nil blink cmd on ModalAnalyze ADR picker (field 3)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
 	if m.analyzeFocusField != 2 {
-		t.Fatalf("expected analyzeFocusField=2 after Shift+Tab from 0, got %d", m.analyzeFocusField)
+		t.Fatalf("expected analyzeFocusField=2 after Shift+Tab from 3, got %d", m.analyzeFocusField)
 	}
 	if _, cmd := m.Update(textinput.Blink()); cmd != nil {
 		t.Fatal("expected nil blink cmd on ModalAnalyze harness picker (field 2)")
@@ -1298,7 +1307,7 @@ func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing
 	}
 	_, _ = m.Update(keyMsg("esc"))
 
-	// 2) ModalPlan: Shift+Tab reverse cycling (0 -> 3 -> 2 -> 1 -> 0) and blink routing across all 3 inputs.
+	// 2) ModalPlan: Shift+Tab reverse cycling (0 -> 4 -> 3 -> 2 -> 1 -> 0) and blink routing across all 3 inputs.
 	_, _ = m.Update(keyMsg("p"))
 	if m.modal != ModalPlan || m.planFocusField != 0 {
 		t.Fatalf("expected ModalPlan field 0, got modal=%v field=%d", m.modal, m.planFocusField)
@@ -1307,8 +1316,15 @@ func TestModelAnalyzeAndPlanShiftTabBlinkRoutingAndDirectorySpecError(t *testing
 		t.Fatal("expected non-nil blink cmd for ModalPlan field 0 (textInput)")
 	}
 	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.planFocusField != 4 {
+		t.Fatalf("expected planFocusField=4 after Shift+Tab from 0, got %d", m.planFocusField)
+	}
+	if _, cmd := m.Update(textinput.Blink()); cmd != nil {
+		t.Fatal("expected nil blink cmd on ModalPlan ADR picker (field 4)")
+	}
+	_, _ = m.Update(keyMsg("shift+tab"))
 	if m.planFocusField != 3 {
-		t.Fatalf("expected planFocusField=3 after Shift+Tab from 0, got %d", m.planFocusField)
+		t.Fatalf("expected planFocusField=3 after Shift+Tab from 4, got %d", m.planFocusField)
 	}
 	if _, cmd := m.Update(textinput.Blink()); cmd != nil {
 		t.Fatal("expected nil blink cmd on ModalPlan harness picker (field 3)")
@@ -2222,9 +2238,10 @@ func TestModelSpecReviewAutoCommitPreservesUnrelatedStagedAndIdentity(t *testing
 		t.Fatalf("unexpected committed view:\n%s", v)
 	}
 	_, cmd = m.Update(keyMsg("enter"))
-	if cmd != nil || m.modal != ModalPlan {
-		t.Fatalf("expected synchronous transition to ModalPlan for committed spec, got modal=%v cmdNil=%v", m.modal, cmd == nil)
+	if m.specCommitting || m.modal != ModalPlan {
+		t.Fatalf("expected immediate transition to ModalPlan without committing for committed spec, got modal=%v committing=%v", m.modal, m.specCommitting)
 	}
+	drainCmd(m, cmd)
 	if headAfter := runGitOutput(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
 		t.Fatalf("expected no new commit for already committed spec: before=%s after=%s", headBefore, headAfter)
 	}
@@ -2385,11 +2402,12 @@ func TestModelSpecReviewNonGitIgnoredOutsideAndRemote(t *testing.T) {
 		t.Fatalf("expected Git line omitted in non-Git repo, got:\n%s", v)
 	}
 	_, cmd := m.Update(keyMsg("enter"))
-	if cmd != nil || m.modal != ModalPlan {
-		t.Fatalf("expected synchronous Enter -> ModalPlan in non-Git dir, got modal=%v cmdNil=%v", m.modal, cmd == nil)
+	if m.specCommitting || m.modal != ModalPlan {
+		t.Fatalf("expected immediate Enter -> ModalPlan without committing in non-Git dir, got modal=%v committing=%v", m.modal, m.specCommitting)
 	}
+	drainCmd(m, cmd)
 
-	// 2) Ignored spec and outside-repo spec inside Git repo: show warnings, Enter proceeds synchronously without committing.
+	// 2) Ignored spec and outside-repo spec inside Git repo: show warnings, Enter proceeds without committing.
 	repo := initTestGitRepo(t, true)
 	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored-spec.md\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -2413,9 +2431,10 @@ func TestModelSpecReviewNonGitIgnoredOutsideAndRemote(t *testing.T) {
 		t.Fatalf("expected ignored status warning and Proceed to Plan footer, got:\n%s", v)
 	}
 	_, cmd = mGit.Update(keyMsg("enter"))
-	if cmd != nil || mGit.modal != ModalPlan {
-		t.Fatalf("expected synchronous Enter -> ModalPlan for ignored spec, got modal=%v cmdNil=%v", mGit.modal, cmd == nil)
+	if mGit.specCommitting || mGit.modal != ModalPlan {
+		t.Fatalf("expected immediate Enter -> ModalPlan without committing for ignored spec, got modal=%v committing=%v", mGit.modal, mGit.specCommitting)
 	}
+	drainCmd(mGit, cmd)
 
 	outsideSpec := filepath.Join(t.TempDir(), "external-spec.md")
 	if err := os.WriteFile(outsideSpec, []byte("# External\n"), 0o644); err != nil {
@@ -2430,9 +2449,10 @@ func TestModelSpecReviewNonGitIgnoredOutsideAndRemote(t *testing.T) {
 		t.Fatalf("expected outside-repo status warning and Proceed to Plan footer, got:\n%s", v)
 	}
 	_, cmd = mGit.Update(keyMsg("enter"))
-	if cmd != nil || mGit.modal != ModalPlan {
-		t.Fatalf("expected synchronous Enter -> ModalPlan for outside-repo spec, got modal=%v cmdNil=%v", mGit.modal, cmd == nil)
+	if mGit.specCommitting || mGit.modal != ModalPlan {
+		t.Fatalf("expected immediate Enter -> ModalPlan without committing for outside-repo spec, got modal=%v committing=%v", mGit.modal, mGit.specCommitting)
 	}
+	drainCmd(mGit, cmd)
 	if headAfter := runGitOutput(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
 		t.Fatalf("expected no commit for ignored/outside specs: before=%s after=%s", headBefore, headAfter)
 	}
@@ -3001,18 +3021,25 @@ func TestModelADRProposeFlowAutoPathLockHarnessAndReviewOnExit(t *testing.T) {
 		t.Fatalf("expected collision-free live ADR path 'docs/adr/2026-12-18-use-sqlite-2.md', got %q", got)
 	}
 
-	// Blink routing and Shift+Tab / Tab cycling (0 -> 2 -> 1 -> 0).
+	// Blink routing and Shift+Tab / Tab cycling (0 -> 3 -> 2 -> 1 -> 0).
 	if _, bcmd := m.Update(textinput.Blink()); bcmd == nil {
 		t.Fatal("expected non-nil blink cmd on ModalADRPropose field 0")
 	}
+	_, _ = m.Update(keyMsg("shift+tab"))
+	if m.adrProposeFocusField != 3 {
+		t.Fatalf("expected adrProposeFocusField=3 after Shift+Tab, got %d", m.adrProposeFocusField)
+	}
+	if _, bcmd := m.Update(textinput.Blink()); bcmd != nil {
+		t.Fatal("expected nil blink cmd on ModalADRPropose harness selector (field 3)")
+	}
+	_, _ = m.Update(keyMsg("right")) // agy -> claude
 	_, _ = m.Update(keyMsg("shift+tab"))
 	if m.adrProposeFocusField != 2 {
 		t.Fatalf("expected adrProposeFocusField=2 after Shift+Tab, got %d", m.adrProposeFocusField)
 	}
 	if _, bcmd := m.Update(textinput.Blink()); bcmd != nil {
-		t.Fatal("expected nil blink cmd on ModalADRPropose harness selector (field 2)")
+		t.Fatal("expected nil blink cmd on ModalADRPropose ADR picker (field 2)")
 	}
-	_, _ = m.Update(keyMsg("right")) // agy -> claude
 	_, _ = m.Update(keyMsg("shift+tab"))
 	if m.adrProposeFocusField != 1 {
 		t.Fatalf("expected adrProposeFocusField=1 after Shift+Tab, got %d", m.adrProposeFocusField)
@@ -3232,6 +3259,391 @@ func TestModelADRModalsRenderCleanlyAtZeroAndNarrowSizes(t *testing.T) {
 		v = m.View()
 		if v == "" || !strings.Contains(v, "Propose New ADR") {
 			t.Fatalf("ModalADRPropose failed to render cleanly at %dx%d:\n%s", sz[0], sz[1], v)
+		}
+	}
+}
+
+func TestModelADRPickerModalAnalyzeMultiSelectAndForwarding(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	// Unsorted mix of PROPOSED, APPROVED, and IMPLEMENTED ADRs.
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-19-zeta-approved", Path: "docs/adr/2026-12-19-zeta-approved.md", Title: "Zeta Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-19"},
+		{Id: "2026-12-16-secret-proposed", Path: "docs/adr/2026-12-16-secret-proposed.md", Title: "Secret Proposal", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-17-alpha-approved", Path: "docs/adr/2026-12-17-alpha-approved.md", Title: "Alpha Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+		{Id: "2026-12-15-already-impl", Path: "docs/adr/2026-12-15-already-impl.md", Title: "Already Implemented", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-15"},
+		{Id: "2026-12-18-mid-approved", Path: "docs/adr/2026-12-18-mid-approved.md", Title: "Mid Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-18"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Press 's' -> opens ModalAnalyze and fetches ListADRs.
+	_, cmd := m.Update(keyMsg("s"))
+	drainCmd(m, cmd)
+	if m.modal != ModalAnalyze {
+		t.Fatalf("expected ModalAnalyze, got %v", m.modal)
+	}
+	if len(fc.listADRsCalls) != 1 || fc.listADRsCalls[0].GetRepoDir() != repo {
+		t.Fatalf("expected ListADRs called once on ModalAnalyze open, got %+v", fc.listADRsCalls)
+	}
+
+	// Only the 3 APPROVED ADRs appear in approvedADRs(), sorted ascending; Proposed & Implemented never appear.
+	approved := m.approvedADRs()
+	if len(approved) != 3 ||
+		approved[0].GetId() != "2026-12-17-alpha-approved" ||
+		approved[1].GetId() != "2026-12-18-mid-approved" ||
+		approved[2].GetId() != "2026-12-19-zeta-approved" {
+		t.Fatalf("unexpected approvedADRs: %+v", approved)
+	}
+
+	// Space on field 0 types into topic input instead of toggling an ADR.
+	typeString(m, "Add ADR")
+	if m.textInput.Value() != "Add ADR" || len(m.selectedADRList()) != 0 {
+		t.Fatalf("expected Space in topic input to type normally, val=%q selected=%v", m.textInput.Value(), m.selectedADRList())
+	}
+
+	// Cycle focus via down/up/tab/shift+tab: 0 -> 1 -> 2 -> 3 -> 0 -> 3.
+	_, _ = m.Update(keyMsg("down"))
+	if m.analyzeFocusField != 1 {
+		t.Fatalf("expected analyzeFocusField=1 after down, got %d", m.analyzeFocusField)
+	}
+	_, _ = m.Update(keyMsg("down"))
+	if m.analyzeFocusField != 2 {
+		t.Fatalf("expected analyzeFocusField=2 after down, got %d", m.analyzeFocusField)
+	}
+	_, _ = m.Update(keyMsg("down"))
+	if m.analyzeFocusField != 3 {
+		t.Fatalf("expected analyzeFocusField=3 after down, got %d", m.analyzeFocusField)
+	}
+	_, _ = m.Update(keyMsg("down"))
+	if m.analyzeFocusField != 0 {
+		t.Fatalf("expected analyzeFocusField=0 wrap after down, got %d", m.analyzeFocusField)
+	}
+	_, _ = m.Update(keyMsg("up"))
+	if m.analyzeFocusField != 3 {
+		t.Fatalf("expected analyzeFocusField=3 (ADR picker) wrap after up, got %d", m.analyzeFocusField)
+	}
+
+	// Verify Proposed and Implemented ADRs never appear while cycling across all picker items.
+	for i := 0; i < 4; i++ {
+		v := m.View()
+		if !strings.Contains(v, "All Implemented ADRs are automatically included") {
+			t.Fatalf("expected auto-include note in ModalAnalyze view:\n%s", v)
+		}
+		if strings.Contains(v, "2026-12-16-secret-proposed") || strings.Contains(v, "Secret Proposal") {
+			t.Fatalf("Proposed ADR leaked into ModalAnalyze picker view:\n%s", v)
+		}
+		if strings.Contains(v, "2026-12-15-already-impl") || strings.Contains(v, "Already Implemented") {
+			t.Fatalf("Implemented ADR leaked into ModalAnalyze picker choices:\n%s", v)
+		}
+		_, _ = m.Update(keyMsg("right"))
+	}
+
+	// Cursor is now at index 1 (mid). Move left -> 0 (alpha), left -> wraps to 2 (zeta), toggle ON via tea.KeySpace.
+	_, _ = m.Update(keyMsg("left"))
+	_, _ = m.Update(keyMsg("left"))
+	if m.adrPickerCursor != 2 {
+		t.Fatalf("expected adrPickerCursor=2 after wrapping left, got %d", m.adrPickerCursor)
+	}
+	_, _ = m.Update(keyMsg("space"))
+	// Move right -> wraps to 0 (alpha), toggle ON via rune " ", then toggle mid ON and back OFF.
+	_, _ = m.Update(keyMsg("right"))
+	_, _ = m.Update(keyMsg(" "))
+	_, _ = m.Update(keyMsg("right"))
+	_, _ = m.Update(keyMsg("space"))
+	_, _ = m.Update(keyMsg("space")) // toggle OFF
+
+	gotSel := m.selectedADRList()
+	if len(gotSel) != 2 || gotSel[0] != "2026-12-17-alpha-approved" || gotSel[1] != "2026-12-19-zeta-approved" {
+		t.Fatalf("expected sorted selected ADRs [alpha, zeta], got %+v", gotSel)
+	}
+	v := m.View()
+	if !strings.Contains(v, "2026-12-17-alpha-approved") || !strings.Contains(v, "2026-12-19-zeta-approved") {
+		t.Fatalf("expected selected ADRs displayed in ModalAnalyze view:\n%s", v)
+	}
+
+	// Submit -> StartPTY(PTY_KIND_ANALYSIS) receives deterministically sorted AdrIds.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	req := fc.startPTYCalls[0]
+	if req.GetKind() != cartv1.PTYKind_PTY_KIND_ANALYSIS {
+		t.Fatalf("expected PTY_KIND_ANALYSIS, got %v", req.GetKind())
+	}
+	if len(req.GetAdrIds()) != 2 || req.GetAdrIds()[0] != "2026-12-17-alpha-approved" || req.GetAdrIds()[1] != "2026-12-19-zeta-approved" {
+		t.Fatalf("expected sorted AdrIds [alpha, zeta], got %+v", req.GetAdrIds())
+	}
+
+	// Reopening ModalAnalyze from ModalSpecReview preserves selected Approved ADRs and refreshes ListADRs.
+	_, cmd = m.Update(keyMsg("s"))
+	drainCmd(m, cmd)
+	if m.modal != ModalAnalyze || len(fc.listADRsCalls) != 2 {
+		t.Fatalf("expected ModalAnalyze reopened with ListADRs refresh, modal=%v calls=%d", m.modal, len(fc.listADRsCalls))
+	}
+	if sel := m.selectedADRList(); len(sel) != 2 || sel[0] != "2026-12-17-alpha-approved" || sel[1] != "2026-12-19-zeta-approved" {
+		t.Fatalf("expected reopened ModalAnalyze to preserve selected ADRs, got %+v", sel)
+	}
+}
+
+func TestModelADRPickerModalPlanPreselectMultiSelectAndForwarding(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-16-proposed-only", Path: "docs/adr/2026-12-16-proposed-only.md", Title: "Unapproved Draft", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-17-first-approved", Path: "docs/adr/2026-12-17-first-approved.md", Title: "First Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+		{Id: "2026-12-18-second-approved", Path: "docs/adr/2026-12-18-second-approved.md", Title: "Second Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-18"},
+		{Id: "2026-12-19-impl-done", Path: "docs/adr/2026-12-19-impl-done.md", Title: "Already Done", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-19"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Open ModalADRs -> select 2026-12-18-second-approved (index 2 in sorted m.adrs) -> Enter -> ModalADRReview -> press 'p'.
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	_, _ = m.Update(keyMsg("down")) // index 1: first-approved
+	_, _ = m.Update(keyMsg("down")) // index 2: second-approved
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRReview || m.adrReviewInfo.GetId() != "2026-12-18-second-approved" {
+		t.Fatalf("expected ModalADRReview for second-approved, got modal=%v info=%+v", m.modal, m.adrReviewInfo)
+	}
+
+	callsBefore := len(fc.listADRsCalls)
+	_, cmd = m.Update(keyMsg("p"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlan {
+		t.Fatalf("expected ModalPlan after pressing 'p' in ModalADRReview, got %v", m.modal)
+	}
+	if len(fc.listADRsCalls) != callsBefore+1 {
+		t.Fatalf("expected ListADRs fetched on ModalPlan open, before=%d after=%d", callsBefore, len(fc.listADRsCalls))
+	}
+	// Pre-selected ADR should be checked and highlighted at cursor index 1 (second-approved).
+	if m.adrPickerCursor != 1 {
+		t.Fatalf("expected adrPickerCursor positioned on pre-selected second-approved (1), got %d", m.adrPickerCursor)
+	}
+	if sel := m.selectedADRList(); len(sel) != 1 || sel[0] != "2026-12-18-second-approved" {
+		t.Fatalf("expected second-approved pre-selected, got %+v", sel)
+	}
+	v := m.View()
+	if !strings.Contains(v, "[x] 2026-12-18-second-approved") || !strings.Contains(v, "All Implemented ADRs are automatically included") {
+		t.Fatalf("expected checked pre-selected ADR and auto-include note in ModalPlan view:\n%s", v)
+	}
+	if strings.Contains(v, "2026-12-16-proposed-only") || strings.Contains(v, "Unapproved Draft") {
+		t.Fatalf("Proposed ADR leaked into ModalPlan view:\n%s", v)
+	}
+
+	// Cycle via up/down to field 4 (Related Approved ADRs): 0 -> up -> 4 (ADRs) -> up -> 3 (harness) -> down -> 4 (ADRs).
+	_, _ = m.Update(keyMsg("up"))
+	if m.planFocusField != 4 {
+		t.Fatalf("expected planFocusField=4 after up from 0, got %d", m.planFocusField)
+	}
+	_, _ = m.Update(keyMsg("up"))
+	if m.planFocusField != 3 {
+		t.Fatalf("expected planFocusField=3 after up from 4, got %d", m.planFocusField)
+	}
+	_, _ = m.Update(keyMsg("down"))
+	if m.planFocusField != 4 {
+		t.Fatalf("expected planFocusField=4 after down from 3, got %d", m.planFocusField)
+	}
+
+	// Move left to first-approved (index 0) and toggle ON with Space -> both approved ADRs selected!
+	_, _ = m.Update(keyMsg("left"))
+	if m.adrPickerCursor != 0 {
+		t.Fatalf("expected adrPickerCursor=0 after left, got %d", m.adrPickerCursor)
+	}
+	_, _ = m.Update(keyMsg("space"))
+	if sel := m.selectedADRList(); len(sel) != 2 || sel[0] != "2026-12-17-first-approved" || sel[1] != "2026-12-18-second-approved" {
+		t.Fatalf("expected both approved ADRs selected and sorted, got %+v", sel)
+	}
+
+	// Submit -> StartPTY(PTY_KIND_PLANNING) forwards both sorted AdrIds.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	req := fc.startPTYCalls[0]
+	if req.GetKind() != cartv1.PTYKind_PTY_KIND_PLANNING {
+		t.Fatalf("expected PTY_KIND_PLANNING, got %v", req.GetKind())
+	}
+	if len(req.GetAdrIds()) != 2 || req.GetAdrIds()[0] != "2026-12-17-first-approved" || req.GetAdrIds()[1] != "2026-12-18-second-approved" {
+		t.Fatalf("expected PLANNING AdrIds [first-approved, second-approved], got %+v", req.GetAdrIds())
+	}
+}
+
+func TestModelADRPickerModalADRProposeMultiSelectAndForwarding(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-16-draft-hidden", Path: "docs/adr/2026-12-16-draft-hidden.md", Title: "Hidden Draft", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-18-beta-approved", Path: "docs/adr/2026-12-18-beta-approved.md", Title: "Beta Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-18"},
+		{Id: "2026-12-17-alpha-approved", Path: "docs/adr/2026-12-17-alpha-approved.md", Title: "Alpha Approved", Status: cartv1.ADRStatus_ADR_STATUS_APPROVED, Date: "2026-12-17"},
+		{Id: "2026-12-15-impl-auto", Path: "docs/adr/2026-12-15-impl-auto.md", Title: "Auto Implemented", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-15"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	// Open ModalADRs -> press 'n' -> opens ModalADRPropose and fetches ListADRs.
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	callsBefore := len(fc.listADRsCalls)
+	_, cmd = m.Update(keyMsg("n"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRPropose {
+		t.Fatalf("expected ModalADRPropose, got %v", m.modal)
+	}
+	if len(fc.listADRsCalls) != callsBefore+1 {
+		t.Fatalf("expected ListADRs fetched on ModalADRPropose open, before=%d after=%d", callsBefore, len(fc.listADRsCalls))
+	}
+
+	// Move to ADR picker (field 2) via down/down.
+	_, _ = m.Update(keyMsg("down"))
+	_, _ = m.Update(keyMsg("down"))
+	if m.adrProposeFocusField != 2 {
+		t.Fatalf("expected adrProposeFocusField=2, got %d", m.adrProposeFocusField)
+	}
+
+	// Select beta (index 1) first, then alpha (index 0) -> forwarded AdrIds must still be sorted [alpha, beta].
+	_, _ = m.Update(keyMsg("right"))
+	_, _ = m.Update(keyMsg("space"))
+	_, _ = m.Update(keyMsg("left"))
+	_, _ = m.Update(keyMsg(" "))
+
+	v := m.View()
+	if !strings.Contains(v, "All Implemented ADRs are automatically included") {
+		t.Fatalf("expected auto-include note in ModalADRPropose view:\n%s", v)
+	}
+	if strings.Contains(v, "2026-12-16-draft-hidden") || strings.Contains(v, "Hidden Draft") {
+		t.Fatalf("Proposed ADR leaked into ModalADRPropose view:\n%s", v)
+	}
+	if strings.Contains(v, "2026-12-15-impl-auto") || strings.Contains(v, "Auto Implemented") {
+		t.Fatalf("Implemented ADR leaked into ModalADRPropose picker view:\n%s", v)
+	}
+
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.startPTYCalls) != 1 {
+		t.Fatalf("expected 1 StartPTY call, got %d", len(fc.startPTYCalls))
+	}
+	req := fc.startPTYCalls[0]
+	if req.GetKind() != cartv1.PTYKind_PTY_KIND_ADR_PROPOSE {
+		t.Fatalf("expected PTY_KIND_ADR_PROPOSE, got %v", req.GetKind())
+	}
+	if len(req.GetAdrIds()) != 2 || req.GetAdrIds()[0] != "2026-12-17-alpha-approved" || req.GetAdrIds()[1] != "2026-12-18-beta-approved" {
+		t.Fatalf("expected sorted ADR_PROPOSE AdrIds [alpha, beta], got %+v", req.GetAdrIds())
+	}
+}
+
+func TestModelADRPickerEmptyStateProposedExcludedAndStaleSelectionPruned(t *testing.T) {
+	repo := t.TempDir()
+	fc := newFakeCartClient()
+	fe := &fakeExecFactory{}
+	// Only PROPOSED and IMPLEMENTED ADRs exist (zero APPROVED ADRs).
+	fc.adrs = []*cartv1.ADRInfo{
+		{Id: "2026-12-16-only-proposed", Path: "docs/adr/2026-12-16-only-proposed.md", Title: "Only Proposed", Status: cartv1.ADRStatus_ADR_STATUS_PROPOSED, Date: "2026-12-16"},
+		{Id: "2026-12-17-only-impl", Path: "docs/adr/2026-12-17-only-impl.md", Title: "Only Implemented", Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED, Date: "2026-12-17"},
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = fe
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	checkEmptyPicker := func(name string, openFn func(), adrField int) {
+		t.Helper()
+		openFn()
+		v := m.View()
+		if !strings.Contains(v, "(none available — all Implemented ADRs auto-included)") {
+			t.Fatalf("%s: expected empty-state text in view:\n%s", name, v)
+		}
+		if !strings.Contains(v, "All Implemented ADRs are automatically included") {
+			t.Fatalf("%s: expected auto-include note in view:\n%s", name, v)
+		}
+		if strings.Contains(v, "2026-12-16-only-proposed") || strings.Contains(v, "Only Proposed") {
+			t.Fatalf("%s: Proposed ADR must never appear in picker view:\n%s", name, v)
+		}
+		// Navigate to ADR picker field and press left/right/space -> must remain empty with no panic.
+		for i := 0; i < adrField; i++ {
+			_, _ = m.Update(keyMsg("tab"))
+		}
+		_, _ = m.Update(keyMsg("left"))
+		_, _ = m.Update(keyMsg("right"))
+		_, _ = m.Update(keyMsg("space"))
+		if sel := m.selectedADRList(); len(sel) != 0 {
+			t.Fatalf("%s: expected 0 selected ADRs when no Approved ADRs exist, got %+v", name, sel)
+		}
+		_, _ = m.Update(keyMsg("esc"))
+	}
+
+	checkEmptyPicker("ModalAnalyze", func() {
+		_, cmd := m.Update(keyMsg("s"))
+		drainCmd(m, cmd)
+	}, 3)
+
+	checkEmptyPicker("ModalPlan", func() {
+		_, cmd := m.Update(keyMsg("p"))
+		drainCmd(m, cmd)
+	}, 4)
+
+	checkEmptyPicker("ModalADRPropose", func() {
+		_, cmd := m.Update(keyMsg("A"))
+		drainCmd(m, cmd)
+		_, cmd = m.Update(keyMsg("n"))
+		drainCmd(m, cmd)
+	}, 2)
+	_, _ = m.Update(keyMsg("esc")) // close ModalADRs
+
+	// Verify stale pre-selection is pruned if the ADR is no longer APPROVED when ListADRs returns.
+	cmd := m.openPlanModalWithADRs("", []string{"2026-12-16-only-proposed", "2026-12-17-only-impl"})
+	drainCmd(m, cmd)
+	if sel := m.selectedADRList(); len(sel) != 0 {
+		t.Fatalf("expected non-approved ADRs pruned from selection on ListADRs load, got %+v", sel)
+	}
+}
+
+func TestStartPTYCmdsSortAndDeduplicateADRIds(t *testing.T) {
+	fc := newFakeCartClient()
+	unsorted := []string{"2026-12-19-z", " 2026-12-17-a ", "", "2026-12-19-z", "2026-12-18-m"}
+	want := []string{"2026-12-17-a", "2026-12-18-m", "2026-12-19-z"}
+
+	_ = startAnalysisPTYCmd(fc, "agy", "/repo", "goal", "docs/cart/spec.md", unsorted)()
+	_ = startPlanningPTYCmd(fc, "agy", "/repo", "goal", "plan.star", "docs/cart/spec.md", unsorted)()
+	_ = startADRProposePTYCmd(fc, "agy", "/repo", "topic", "docs/adr/2026-12-18-topic.md", unsorted)()
+
+	if len(fc.startPTYCalls) != 3 {
+		t.Fatalf("expected 3 StartPTY calls, got %d", len(fc.startPTYCalls))
+	}
+	wantKinds := []cartv1.PTYKind{
+		cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		cartv1.PTYKind_PTY_KIND_PLANNING,
+		cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+	}
+	for i, req := range fc.startPTYCalls {
+		if req.GetKind() != wantKinds[i] {
+			t.Fatalf("call %d: expected kind %v, got %v", i, wantKinds[i], req.GetKind())
+		}
+		got := req.GetAdrIds()
+		if len(got) != len(want) {
+			t.Fatalf("call %d: expected AdrIds %v, got %v", i, want, got)
+		}
+		for j := range want {
+			if got[j] != want[j] {
+				t.Fatalf("call %d: expected AdrIds[%d]=%q, got %q (full=%v)", i, j, want[j], got[j], got)
+			}
 		}
 	}
 }

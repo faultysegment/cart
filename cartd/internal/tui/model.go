@@ -64,7 +64,7 @@ type Model struct {
 	// Analysis & Spec Review modal fields
 	specPathInput       textinput.Model
 	specPathAuto        bool
-	analyzeFocusField   int // 0=topic, 1=spec_path, 2=harness
+	analyzeFocusField   int // 0=topic, 1=spec_path, 2=harness, 3=adrs
 	specReviewPath      string
 	specReviewContent   string
 	specReviewErr       string
@@ -74,7 +74,7 @@ type Model struct {
 
 	// Plan modal fields
 	planPathInput        textinput.Model
-	planFocusField       int // 0=goal, 1=spec_path, 2=plan_path, 3=harness
+	planFocusField       int // 0=goal, 1=spec_path, 2=plan_path, 3=harness, 4=adrs
 	planHarnesses        []string
 	planHarnessIdx       int
 	lastPlanSpecPath     string
@@ -117,11 +117,13 @@ type Model struct {
 	adrReviewScroll      int
 	adrPathInput         textinput.Model
 	adrPathAuto          bool
-	adrProposeFocusField int // 0=topic, 1=adr_path, 2=harness
+	adrProposeFocusField int // 0=topic, 1=adr_path, 2=adrs, 3=harness
 
-	// Pre-selected Approved ADRs forwarded to ModalPlan
-	selectedADRs         map[string]bool
-	lastPlanSelectedADRs []string
+	// Related Approved ADRs picker state shared across Analyze, Plan, and Propose modals
+	adrPickerCursor         int
+	selectedADRs            map[string]bool
+	lastAnalyzeSelectedADRs []string
+	lastPlanSelectedADRs    []string
 }
 
 // NewModel constructs a Bubble Tea Model wired to client and cfg.
@@ -407,13 +409,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.specGitStatus = SpecGitCommitted
-		m.openPlanModal(msg.specPath)
+		cmd := m.openPlanModal(msg.specPath)
 		rel := msg.relPath
 		if rel == "" {
 			rel = msg.specPath
 		}
 		m.setStatus("Committed spec "+rel, false)
-		return m, nil
+		return m, cmd
 
 	case planPTYStartedMsg:
 		if msg.err != nil {
@@ -602,6 +604,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if sel := m.selectedADR(); sel != nil {
 			prevID = sel.GetId()
 		}
+		prevApproved := m.approvedADRs()
+		prevPickerID := ""
+		if m.adrPickerCursor >= 0 && m.adrPickerCursor < len(prevApproved) {
+			prevPickerID = prevApproved[m.adrPickerCursor].GetId()
+		}
 		sorted := append([]*cartv1.ADRInfo(nil), msg.adrs...)
 		sort.Slice(sorted, func(i, j int) bool {
 			return sorted[i].GetId() < sorted[j].GetId()
@@ -628,6 +635,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.adrCursor = 0
 			}
 		}
+		m.pruneSelectedADRs()
+		m.syncADRPickerCursor(prevPickerID, len(prevApproved) == 0)
 		return m, nil
 
 	case adrLoadedMsg:
@@ -866,16 +875,14 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus("Remote mode (CART_REMOTE): LLM analysis into local spec file is disabled; use 'n' to submit a local plan.", true)
 			return m, nil
 		}
-		m.openAnalyzeModal(m.cfg.SpecPath)
-		return m, nil
+		return m, m.openAnalyzeModal(m.cfg.SpecPath)
 
 	case "p":
 		if m.cfg.IsRemote {
 			m.setStatus("Remote mode (CART_REMOTE): LLM planning into local plan.star is disabled; use 'n' to submit a local plan.", true)
 			return m, nil
 		}
-		m.openPlanModal(m.lastSessionSpecPath)
-		return m, nil
+		return m, m.openPlanModal(m.lastSessionSpecPath)
 
 	case "n":
 		m.setStatus("", false)
@@ -998,12 +1005,12 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.modal = ModalNone
 			return m, nil
-		case "tab":
-			m.analyzeFocusField = (m.analyzeFocusField + 1) % 3
+		case "tab", "down":
+			m.analyzeFocusField = (m.analyzeFocusField + 1) % 4
 			m.syncAnalyzeModalFocus()
 			return m, nil
-		case "shift+tab":
-			m.analyzeFocusField = (m.analyzeFocusField + 2) % 3
+		case "shift+tab", "up":
+			m.analyzeFocusField = (m.analyzeFocusField + 3) % 4
 			m.syncAnalyzeModalFocus()
 			return m, nil
 		case "left":
@@ -1011,9 +1018,17 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
 				return m, nil
 			}
+			if m.analyzeFocusField == 3 {
+				m.moveADRPickerCursor(-1)
+				return m, nil
+			}
 		case "right":
 			if m.analyzeFocusField == 2 && len(m.planHarnesses) > 0 {
 				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
+				return m, nil
+			}
+			if m.analyzeFocusField == 3 {
+				m.moveADRPickerCursor(1)
 				return m, nil
 			}
 		case "enter":
@@ -1032,7 +1047,13 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					harness = h
 				}
 			}
-			return m, startAnalysisPTYCmd(m.client, harness, m.cfg.RepoDir, topic, specPath)
+			selectedADRs := m.selectedADRList()
+			m.lastAnalyzeSelectedADRs = selectedADRs
+			return m, startAnalysisPTYCmd(m.client, harness, m.cfg.RepoDir, topic, specPath, selectedADRs)
+		}
+		if (k == " " || msg.Type == tea.KeySpace) && m.analyzeFocusField == 3 {
+			m.toggleHighlightedADR()
+			return m, nil
 		}
 		return m, m.updateAnalyzeInput(msg)
 
@@ -1048,8 +1069,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.specCommitting = false
-			m.openAnalyzeModal(m.specReviewPath)
-			return m, nil
+			return m, m.openAnalyzeModalWithADRs(m.specReviewPath, m.lastAnalyzeSelectedADRs)
 		case "e":
 			if m.cfg.IsRemote {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
@@ -1083,8 +1103,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("", false)
 				return m, commitSpecFileCmd(m.cfg.RepoDir, specPath, m.specGitStatus)
 			}
-			m.openPlanModal(specPath)
-			return m, nil
+			return m, m.openPlanModal(specPath)
 		}
 		return m, nil
 
@@ -1093,12 +1112,12 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.modal = ModalNone
 			return m, nil
-		case "tab":
-			m.planFocusField = (m.planFocusField + 1) % 4
+		case "tab", "down":
+			m.planFocusField = (m.planFocusField + 1) % 5
 			m.syncPlanModalFocus()
 			return m, nil
-		case "shift+tab":
-			m.planFocusField = (m.planFocusField + 3) % 4
+		case "shift+tab", "up":
+			m.planFocusField = (m.planFocusField + 4) % 5
 			m.syncPlanModalFocus()
 			return m, nil
 		case "left":
@@ -1106,9 +1125,17 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
 				return m, nil
 			}
+			if m.planFocusField == 4 {
+				m.moveADRPickerCursor(-1)
+				return m, nil
+			}
 		case "right":
 			if m.planFocusField == 3 && len(m.planHarnesses) > 0 {
 				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
+				return m, nil
+			}
+			if m.planFocusField == 4 {
+				m.moveADRPickerCursor(1)
 				return m, nil
 			}
 		case "enter":
@@ -1129,6 +1156,10 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			selectedADRs := m.selectedADRList()
 			m.lastPlanSelectedADRs = selectedADRs
 			return m, startPlanningPTYCmd(m.client, harness, m.cfg.RepoDir, goal, planPath, specPath, selectedADRs)
+		}
+		if (k == " " || msg.Type == tea.KeySpace) && m.planFocusField == 4 {
+			m.toggleHighlightedADR()
+			return m, nil
 		}
 		var cmd tea.Cmd
 		switch m.planFocusField {
@@ -1188,8 +1219,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.planPreflightSeq++
 			m.planPreflightLoading = false
-			m.openPlanModalWithADRs(m.lastPlanSpecPath, m.lastPlanSelectedADRs)
-			return m, nil
+			return m, m.openPlanModalWithADRs(m.lastPlanSpecPath, m.lastPlanSelectedADRs)
 		case "e":
 			if m.cfg.IsRemote {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
@@ -1405,8 +1435,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus("Remote mode (CART_REMOTE): proposing a new ADR via local PTY is disabled.", true)
 				return m, nil
 			}
-			m.openADRProposeModal("")
-			return m, nil
+			return m, m.openADRProposeModal("")
 		case "a":
 			sel := m.selectedADR()
 			if sel == nil {
@@ -1513,8 +1542,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.setStatus(fmt.Sprintf("ADR %q is %s; only approved ADRs can be pre-selected for planning", m.adrReviewInfo.GetId(), adrStatusLabel(m.adrReviewInfo.GetStatus())), true)
 				return m, nil
 			}
-			m.openPlanModalWithADRs(m.lastSessionSpecPath, []string{m.adrReviewInfo.GetId()})
-			return m, nil
+			return m, m.openPlanModalWithADRs(m.lastSessionSpecPath, []string{m.adrReviewInfo.GetId()})
 		case "e":
 			if m.cfg.IsRemote {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
@@ -1559,21 +1587,29 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setStatus("", false)
 			m.modal = ModalADRs
 			return m, nil
-		case "tab":
-			m.adrProposeFocusField = (m.adrProposeFocusField + 1) % 3
+		case "tab", "down":
+			m.adrProposeFocusField = (m.adrProposeFocusField + 1) % 4
 			m.syncADRProposeModalFocus()
 			return m, nil
-		case "shift+tab":
-			m.adrProposeFocusField = (m.adrProposeFocusField + 2) % 3
+		case "shift+tab", "up":
+			m.adrProposeFocusField = (m.adrProposeFocusField + 3) % 4
 			m.syncADRProposeModalFocus()
 			return m, nil
 		case "left":
-			if m.adrProposeFocusField == 2 && len(m.planHarnesses) > 0 {
+			if m.adrProposeFocusField == 2 {
+				m.moveADRPickerCursor(-1)
+				return m, nil
+			}
+			if m.adrProposeFocusField == 3 && len(m.planHarnesses) > 0 {
 				m.planHarnessIdx = (m.planHarnessIdx + len(m.planHarnesses) - 1) % len(m.planHarnesses)
 				return m, nil
 			}
 		case "right":
-			if m.adrProposeFocusField == 2 && len(m.planHarnesses) > 0 {
+			if m.adrProposeFocusField == 2 {
+				m.moveADRPickerCursor(1)
+				return m, nil
+			}
+			if m.adrProposeFocusField == 3 && len(m.planHarnesses) > 0 {
 				m.planHarnessIdx = (m.planHarnessIdx + 1) % len(m.planHarnesses)
 				return m, nil
 			}
@@ -1589,15 +1625,24 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					harness = h
 				}
 			}
+			selectedADRs := m.selectedADRList()
 			m.setStatus("", false)
-			return m, startADRProposePTYCmd(m.client, harness, m.cfg.RepoDir, topic, adrPath, nil)
+			return m, startADRProposePTYCmd(m.client, harness, m.cfg.RepoDir, topic, adrPath, selectedADRs)
+		}
+		if (k == " " || msg.Type == tea.KeySpace) && m.adrProposeFocusField == 2 {
+			m.toggleHighlightedADR()
+			return m, nil
 		}
 		return m, m.updateADRProposeInput(msg)
 	}
 	return m, nil
 }
 
-func (m *Model) openAnalyzeModal(specPath string) {
+func (m *Model) openAnalyzeModal(specPath string) tea.Cmd {
+	return m.openAnalyzeModalWithADRs(specPath, nil)
+}
+
+func (m *Model) openAnalyzeModalWithADRs(specPath string, preselectedADRs []string) tea.Cmd {
 	m.setStatus("", false)
 	m.modal = ModalAnalyze
 	m.analyzeFocusField = 0
@@ -1613,8 +1658,10 @@ func (m *Model) openAnalyzeModal(specPath string) {
 	m.specPathInput.Placeholder = "docs/cart/YYYY-MM-DD-topic-spec.md"
 	m.specPathInput.SetValue(specPath)
 	m.specPathInput.CursorEnd()
+	m.initADRPickerSelection(preselectedADRs)
 	m.refreshPlannerHarnessChoices()
 	m.syncAnalyzeModalFocus()
+	return m.fetchADRsForPicker()
 }
 
 func (m *Model) updateAnalyzeInput(msg tea.Msg) tea.Cmd {
@@ -1660,21 +1707,156 @@ func (m *Model) selectedADR() *cartv1.ADRInfo {
 	return nil
 }
 
+func (m *Model) approvedADRs() []*cartv1.ADRInfo {
+	var out []*cartv1.ADRInfo
+	for _, a := range m.adrs {
+		if a != nil && a.GetStatus() == cartv1.ADRStatus_ADR_STATUS_APPROVED && strings.TrimSpace(a.GetId()) != "" {
+			out = append(out, a)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].GetId() < out[j].GetId()
+	})
+	return out
+}
+
+func (m *Model) fetchADRsForPicker() tea.Cmd {
+	m.adrsLoading = true
+	m.adrsErr = ""
+	if m.client == nil {
+		m.adrsLoading = false
+		return nil
+	}
+	return listADRsCmd(m.client, m.cfg.RepoDir)
+}
+
+func (m *Model) initADRPickerSelection(preselected []string) {
+	m.selectedADRs = make(map[string]bool, len(preselected))
+	for _, id := range preselected {
+		if id = strings.TrimSpace(id); id != "" {
+			m.selectedADRs[id] = true
+		}
+	}
+	m.adrPickerCursor = 0
+	if len(m.selectedADRs) > 0 {
+		for i, a := range m.approvedADRs() {
+			if m.selectedADRs[a.GetId()] {
+				m.adrPickerCursor = i
+				break
+			}
+		}
+	}
+}
+
+func (m *Model) clampADRPickerCursor() {
+	approved := m.approvedADRs()
+	if len(approved) == 0 {
+		m.adrPickerCursor = 0
+		return
+	}
+	if m.adrPickerCursor < 0 {
+		m.adrPickerCursor = 0
+	} else if m.adrPickerCursor >= len(approved) {
+		m.adrPickerCursor = len(approved) - 1
+	}
+}
+
+func (m *Model) syncADRPickerCursor(prevPickerID string, hadNoneBefore bool) {
+	approved := m.approvedADRs()
+	if len(approved) == 0 {
+		m.adrPickerCursor = 0
+		return
+	}
+	if prevPickerID != "" {
+		for i, a := range approved {
+			if a.GetId() == prevPickerID {
+				m.adrPickerCursor = i
+				return
+			}
+		}
+	}
+	if hadNoneBefore && len(m.selectedADRs) > 0 {
+		for i, a := range approved {
+			if m.selectedADRs[a.GetId()] {
+				m.adrPickerCursor = i
+				return
+			}
+		}
+	}
+	m.clampADRPickerCursor()
+}
+
+func (m *Model) moveADRPickerCursor(delta int) {
+	approved := m.approvedADRs()
+	if len(approved) == 0 {
+		m.adrPickerCursor = 0
+		return
+	}
+	m.clampADRPickerCursor()
+	n := len(approved)
+	m.adrPickerCursor = (m.adrPickerCursor + delta%n + n) % n
+}
+
+func (m *Model) toggleHighlightedADR() {
+	approved := m.approvedADRs()
+	if len(approved) == 0 {
+		return
+	}
+	m.clampADRPickerCursor()
+	id := approved[m.adrPickerCursor].GetId()
+	if m.selectedADRs == nil {
+		m.selectedADRs = make(map[string]bool)
+	}
+	if m.selectedADRs[id] {
+		delete(m.selectedADRs, id)
+	} else {
+		m.selectedADRs[id] = true
+	}
+}
+
+func (m *Model) pruneSelectedADRs() {
+	if len(m.selectedADRs) == 0 {
+		return
+	}
+	approved := make(map[string]bool)
+	for _, a := range m.approvedADRs() {
+		approved[a.GetId()] = true
+	}
+	for id := range m.selectedADRs {
+		if !approved[id] {
+			delete(m.selectedADRs, id)
+		}
+	}
+}
+
 func (m *Model) selectedADRList() []string {
 	if len(m.selectedADRs) == 0 {
 		return nil
 	}
+	var nonApproved map[string]bool
+	if len(m.adrs) > 0 {
+		nonApproved = make(map[string]bool, len(m.adrs))
+		for _, a := range m.adrs {
+			if a != nil && a.GetStatus() != cartv1.ADRStatus_ADR_STATUS_APPROVED {
+				nonApproved[a.GetId()] = true
+			}
+		}
+	}
 	ids := make([]string, 0, len(m.selectedADRs))
 	for id, ok := range m.selectedADRs {
-		if ok && strings.TrimSpace(id) != "" {
+		id = strings.TrimSpace(id)
+		if ok && id != "" && !nonApproved[id] {
 			ids = append(ids, id)
 		}
+	}
+	if len(ids) == 0 {
+		return nil
 	}
 	sort.Strings(ids)
 	return ids
 }
 
-func (m *Model) openADRProposeModal(adrPath string) {
+func (m *Model) openADRProposeModal(adrPath string) tea.Cmd {
 	m.setStatus("", false)
 	m.modal = ModalADRPropose
 	m.adrProposeFocusField = 0
@@ -1690,8 +1872,10 @@ func (m *Model) openADRProposeModal(adrPath string) {
 	m.adrPathInput.Placeholder = "docs/adr/YYYY-MM-DD-topic.md"
 	m.adrPathInput.SetValue(adrPath)
 	m.adrPathInput.CursorEnd()
+	m.initADRPickerSelection(nil)
 	m.refreshPlannerHarnessChoices()
 	m.syncADRProposeModalFocus()
+	return m.fetchADRsForPicker()
 }
 
 func (m *Model) updateADRProposeInput(msg tea.Msg) tea.Cmd {
@@ -1752,11 +1936,11 @@ func (m *Model) startPlanPreflight() tea.Cmd {
 	)
 }
 
-func (m *Model) openPlanModal(specPath string) {
-	m.openPlanModalWithADRs(specPath, nil)
+func (m *Model) openPlanModal(specPath string) tea.Cmd {
+	return m.openPlanModalWithADRs(specPath, nil)
 }
 
-func (m *Model) openPlanModalWithADRs(specPath string, preselectedADRs []string) {
+func (m *Model) openPlanModalWithADRs(specPath string, preselectedADRs []string) tea.Cmd {
 	m.setStatus("", false)
 	m.modal = ModalPlan
 	m.planFocusField = 0
@@ -1767,14 +1951,10 @@ func (m *Model) openPlanModalWithADRs(specPath string, preselectedADRs []string)
 	m.specPathInput.CursorEnd()
 	m.planPathInput.Placeholder = "plan.star"
 	m.planPathInput.SetValue(m.cfg.PlanPath)
-	m.selectedADRs = make(map[string]bool, len(preselectedADRs))
-	for _, id := range preselectedADRs {
-		if id = strings.TrimSpace(id); id != "" {
-			m.selectedADRs[id] = true
-		}
-	}
+	m.initADRPickerSelection(preselectedADRs)
 	m.refreshPlannerHarnessChoices()
 	m.syncPlanModalFocus()
+	return m.fetchADRsForPicker()
 }
 
 func (m *Model) syncPlanModalFocus() {

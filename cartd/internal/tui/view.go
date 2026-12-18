@@ -402,18 +402,19 @@ func (m *Model) renderModal(lay uiLayout) string {
 			label0 = "▸ Topic / goal (optional):"
 		case 1:
 			label1 = "▸ Spec file path:         "
-		default:
+		case 2:
 			label2 = "▸ Analysis harness:       "
 		}
 		harness := "shell"
 		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
 			harness = m.planHarnesses[m.planHarnessIdx]
 		}
-		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n\n")
-		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n\n")
-		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label2, harness))
+		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
+		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n")
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n", label2, harness))
+		b.WriteString(m.renderADRPickerField(m.analyzeFocusField == 3, innerW) + "\n\n")
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch analysis PTY  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch analysis PTY  •  Esc: cancel"))
 
 	case ModalSpecReview:
 		b.WriteString(styleTitle.Render(truncate("Spec Review: "+m.specReviewPath, innerW)) + "\n")
@@ -489,7 +490,7 @@ func (m *Model) renderModal(lay uiLayout) string {
 			label1 = "▸ Spec file (optional): "
 		case 2:
 			label2 = "▸ Plan file path:       "
-		default:
+		case 3:
 			label3 = "▸ Planner harness:      "
 		}
 		harness := "shell"
@@ -499,12 +500,10 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
 		b.WriteString(label1 + "\n  " + m.specPathInput.View() + "\n")
 		b.WriteString(label2 + "\n  " + m.planPathInput.View() + "\n")
-		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label3, harness))
-		if ids := m.selectedADRList(); len(ids) > 0 {
-			b.WriteString(styleMuted.Render(truncate("  Approved ADRs:        "+strings.Join(ids, ", "), innerW)) + "\n\n")
-		}
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n", label3, harness))
+		b.WriteString(m.renderADRPickerField(m.planFocusField == 4, innerW) + "\n\n")
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch planner PTY  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch planner PTY  •  Esc: cancel"))
 
 	case ModalRunPlan:
 		b.WriteString(styleTitle.Render("Evaluate & Run Existing Plan") + "\n\n")
@@ -853,28 +852,89 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(styleTitle.Render(truncate("Propose New ADR (StartPTY ADR_PROPOSE)", innerW)) + "\n\n")
 		label0 := "  Topic / title (optional):"
 		label1 := "  ADR file path:           "
-		label2 := "  Propose harness:         "
+		label3 := "  Propose harness:         "
 		switch m.adrProposeFocusField {
 		case 0:
 			label0 = "▸ Topic / title (optional):"
 		case 1:
 			label1 = "▸ ADR file path:           "
-		default:
-			label2 = "▸ Propose harness:         "
+		case 3:
+			label3 = "▸ Propose harness:         "
 		}
 		harness := "shell"
 		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
 			harness = m.planHarnesses[m.planHarnessIdx]
 		}
-		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n\n")
-		b.WriteString(label1 + "\n  " + m.adrPathInput.View() + "\n\n")
-		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label2, harness))
+		b.WriteString(label0 + "\n  " + m.textInput.View() + "\n")
+		b.WriteString(label1 + "\n  " + m.adrPathInput.View() + "\n")
+		b.WriteString(m.renderADRPickerField(m.adrProposeFocusField == 2, innerW) + "\n")
+		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label3, harness))
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Tab: next field  •  Enter: launch ADR propose PTY  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch ADR propose PTY  •  Esc: cancel"))
 	}
 
 	box := styleModal.Width(modalW).Render(b.String())
 	return lipgloss.Place(lay.w, lay.h, lipgloss.Center, lipgloss.Center, box)
+}
+
+func (m *Model) renderADRPickerField(focused bool, innerW int) string {
+	prefix := "  "
+	if focused {
+		prefix = "▸ "
+	}
+	selectedIDs := m.selectedADRList()
+	header := prefix + "Related Approved ADRs (optional):"
+	if len(selectedIDs) > 0 {
+		header = fmt.Sprintf("%sRelated Approved ADRs (optional) (%d selected):", prefix, len(selectedIDs))
+	}
+
+	var lines []string
+	lines = append(lines, truncate(header, innerW))
+
+	approved := m.approvedADRs()
+	switch {
+	case len(approved) > 0:
+		idx := m.adrPickerCursor
+		if idx < 0 || idx >= len(approved) {
+			idx = 0
+		}
+		a := approved[idx]
+		check := "[ ]"
+		if m.selectedADRs[a.GetId()] {
+			check = "[x]"
+		}
+		itemText := a.GetId()
+		if title := sanitizeSingleLine(a.GetTitle()); title != "" {
+			itemText += " — " + title
+		}
+		prefixText := fmt.Sprintf("  < %s ", check)
+		suffixText := fmt.Sprintf(" >  (%d/%d ←/→ Space)", idx+1, len(approved))
+		availItem := innerW - len([]rune(prefixText)) - len([]rune(suffixText))
+		var itemLine string
+		if availItem >= 8 {
+			itemLine = prefixText + truncate(itemText, availItem) + suffixText
+		} else {
+			itemLine = truncate(fmt.Sprintf("  < %s %s > (%d/%d)", check, itemText, idx+1, len(approved)), innerW)
+		}
+		if focused {
+			itemLine = styleSelected.Render(itemLine)
+		}
+		lines = append(lines, itemLine)
+		if len(selectedIDs) > 0 {
+			lines = append(lines, styleMuted.Render(truncate("  Selected: "+strings.Join(selectedIDs, ", "), innerW)))
+		}
+	case m.adrsLoading:
+		if len(selectedIDs) > 0 {
+			lines = append(lines, styleMuted.Render(truncate("  Selected: "+strings.Join(selectedIDs, ", "), innerW)))
+		} else {
+			lines = append(lines, styleMuted.Render(truncate("  (loading ADRs...)", innerW)))
+		}
+	default:
+		lines = append(lines, styleMuted.Render(truncate("  (none available — all Implemented ADRs auto-included)", innerW)))
+	}
+
+	lines = append(lines, styleMuted.Render(truncate("  All Implemented ADRs are automatically included", innerW)))
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) appendModalError(b *strings.Builder, innerW int) {

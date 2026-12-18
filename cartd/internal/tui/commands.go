@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -227,7 +228,31 @@ func commitSpecFileCmd(repoDir, specPath string, status SpecGitStatus) tea.Cmd {
 	}
 }
 
-func startAnalysisPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, specPath string) tea.Cmd {
+func sortedUniqueStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func startAnalysisPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prompt, specPath string, adrIDs []string) tea.Cmd {
 	return func() tea.Msg {
 		rows, cols := rpc.TerminalSize(os.Stdin)
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
@@ -240,6 +265,7 @@ func startAnalysisPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prom
 			Cols:     cols,
 			Prompt:   prompt,
 			SpecPath: specPath,
+			AdrIds:   sortedUniqueStrings(adrIDs),
 		})
 		if err != nil {
 			return analyzePTYStartedMsg{specPath: specPath, err: err}
@@ -262,7 +288,7 @@ func startPlanningPTYCmd(client cartv1.CartServiceClient, harness, repoDir, prom
 			Prompt:   prompt,
 			PlanPath: planPath,
 			SpecPath: specPath,
-			AdrIds:   append([]string(nil), adrIDs...),
+			AdrIds:   sortedUniqueStrings(adrIDs),
 		})
 		if err != nil {
 			return planPTYStartedMsg{planPath: planPath, err: err}
@@ -340,7 +366,7 @@ func startADRProposePTYCmd(client cartv1.CartServiceClient, harness, repoDir, pr
 			Cols:    cols,
 			Prompt:  prompt,
 			AdrPath: adrPath,
-			AdrIds:  append([]string(nil), adrIDs...),
+			AdrIds:  sortedUniqueStrings(adrIDs),
 		})
 		if err != nil {
 			return adrProposePTYStartedMsg{adrPath: adrPath, err: err}
