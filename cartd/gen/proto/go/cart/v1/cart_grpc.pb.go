@@ -32,6 +32,10 @@ const (
 	CartService_StartPTY_FullMethodName           = "/cart.v1.CartService/StartPTY"
 	CartService_AttachPTY_FullMethodName          = "/cart.v1.CartService/AttachPTY"
 	CartService_CleanRun_FullMethodName           = "/cart.v1.CartService/CleanRun"
+	CartService_ListADRs_FullMethodName           = "/cart.v1.CartService/ListADRs"
+	CartService_GetADR_FullMethodName             = "/cart.v1.CartService/GetADR"
+	CartService_TransitionADR_FullMethodName      = "/cart.v1.CartService/TransitionADR"
+	CartService_ValidateADRs_FullMethodName       = "/cart.v1.CartService/ValidateADRs"
 )
 
 // CartServiceClient is the client API for CartService service.
@@ -51,6 +55,10 @@ type CartServiceClient interface {
 	StartPTY(ctx context.Context, in *StartPTYRequest, opts ...grpc.CallOption) (*StartPTYResponse, error)
 	AttachPTY(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PTYFrame, PTYFrame], error)
 	CleanRun(ctx context.Context, in *CleanRunRequest, opts ...grpc.CallOption) (*CleanRunResponse, error)
+	ListADRs(ctx context.Context, in *ListADRsRequest, opts ...grpc.CallOption) (*ListADRsResponse, error)
+	GetADR(ctx context.Context, in *GetADRRequest, opts ...grpc.CallOption) (*GetADRResponse, error)
+	TransitionADR(ctx context.Context, in *TransitionADRRequest, opts ...grpc.CallOption) (*TransitionADRResponse, error)
+	ValidateADRs(ctx context.Context, in *ValidateADRsRequest, opts ...grpc.CallOption) (*ValidateADRsResponse, error)
 }
 
 type cartServiceClient struct {
@@ -203,6 +211,46 @@ func (c *cartServiceClient) CleanRun(ctx context.Context, in *CleanRunRequest, o
 	return out, nil
 }
 
+func (c *cartServiceClient) ListADRs(ctx context.Context, in *ListADRsRequest, opts ...grpc.CallOption) (*ListADRsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListADRsResponse)
+	err := c.cc.Invoke(ctx, CartService_ListADRs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cartServiceClient) GetADR(ctx context.Context, in *GetADRRequest, opts ...grpc.CallOption) (*GetADRResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetADRResponse)
+	err := c.cc.Invoke(ctx, CartService_GetADR_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cartServiceClient) TransitionADR(ctx context.Context, in *TransitionADRRequest, opts ...grpc.CallOption) (*TransitionADRResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(TransitionADRResponse)
+	err := c.cc.Invoke(ctx, CartService_TransitionADR_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cartServiceClient) ValidateADRs(ctx context.Context, in *ValidateADRsRequest, opts ...grpc.CallOption) (*ValidateADRsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ValidateADRsResponse)
+	err := c.cc.Invoke(ctx, CartService_ValidateADRs_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CartServiceServer is the server API for CartService service.
 // All implementations must embed UnimplementedCartServiceServer
 // for forward compatibility.
@@ -220,6 +268,10 @@ type CartServiceServer interface {
 	StartPTY(context.Context, *StartPTYRequest) (*StartPTYResponse, error)
 	AttachPTY(grpc.BidiStreamingServer[PTYFrame, PTYFrame]) error
 	CleanRun(context.Context, *CleanRunRequest) (*CleanRunResponse, error)
+	ListADRs(context.Context, *ListADRsRequest) (*ListADRsResponse, error)
+	GetADR(context.Context, *GetADRRequest) (*GetADRResponse, error)
+	TransitionADR(context.Context, *TransitionADRRequest) (*TransitionADRResponse, error)
+	ValidateADRs(context.Context, *ValidateADRsRequest) (*ValidateADRsResponse, error)
 	mustEmbedUnimplementedCartServiceServer()
 }
 
@@ -268,6 +320,18 @@ func (UnimplementedCartServiceServer) AttachPTY(grpc.BidiStreamingServer[PTYFram
 }
 func (UnimplementedCartServiceServer) CleanRun(context.Context, *CleanRunRequest) (*CleanRunResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CleanRun not implemented")
+}
+func (UnimplementedCartServiceServer) ListADRs(context.Context, *ListADRsRequest) (*ListADRsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListADRs not implemented")
+}
+func (UnimplementedCartServiceServer) GetADR(context.Context, *GetADRRequest) (*GetADRResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetADR not implemented")
+}
+func (UnimplementedCartServiceServer) TransitionADR(context.Context, *TransitionADRRequest) (*TransitionADRResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method TransitionADR not implemented")
+}
+func (UnimplementedCartServiceServer) ValidateADRs(context.Context, *ValidateADRsRequest) (*ValidateADRsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ValidateADRs not implemented")
 }
 func (UnimplementedCartServiceServer) mustEmbedUnimplementedCartServiceServer() {}
 func (UnimplementedCartServiceServer) testEmbeddedByValue()                     {}
@@ -506,6 +570,78 @@ func _CartService_CleanRun_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CartService_ListADRs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListADRsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CartServiceServer).ListADRs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CartService_ListADRs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CartServiceServer).ListADRs(ctx, req.(*ListADRsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CartService_GetADR_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetADRRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CartServiceServer).GetADR(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CartService_GetADR_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CartServiceServer).GetADR(ctx, req.(*GetADRRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CartService_TransitionADR_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TransitionADRRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CartServiceServer).TransitionADR(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CartService_TransitionADR_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CartServiceServer).TransitionADR(ctx, req.(*TransitionADRRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _CartService_ValidateADRs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ValidateADRsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CartServiceServer).ValidateADRs(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CartService_ValidateADRs_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CartServiceServer).ValidateADRs(ctx, req.(*ValidateADRsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // CartService_ServiceDesc is the grpc.ServiceDesc for CartService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -556,6 +692,22 @@ var CartService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CleanRun",
 			Handler:    _CartService_CleanRun_Handler,
+		},
+		{
+			MethodName: "ListADRs",
+			Handler:    _CartService_ListADRs_Handler,
+		},
+		{
+			MethodName: "GetADR",
+			Handler:    _CartService_GetADR_Handler,
+		},
+		{
+			MethodName: "TransitionADR",
+			Handler:    _CartService_TransitionADR_Handler,
+		},
+		{
+			MethodName: "ValidateADRs",
+			Handler:    _CartService_ValidateADRs_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{
