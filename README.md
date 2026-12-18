@@ -227,6 +227,8 @@ Clean up a run's exported `cart/<run-id>/*` branches once you are done:
 
 `cart` separates long-lived execution state (`cartd`) from thin, transport-agnostic clients (`cart` CLI, `cart tui`, and a deferred native GUI) over a single Protobuf/gRPC protocol.
 
+Architecture decisions (current state and planned changes) live in `docs/adr/` and can be listed with `cart adr list`.
+
 ```text
 +-------------------------------------------------------------------+
 |                   cartd (pure Go, CGO_ENABLED=0)                  |

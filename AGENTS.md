@@ -15,6 +15,14 @@ Never design or drift toward an open-ended, self-steering agent loop where explo
 - **Self-contained binaries:** Because `cart` is primarily a local developer tool, bundle maximum runtime infrastructure inside `cart`'s own binaries (embedded Starlark, embedded NATS JetStream, pure-Go TUI)—never require external databases, message brokers, container daemons, or auxiliary background services. Only standard `git` and the user's own unmodified vendor CLIs are external host prerequisites.
 - **Document discipline:** Keep `AGENTS.md` concise and invariant-driven. Update it only when project invariants, core vocabulary, or standing conventions change.
 - **Specification & roadmap documents:** `cart` creates specifications, design documents, and roadmap updates under `docs/cart/` (e.g., `docs/cart/YYYY-MM-DD-<slug>-spec.md`). Historical specifications (including `docs/superpowers/specs/` and prior documents under `docs/cart/`) are immutable and MUST NOT be edited in place; record changes or superseding decisions by creating a new document under `docs/cart/`.
+- **Architecture Decision Records (ADRs):** ADRs live in `docs/adr/`, are immutable (every architectural change is a new ADR), and change status only through the human-owned `cart adr approve|implement` lifecycle.
+
+## Documentation Map
+
+- `README.md` — User-facing overview, quickstart, and CLI/TUI reference.
+- `docs/adr/` — Single source of truth for current architecture (`implemented` ADRs) and planned changes (`approved` ADRs); list with `cart adr list [--status ...]` or TUI `A:ADRs`.
+- `docs/cart/` — Feature specifications, design documents, and roadmap records.
+- `docs/superpowers/` — Immutable historical specifications and plans.
 
 ## Core Vocabulary
 
