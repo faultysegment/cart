@@ -62,14 +62,14 @@ For interactive tasks—interactive requirements analysis, ADR proposals, LLM pl
 | --- | --- | --- |
 | **Interactive analysis** | `s` | Launch a full-screen "grill-with-doc" analysis session (`agy`, `claude`, `mock`, or `$SHELL`), optionally selecting related `approved` ADRs, producing a unique Markdown spec under `docs/cart/` (or `--spec`), then review/edit the spec and proceed directly to planning (`p`). |
 | **Interactive planning** | `p` | Launch a full-screen planning session (`agy`, `claude`, `mock`, or `$SHELL`) seeded with `cart`'s Plan DSL prompt, an optional approved spec (automatically carrying forward the active session's spec), and optional related `approved` ADRs, then evaluate `plan.star` on exit. |
-| **ADRs (`A:ADRs`)** | `A` | Open the ADR manager modal to browse `docs/adr/` decisions by status (`proposed`, `approved`, `implemented`), view or edit (`Enter`/`e`), propose a new `proposed` ADR interactively (`n`), approve (`a`) or mark implemented (`i`, with `c` to toggle `--commit`), and refresh (`r`). |
+| **ADRs (`A:ADRs`)** | `A` | Open the ADR manager modal to browse `docs/adr/` decisions by status (`proposed`, `approved`, `implemented`), view or edit (`Enter`/`e`), create a new `proposed` ADR interactively (`n: new ADR`), approve (`a`) or mark implemented (`i`, with `c` to toggle `--commit`), and refresh (`r`). |
 | **Evaluate, edit & run** | `n` | Open the plan review modal to inspect the compiled graph digest and preview, edit `plan.star` in `$VISUAL`/`$EDITOR` (`e`), toggle `--include-dirty` (`d`) or `--revalidate` (`v`), and approve/start (`Enter`). |
 | **Monitor & inspect** | `1`, `2`, `3` | Follow live run and node status updates; switch inspector tabs between Events (`1`), executor/oracle Log blobs (`2`), and branch Diffs or `plan.star` (`3`). |
 | **Gates & recovery** | `a`, `t`, `i`, `x` | Approve an awaiting gate (`a`), retry a paused node with a hint (`t`), open a paused-node shell (`i`) and verify or reopen the preserved worktree on failure, or reject a run to replan (`x`). |
 | **Harnesses** | `d` | Open the Doctor modal to check harness readiness, acknowledge legal/ToS risk (`k`), or run a vendor CLI's native login (`l`). |
 | **Apply & clean up** | `m`, `c` | Safely integrate a completed run's final branch (`m`, with `Ctrl+F` to toggle `--ff-only`), or remove exported `cart/<run-id>/*` branches (`c`). |
 
-> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, `A:ADRs` browsing and status transitions (`Enter`, `a`, `i`, `r`), and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`s`, `p`, `e`, local diff, `m`, and ADR `n: Propose`/`e: Edit`) are cleanly disabled with a notice.
+> **Remote mode (`CART_REMOTE`):** Monitoring, log blobs, running local `.star` files, human actions, cleanup, `A:ADRs` browsing and status transitions (`Enter`, `a`, `i`, `r`), and harness `doctor`/`ack`/`login` all work over gRPC. Local-filesystem actions (`s`, `p`, `e`, local diff, `m`, and ADR `n: new ADR`/`e: Edit`) are cleanly disabled with a notice.
 
 ### 3. Headless CLI Workflow
 
