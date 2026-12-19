@@ -170,15 +170,24 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 				ns.Status = StatusRetrying
 				next.Nodes[ev.NodeID] = ns
 				next.Status = RunRunning
-				cmds = append(cmds, Command{
-					Kind:           CmdRunExecutor,
-					RunID:          next.RunID,
-					NodeID:         ev.NodeID,
-					Attempt:        ns.Attempt,
-					Executor:       ns.Executor,
-					FailureSummary: ns.LastError,
-					HumanHint:      ev.Hint,
-				})
+				if ns.Kind == plan.KindJoin {
+					cmds = append(cmds, Command{
+						Kind:    CmdRunJoin,
+						RunID:   next.RunID,
+						NodeID:  ev.NodeID,
+						Attempt: ns.Attempt,
+					})
+				} else {
+					cmds = append(cmds, Command{
+						Kind:           CmdRunExecutor,
+						RunID:          next.RunID,
+						NodeID:         ev.NodeID,
+						Attempt:        ns.Attempt,
+						Executor:       ns.Executor,
+						FailureSummary: ns.LastError,
+						HumanHint:      ev.Hint,
+					})
+				}
 			}
 		case ActionRejectToReplan:
 			next.Status = RunStopped
@@ -250,9 +259,10 @@ func scheduleReady(next *RunState) []Command {
 			ns.Status = StatusRunning
 			next.Nodes[id] = ns
 			cmds = append(cmds, Command{
-				Kind:   CmdRunJoin,
-				RunID:  next.RunID,
-				NodeID: id,
+				Kind:    CmdRunJoin,
+				RunID:   next.RunID,
+				NodeID:  id,
+				Attempt: 1,
 			})
 		case plan.KindGate:
 			ns.Status = StatusAwaitingHuman

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -181,5 +183,60 @@ func TestWorkQueueConcurrencyAndAck(t *testing.T) {
 	case <-done:
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for work queue jobs, processed=%d", processed.Load())
+	}
+}
+
+func TestWorkQueueNakBackoffPreventsTightSpin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+
+	var mu sync.Mutex
+	var times []time.Time
+	done := make(chan struct{})
+
+	stop, err := s.ConsumeWork(ctx, "backoff-worker", "work.backoff.test", 1, func(ctx context.Context, msg WorkMsg) error {
+		mu.Lock()
+		times = append(times, time.Now())
+		n := len(times)
+		mu.Unlock()
+		if n < 3 {
+			return errors.New("transient failure")
+		}
+		close(done)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ConsumeWork: %v", err)
+	}
+	defer stop()
+
+	if err := s.EnqueueWork(ctx, "work.backoff.test", "backoff-1", []byte(`{"id":1}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for retried work job")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) != 3 {
+		t.Fatalf("expected 3 deliveries, got %d", len(times))
+	}
+	d1 := times[1].Sub(times[0])
+	d2 := times[2].Sub(times[1])
+	if d1 < 150*time.Millisecond {
+		t.Fatalf("expected backoff before 2nd delivery (>=150ms), got %s (tight Nak spin)", d1)
+	}
+	if d2 < 300*time.Millisecond {
+		t.Fatalf("expected increasing backoff before 3rd delivery (>=300ms), got %s", d2)
 	}
 }

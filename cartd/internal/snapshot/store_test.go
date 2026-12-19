@@ -308,6 +308,96 @@ func TestJoinTreesMultiParentCommitAndMergeDiffs(t *testing.T) {
 	}
 }
 
+func TestJoinTreesWithDeletions(t *testing.T) {
+	for _, objectFormat := range []string{"sha1", "sha256"} {
+		t.Run(objectFormat, func(t *testing.T) {
+			ctx := context.Background()
+			userRepo := t.TempDir()
+			mustWrite(t, filepath.Join(userRepo, "README.md"), "initial readme\n")
+			mustWrite(t, filepath.Join(userRepo, "docs", "old", "legacy spec.md"), "legacy content\n")
+			mustWrite(t, filepath.Join(userRepo, "docs", "old", "legacy-plan.md"), "legacy plan\n")
+			runGit(t, userRepo, "init", "--object-format="+objectFormat, "-b", "main")
+			runGit(t, userRepo, "add", "-A")
+			runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+			st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rootCommit, rootTree, err := st.CaptureRoot(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orphanBase, err := st.CreateOrphanBase(ctx, rootTree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wtA := filepath.Join(t.TempDir(), "wt-a")
+			wtB := filepath.Join(t.TempDir(), "wt-b")
+			if err := st.ProvisionWorktree(ctx, wtA, orphanBase); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = st.RemoveWorktree(ctx, wtA) }()
+			if err := st.ProvisionWorktree(ctx, wtB, orphanBase); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = st.RemoveWorktree(ctx, wtB) }()
+
+			// Branch A deletes the entire docs/old subtree and writes a migrated spec.
+			if err := os.RemoveAll(filepath.Join(wtA, "docs", "old")); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, filepath.Join(wtA, "docs", "new", "migrated.md"), "migrated content\n")
+
+			// Branch B edits README.md independently.
+			mustWrite(t, filepath.Join(wtB, "README.md"), "updated readme\n")
+
+			treeA, err := st.CaptureWorkspace(ctx, wtA, rootTree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			treeB, err := st.CaptureWorkspace(ctx, wtB, rootTree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitA, _, err := st.RecordAcceptedStep(ctx, "run-del-"+objectFormat, "a", []string{rootCommit}, treeA, "executor:mock", "a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitB, _, err := st.RecordAcceptedStep(ctx, "run-del-"+objectFormat, "b", []string{rootCommit}, treeB, "executor:mock", "b")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			joinedTree, err := st.JoinTrees(ctx, rootTree, []string{treeA, treeB})
+			if err != nil {
+				t.Fatalf("JoinTrees with deletions: %v", err)
+			}
+			_, joinBranch, err := st.RecordAcceptedStep(ctx, "run-del-"+objectFormat, "join-1", []string{commitA, commitB}, joinedTree, "cart:join", "join a b")
+			if err != nil {
+				t.Fatalf("RecordAcceptedStep(join): %v", err)
+			}
+
+			files, err := st.ListTreeFiles(ctx, joinedTree)
+			if err != nil {
+				t.Fatalf("ListTreeFiles: %v", err)
+			}
+			for _, f := range files {
+				if strings.HasPrefix(f, "docs/old/") {
+					t.Fatalf("expected deleted path %q to be absent from joined tree, got files=%v", f, files)
+				}
+			}
+			if got := runGit(t, userRepo, "show", joinBranch+":docs/new/migrated.md"); got != "migrated content" {
+				t.Fatalf("joined branch missing migrated file: %q", got)
+			}
+			if got := runGit(t, userRepo, "show", joinBranch+":README.md"); got != "updated readme" {
+				t.Fatalf("joined branch missing README update: %q", got)
+			}
+		})
+	}
+}
+
 func TestVerifyBoundariesRejectsChainedSymlinkEscape(t *testing.T) {
 	ctx := context.Background()
 	userRepo := initUserRepo(t)

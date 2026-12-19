@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -31,6 +32,8 @@ func (s *Store) JoinTrees(ctx context.Context, lcaTreeSHA string, branchTreeSHAs
 	}
 
 	touched := make(map[string]int)
+	var deletions []Change
+	var updates []Change
 	for i, branchTree := range branchTreeSHAs {
 		changes, err := s.diffTreeRaw(ctx, lcaTreeSHA, branchTree)
 		if err != nil {
@@ -42,15 +45,25 @@ func (s *Store) JoinTrees(ctx context.Context, lcaTreeSHA string, branchTreeSHAs
 			}
 			touched[ch.Path] = i
 			if ch.Status == "D" {
-				if _, err := s.runGit(ctx, "", env, "--git-dir", s.bareDir, "update-index", "--force-remove", "--", ch.Path); err != nil {
-					return "", fmt.Errorf("join remove %q: %w", ch.Path, err)
-				}
+				deletions = append(deletions, ch)
 			} else {
-				spec := fmt.Sprintf("%s,%s,%s", ch.NewMode, ch.NewSHA, ch.Path)
-				if _, err := s.runGit(ctx, "", env, "--git-dir", s.bareDir, "update-index", "--add", "--cacheinfo", spec); err != nil {
-					return "", fmt.Errorf("join apply %q: %w", ch.Path, err)
-				}
+				updates = append(updates, ch)
 			}
+		}
+	}
+
+	if len(deletions) > 0 || len(updates) > 0 {
+		var indexInfo bytes.Buffer
+		// Apply deletions before additions/modifications so file/directory replacements succeed
+		// cleanly in bare repositories without needing a work tree.
+		for _, ch := range deletions {
+			fmt.Fprintf(&indexInfo, "0 %s\t%s\x00", ch.NewSHA, ch.Path)
+		}
+		for _, ch := range updates {
+			fmt.Fprintf(&indexInfo, "%s %s\t%s\x00", ch.NewMode, ch.NewSHA, ch.Path)
+		}
+		if _, err := s.runGitWithStdin(ctx, "", env, indexInfo.Bytes(), "--git-dir", s.bareDir, "update-index", "-z", "--index-info"); err != nil {
+			return "", fmt.Errorf("join update-index: %w", err)
 		}
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -405,7 +406,13 @@ func (s *Store) ConsumeWork(
 			})
 			close(hbDone)
 			if err != nil {
-				_ = m.Nak()
+				numDelivered := uint64(1)
+				if meta, mErr := m.Metadata(); mErr == nil && meta.NumDelivered > 0 {
+					numDelivered = meta.NumDelivered
+				}
+				delay := workNakDelay(numDelivered)
+				log.Printf("work consumer %q subject %q delivery %d failed (retrying in %s): %v", consumerName, m.Subject(), numDelivered, delay, err)
+				_ = m.NakWithDelay(delay)
 				return
 			}
 			_ = m.Ack()
@@ -426,6 +433,24 @@ func (s *Store) ConsumeWork(
 		})
 	}
 	return stop, nil
+}
+
+func workNakDelay(numDelivered uint64) time.Duration {
+	const (
+		baseDelay = 250 * time.Millisecond
+		maxDelay  = 5 * time.Second
+	)
+	if numDelivered <= 1 {
+		return baseDelay
+	}
+	delay := baseDelay
+	for i := uint64(1); i < numDelivered; i++ {
+		if delay >= maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	return delay
 }
 
 // GetEffectCache retrieves a cached hermetic Oracle result by key.

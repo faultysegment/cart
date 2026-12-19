@@ -2256,3 +2256,94 @@ def plan(root):
 		t.Fatalf("expected downstream node s2 after gate to see human-promoted implemented ADR")
 	}
 }
+
+func TestOrchestratorJoinFailurePausesRunWithError(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	cfg.Harnesses["agy"].RiskAcked = true
+
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Construct a graph where two parallel branches write to the same file and then join,
+	// triggering a deterministic runtime JoinTrees conflict error.
+	graph := &plan.GraphIR{
+		Digest:   "join-conflict-digest",
+		RootID:   "root",
+		TargetID: "j1",
+		Order:    []string{"n1", "n2", "j1"},
+		Nodes: map[string]plan.NodeIR{
+			"n1": {
+				ID:         "n1",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				Goal:       "edit a/file.txt (branch 1)",
+				Inputs:     []string{"a/file.txt"},
+				AllowWrite: []string{"a/file.txt"},
+				Executor:   "agy",
+				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+				Retries:    0,
+			},
+			"n2": {
+				ID:         "n2",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				Goal:       "edit a/file.txt (branch 2)",
+				Inputs:     []string{"a/file.txt"},
+				AllowWrite: []string{"a/file.txt"},
+				Executor:   "agy",
+				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+				Retries:    0,
+			},
+			"j1": {
+				ID:        "j1",
+				Kind:      plan.KindJoin,
+				ParentIDs: []string{"n1", "n2"},
+				LCAID:     "root",
+			},
+		},
+	}
+
+	var calls atomic.Int32
+	fake := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if len(req.Command) > 0 && req.Command[0] == "sh" {
+			return &runner.ProcessResult{ExitCode: 0}, nil
+		}
+		n := calls.Add(1)
+		if err := os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte("edit-"+string(rune('0'+n))+"\n"), 0o644); err != nil {
+			return nil, err
+		}
+		return &runner.ProcessResult{ExitCode: 0}, nil
+	}}
+
+	orch := NewOrchestrator(cfg, st, fake, runner.DefaultRegistry())
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	runID, err := orch.StartRun(ctx, repo, graph, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	waitUntil(t, 5*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Status == RunPaused && rs.Nodes["j1"].Status == StatusPausedFailed
+	}, "join failure transitions j1 to paused_failed and run to paused")
+
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rs.Nodes["j1"].LastError, "join conflict") {
+		t.Fatalf("expected j1.LastError to contain 'join conflict', got %q", rs.Nodes["j1"].LastError)
+	}
+}

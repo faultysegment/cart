@@ -253,10 +253,15 @@ func (o *Orchestrator) RecoverRuns(ctx context.Context) error {
 					FailureSummary: ns.LastError,
 				})
 			case plan.KindJoin:
+				att := ns.Attempt
+				if att < 1 {
+					att = 1
+				}
 				_ = o.dispatchCommand(ctx, Command{
-					Kind:   CmdRunJoin,
-					RunID:  runID,
-					NodeID: id,
+					Kind:    CmdRunJoin,
+					RunID:   runID,
+					NodeID:  id,
+					Attempt: att,
 				})
 			}
 		}
@@ -867,8 +872,19 @@ func (o *Orchestrator) executeJoinCommand(ctx context.Context, cmd Command) erro
 	if err != nil {
 		return err
 	}
-	if rs.Nodes[cmd.NodeID].Status == StatusPassed {
+	if rs.Status == RunStopped || rs.Status == RunCompleted {
 		return nil
+	}
+	ns := rs.Nodes[cmd.NodeID]
+	if ns.Status == StatusPassed || ns.Status == StatusPausedFailed {
+		return nil
+	}
+	attempt := cmd.Attempt
+	if attempt < 1 {
+		attempt = ns.Attempt
+	}
+	if attempt < 1 {
+		attempt = 1
 	}
 	nodeIR := rs.Graph.Nodes[cmd.NodeID]
 	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
@@ -891,7 +907,15 @@ func (o *Orchestrator) executeJoinCommand(ctx context.Context, cmd Command) erro
 	}
 	joinedTree, err := snapStore.JoinTrees(ctx, lcaTree, branchTrees)
 	if err != nil {
-		return err
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, attempt), Event{
+			Type:      EventBoundaryChecked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   attempt,
+			Passed:    false,
+			Summary:   fmt.Sprintf("join failed: %v", err),
+			Timestamp: time.Now().UTC(),
+		})
 	}
 	commitSHA, branch, err := snapStore.RecordAcceptedStep(ctx, cmd.RunID, cmd.NodeID, parentCommits, joinedTree, "cart:join", "join "+strings.Join(nodeIR.ParentIDs, ", "))
 	if err != nil {
@@ -1042,7 +1066,11 @@ func (o *Orchestrator) dispatchCommand(ctx context.Context, cmd Command) error {
 		if err != nil {
 			return err
 		}
-		return o.store.EnqueueWork(ctx, "work.join", fmt.Sprintf("%s:%s:join", cmd.RunID, cmd.NodeID), raw)
+		att := cmd.Attempt
+		if att < 1 {
+			att = 1
+		}
+		return o.store.EnqueueWork(ctx, "work.join", fmt.Sprintf("%s:%s:%d:join", cmd.RunID, cmd.NodeID, att), raw)
 	case CmdRunExecutor:
 		raw, err := json.Marshal(cmd)
 		if err != nil {
