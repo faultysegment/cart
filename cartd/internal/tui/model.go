@@ -725,7 +725,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case adrProposePTYStartedMsg:
 		if msg.err != nil {
-			m.setStatus("Start ADR propose PTY failed: "+msg.err.Error(), true)
+			m.setStatus("Start New ADR PTY failed: "+msg.err.Error(), true)
 			return m, nil
 		}
 		m.modal = ModalNone
@@ -736,7 +736,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case adrProposePTYExitedMsg:
 		if msg.err != nil {
-			m.setStatus("ADR propose PTY error: "+msg.err.Error(), true)
+			m.setStatus("New ADR PTY error: "+msg.err.Error(), true)
 		}
 		ref := strings.TrimSpace(msg.adrPath)
 		id := ref
@@ -1446,7 +1446,7 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, getADRCmd(m.client, m.cfg.RepoDir, sel.GetId())
 		case "n":
 			if m.cfg.IsRemote {
-				m.setStatus("Remote mode (CART_REMOTE): proposing a new ADR via local PTY is disabled.", true)
+				m.setStatus("Remote mode (CART_REMOTE): creating a new ADR via local PTY is disabled.", true)
 				return m, nil
 			}
 			return m, m.openADRProposeModal("")

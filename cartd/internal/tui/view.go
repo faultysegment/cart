@@ -725,7 +725,7 @@ func (m *Model) renderModal(lay uiLayout) string {
 
 	case ModalADRs:
 		b.WriteString(styleTitle.Render(truncate("Architecture Decision Records (ADRs)", innerW)) + "\n")
-		footer := "↑/↓: select  •  Enter: view  •  n: propose  •  a: approve  •  i: implement  •  c: commit  •  r: refresh  •  Esc: close"
+		footer := "↑/↓: select  •  Enter: view  •  n: new ADR  •  a: approve  •  i: implement  •  c: commit  •  r: refresh  •  Esc: close"
 		wrapW := modalW - 4
 		if wrapW < innerW {
 			wrapW = innerW
@@ -819,7 +819,7 @@ func (m *Model) renderModal(lay uiLayout) string {
 			bodyLines = append(bodyLines, styleMuted.Render(truncate("(loading ADRs...)", innerW)))
 		} else if len(m.adrs) == 0 {
 			if maxRows > 0 || len(bodyLines) == 0 {
-				emptyMsg := "(no ADRs yet — press 'n' to propose one)"
+				emptyMsg := "(no ADRs yet — press 'n' to create a new ADR)"
 				if m.cfg.IsRemote {
 					emptyMsg = "(no ADRs found)"
 				}
@@ -906,17 +906,17 @@ func (m *Model) renderModal(lay uiLayout) string {
 		}
 
 	case ModalADRPropose:
-		b.WriteString(styleTitle.Render(truncate("Propose New ADR (StartPTY ADR_PROPOSE)", innerW)) + "\n\n")
+		b.WriteString(styleTitle.Render(truncate("New ADR (StartPTY ADR_PROPOSE)", innerW)) + "\n\n")
 		label0 := "  Topic / title (optional):"
 		label1 := "  ADR file path:           "
-		label3 := "  Propose harness:         "
+		label3 := "  ADR harness:             "
 		switch m.adrProposeFocusField {
 		case 0:
 			label0 = "▸ Topic / title (optional):"
 		case 1:
 			label1 = "▸ ADR file path:           "
 		case 3:
-			label3 = "▸ Propose harness:         "
+			label3 = "▸ ADR harness:             "
 		}
 		harness := "shell"
 		if m.planHarnessIdx >= 0 && m.planHarnessIdx < len(m.planHarnesses) {
@@ -927,7 +927,7 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(m.renderADRPickerField(m.adrProposeFocusField == 2, innerW) + "\n")
 		b.WriteString(fmt.Sprintf("%s < %s >  (←/→)\n\n", label3, harness))
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch ADR propose PTY  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch New ADR PTY  •  Esc: cancel"))
 	}
 
 	box := styleModal.Width(modalW).Render(b.String())
