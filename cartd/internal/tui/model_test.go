@@ -2705,10 +2705,14 @@ func TestModelADRsFooterOpenListNavigationValidationErrorsAndRefresh(t *testing.
 		"2026-12-18", "Use gRPC Control Plane",
 		"Validation errors (1):", "docs/adr/bad-name.md",
 		"--commit=false",
+		"n: new ADR",
 	} {
 		if !strings.Contains(v, want) {
 			t.Fatalf("expected ModalADRs view to contain %q, got:\n%s", want, v)
 		}
+	}
+	if strings.Contains(v, "n: propose") {
+		t.Fatalf("expected ModalADRs view not to contain stale 'n: propose', got:\n%s", v)
 	}
 
 	// Navigation via j/k/up/down with clamping.
@@ -3009,6 +3013,25 @@ func TestModelADRProposeFlowAutoPathLockHarnessAndReviewOnExit(t *testing.T) {
 	if got := m.adrPathInput.Value(); got != "docs/adr/2026-12-18-adr.md" {
 		t.Fatalf("expected initial auto ADR path 'docs/adr/2026-12-18-adr.md', got %q", got)
 	}
+	proposeView := m.View()
+	for _, want := range []string{
+		"New ADR (StartPTY ADR_PROPOSE)",
+		"ADR harness:",
+		"Enter: launch New ADR PTY",
+	} {
+		if !strings.Contains(proposeView, want) {
+			t.Fatalf("expected ModalADRPropose view at 120x34 to contain %q, got:\n%s", want, proposeView)
+		}
+	}
+	for _, stale := range []string{
+		"Propose New ADR",
+		"Propose harness:",
+		"launch ADR propose PTY",
+	} {
+		if strings.Contains(proposeView, stale) {
+			t.Fatalf("expected ModalADRPropose view at 120x34 not to contain stale %q, got:\n%s", stale, proposeView)
+		}
+	}
 
 	// Typing topic in Field 0 live-updates Field 1 via adr.GeneratePath (with collision handling).
 	if err := os.MkdirAll(filepath.Join(repo, "docs/adr"), 0o755); err != nil {
@@ -3029,6 +3052,9 @@ func TestModelADRProposeFlowAutoPathLockHarnessAndReviewOnExit(t *testing.T) {
 	_, _ = m.Update(keyMsg("shift+tab"))
 	if m.adrProposeFocusField != 3 {
 		t.Fatalf("expected adrProposeFocusField=3 after Shift+Tab, got %d", m.adrProposeFocusField)
+	}
+	if focusedHarnessView := m.View(); !strings.Contains(focusedHarnessView, "▸ ADR harness:") || strings.Contains(focusedHarnessView, "Propose harness:") {
+		t.Fatalf("expected focused ADR harness label in ModalADRPropose, got:\n%s", focusedHarnessView)
 	}
 	if _, bcmd := m.Update(textinput.Blink()); bcmd != nil {
 		t.Fatal("expected nil blink cmd on ModalADRPropose harness selector (field 3)")
@@ -3072,6 +3098,9 @@ func TestModelADRProposeFlowAutoPathLockHarnessAndReviewOnExit(t *testing.T) {
 	drainCmd(m, cmd)
 	if m.modal != ModalADRPropose || !m.statusErr || !strings.Contains(m.View(), "harness not ready") {
 		t.Fatalf("expected StartPTY error shown in ModalADRPropose, modal=%v err=%v view:\n%s", m.modal, m.statusErr, m.View())
+	}
+	if !strings.Contains(m.statusMsg, "Start New ADR PTY failed:") || strings.Contains(m.statusMsg, "Start ADR propose PTY failed:") {
+		t.Fatalf("expected Start New ADR PTY failed error message, got %q", m.statusMsg)
 	}
 	fc.startPTYErr = nil
 
@@ -3151,10 +3180,13 @@ func TestModelADRRemoteModeAllowsRPCAndGuardsLocalActions(t *testing.T) {
 		t.Fatalf("expected ModalADRs loaded remotely, modal=%v adrs=%d", m.modal, len(m.adrs))
 	}
 
-	// 'n' (propose) is blocked with remote-mode notice.
+	// 'n' (new ADR) is blocked with remote-mode notice.
 	_, _ = m.Update(keyMsg("n"))
-	if m.modal != ModalADRs || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") {
-		t.Fatalf("expected remote guard for 'n' in ModalADRs, modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	if m.modal != ModalADRs || !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "remote") || !strings.Contains(m.statusMsg, "creating a new ADR") || strings.Contains(m.statusMsg, "proposing a new ADR") {
+		t.Fatalf("expected remote guard for 'n' in ModalADRs mentioning 'creating a new ADR', modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+	if len(fc.startPTYCalls) != 0 {
+		t.Fatalf("expected 0 StartPTY calls when remote guard blocks 'n', got %d", len(fc.startPTYCalls))
 	}
 
 	// 'a' (approve) works remotely over gRPC.
@@ -3258,9 +3290,74 @@ func TestModelADRModalsRenderCleanlyAtZeroAndNarrowSizes(t *testing.T) {
 		// ModalADRPropose
 		m.openADRProposeModal("")
 		v = m.View()
-		if v == "" || !strings.Contains(v, "Propose New ADR") {
+		if v == "" || !strings.Contains(v, "New ADR") {
 			t.Fatalf("ModalADRPropose failed to render cleanly at %dx%d:\n%s", sz[0], sz[1], v)
 		}
+		if strings.Contains(v, "Propose New ADR") {
+			t.Fatalf("ModalADRPropose rendered stale 'Propose New ADR' at %dx%d:\n%s", sz[0], sz[1], v)
+		}
+	}
+}
+
+func TestModelADRNewADREmptyStateAndPTYErrorNotices(t *testing.T) {
+	// Local mode empty state in ModalADRs displays renamed hint and footer.
+	fc := newFakeCartClient()
+	m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+
+	_, cmd := m.Update(keyMsg("A"))
+	drainCmd(m, cmd)
+	if m.modal != ModalADRs {
+		t.Fatalf("expected ModalADRs, got %v", m.modal)
+	}
+	v := m.View()
+	for _, want := range []string{
+		"n: new ADR",
+		"(no ADRs yet — press 'n' to create a new ADR)",
+	} {
+		if !strings.Contains(v, want) {
+			t.Fatalf("expected local empty ModalADRs view to contain %q, got:\n%s", want, v)
+		}
+	}
+	for _, stale := range []string{
+		"n: propose",
+		"press 'n' to propose one",
+	} {
+		if strings.Contains(v, stale) {
+			t.Fatalf("expected local empty ModalADRs view not to contain stale %q, got:\n%s", stale, v)
+		}
+	}
+
+	// Remote mode empty state in ModalADRs preserves '(no ADRs found)' while using updated footer.
+	mRemote := NewModel(fc, Config{RepoDir: "/remote/repo", PlanPath: "plan.star", IsRemote: true})
+	mRemote.exec = &fakeExecFactory{}
+	drainCmd(mRemote, mRemote.Init())
+	_, _ = mRemote.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	_, cmd = mRemote.Update(keyMsg("A"))
+	drainCmd(mRemote, cmd)
+	vRemote := mRemote.View()
+	if !strings.Contains(vRemote, "(no ADRs found)") || !strings.Contains(vRemote, "n: new ADR") || strings.Contains(vRemote, "n: propose") {
+		t.Fatalf("unexpected remote empty ModalADRs view:\n%s", vRemote)
+	}
+
+	// adrProposePTYStartedMsg and adrProposePTYExitedMsg error notices use 'New ADR PTY' phrasing.
+	m.openADRProposeModal("")
+	_, _ = m.Update(adrProposePTYStartedMsg{err: errors.New("dial failed")})
+	if m.modal != ModalADRPropose || !m.statusErr || !strings.Contains(m.statusMsg, "Start New ADR PTY failed:") || strings.Contains(m.statusMsg, "Start ADR propose PTY failed:") {
+		t.Fatalf("unexpected adrProposePTYStartedMsg error state: modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+
+	m.setStatus("", false)
+	_, cmd = m.Update(adrProposePTYExitedMsg{
+		adrPath:  "docs/adr/2026-12-19-new-topic.md",
+		exitCode: 1,
+		err:      errors.New("pty stream closed"),
+	})
+	drainCmd(m, cmd)
+	if !m.statusErr || !strings.Contains(m.statusMsg, "New ADR PTY error:") || strings.Contains(m.statusMsg, "ADR propose PTY error:") {
+		t.Fatalf("unexpected adrProposePTYExitedMsg error state: err=%v msg=%q", m.statusErr, m.statusMsg)
 	}
 }
 
