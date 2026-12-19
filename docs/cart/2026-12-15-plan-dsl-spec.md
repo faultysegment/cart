@@ -1,8 +1,11 @@
-# Plan DSL & Execution Graph Compilation Design
+# Specification: Plan DSL & Execution Graph Compilation
 
-**Date:** 2026-12-15  
-**Status:** Approved  
-**Scope:** The pure functional Plan DSL syntax, core Snapshot-dataflow primitives, static validation rules, and compilation into a frozen Execution Graph.
+- **Date:** 2026-12-15
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-15-plan-dsl-spec.md`
+- **Scope:** The pure functional Plan DSL syntax, core Snapshot-dataflow primitives, static validation rules, and compilation into a frozen Execution Graph.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-15-plan-dsl-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-starlark-plan-frozen-graph` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -28,7 +31,7 @@ In `cart`, an LLM planner translates a task into a **Plan** that a human reviews
 ### Non-Goals
 - Direct manual editing of the expanded Execution Graph (edits happen in the Plan source, which is re-evaluated into a fresh graph).
 - General-purpose scripting, package imports, filesystem inspection, or network access inside Plans.
-- Deciding `cart`'s implementation language, Snapshot storage backend, or Open Architectural Questions #1–#5 in [AGENTS.md](../../../AGENTS.md).
+- Deciding `cart`'s implementation language, Snapshot storage backend, or Open Architectural Questions #1–#5 in [AGENTS.md](../../AGENTS.md).
 
 ### Anti-Goals
 - **No implicit parallel merges:** Two parallel branches can never silently overwrite each other or trigger hidden runtime merges.
@@ -39,7 +42,7 @@ In `cart`, an LLM planner translates a task into a **Plan** that a human reviews
 
 ## Constraints
 
-- Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 1–5 (deterministic control flow, pure Plan → frozen Execution Graph, cacheable effects, immutable Snapshots, external Oracles).
+- Must uphold [AGENTS.md](../../AGENTS.md) Invariants 1–5 (deterministic control flow, pure Plan → frozen Execution Graph, cacheable effects, immutable Snapshots, external Oracles).
 - Must remain compatible with a future Go or Rust implementation of `cart` (both have mature embedded Starlark runtimes: `go.starlark.net` and `starlark-rust`).
 
 ---
@@ -82,7 +85,7 @@ A Plan defines a pure entrypoint `plan(root)` that accepts the initial immutable
   - `goal`: narrow task description for the Executor.
   - `inputs`: explicit read slice (paths/globs from `base`, plus optional upstream read-only artifacts).
   - `allow_write`: explicit write boundary (paths/globs the Executor is permitted to create, modify, or delete; empty list `[]` for read-only/analysis nodes).
-  - `executor`: target harness identifier (matching an enabled harness from the [Executor Harnesses design](./2026-12-14-executor-harnesses-design.md), with optional model/profile parameters).
+  - `executor`: target harness identifier (matching an enabled harness from the [Executor Harnesses design](./2026-12-14-executor-harnesses-spec.md), with optional model/profile parameters).
   - `oracle`: objective external verification check gating acceptance of the candidate Snapshot.
   - `retries`: bounded non-negative integer retry limit on formal-boundary or Oracle failure.
 
@@ -97,10 +100,10 @@ A Plan defines a pure entrypoint `plan(root)` that accepts the initial immutable
   - Produces a single verified `Snapshot` gated by formal boundaries and its own external Oracle.
 
 - **`gate(id, base, prompt, inspect=[...]) -> Snapshot`** — Planned human checkpoint (zero LLM):
-  - Suspends downstream execution (`awaiting_human`) until a human reviews the Snapshot diff and either approves, applies manual edits via a scoped PTY shell and approves, or rejects into a Plan revision with prefix replay (see [Human Intervention & Gates design](./2026-12-15-human-intervention-and-gates-design.md)).
+  - Suspends downstream execution (`awaiting_human`) until a human reviews the Snapshot diff and either approves, applies manual edits via a scoped PTY shell and approves, or rejects into a Plan revision with prefix replay (see [Human Intervention & Gates design](./2026-12-15-human-intervention-and-gates-spec.md)).
 
 - **Oracle builders (minimal core):**
-  - Declarative pure constructors `cmd(command, ...)` (non-hermetic by default; never cross-run cached), `hermetic(oracle, env_vars=[...], toolchain=[...])` (explicit opt-in to `CART_EFFECT_CACHE` with declared environment fingerprint), and combinators such as `all_of(...)` (see [Oracle, Non-Hermetic Checks & Prototype Scope](./2026-12-16-oracle-hermeticity-and-prototype-scope-design.md)).
+  - Declarative pure constructors `cmd(command, ...)` (non-hermetic by default; never cross-run cached), `hermetic(oracle, env_vars=[...], toolchain=[...])` (explicit opt-in to `CART_EFFECT_CACHE` with declared environment fingerprint), and combinators such as `all_of(...)` (see [Oracle, Non-Hermetic Checks & Prototype Scope](./2026-12-16-oracle-hermeticity-and-prototype-scope-spec.md)).
 
 ### 3. Example Plan Sketch
 ```python

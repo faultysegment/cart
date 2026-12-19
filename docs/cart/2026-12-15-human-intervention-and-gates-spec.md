@@ -1,8 +1,11 @@
-# Human Intervention, Plan Flaws & Human Gates Design
+# Specification: Human Intervention, Plan Flaws & Human Gates
 
-**Date:** 2026-12-15  
-**Status:** Approved  
-**Scope:** Resolving Open Architectural Questions #2 (mid-run plan flaws) and #5 (human-intervention UX) from [AGENTS.md](../../../AGENTS.md), plus explicit human-approval gate steps (`gate`) in the Execution Graph.
+- **Date:** 2026-12-15
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-15-human-intervention-and-gates-spec.md`
+- **Scope:** Resolving Open Architectural Questions #2 (mid-run plan flaws) and #5 (human-intervention UX) from [AGENTS.md](../../AGENTS.md), plus explicit human-approval gate steps (`gate`) in the Execution Graph.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-15-human-intervention-and-gates-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-human-gates-and-intervention` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -36,8 +39,8 @@ Because `cart` already treats `plan.star` as the single source of truth, records
 
 ## Constraints
 
-- Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 1–5 (especially frozen approved graphs, replayable Run Log, immutable Snapshots, and external Oracles).
-- Must integrate cleanly with `cartd`'s workflow-scoped PTY sessions ([Daemon & Client Architecture](./2026-12-15-daemon-client-architecture-design.md)), Starlark primitives ([Plan DSL](./2026-12-15-plan-dsl-design.md)), and per-step exported Git branches ([Snapshot Backend](./2026-12-15-snapshot-backend-design.md)).
+- Must uphold [AGENTS.md](../../AGENTS.md) Invariants 1–5 (especially frozen approved graphs, replayable Run Log, immutable Snapshots, and external Oracles).
+- Must integrate cleanly with `cartd`'s workflow-scoped PTY sessions ([Daemon & Client Architecture](./2026-12-15-daemon-client-architecture-spec.md)), Starlark primitives ([Plan DSL](./2026-12-15-plan-dsl-spec.md)), and per-step exported Git branches ([Snapshot Backend](./2026-12-15-snapshot-backend-spec.md)).
 
 ---
 
@@ -82,7 +85,7 @@ When a Node pauses (`paused:failed` or `paused:blocked`), `cart-gui` and `cart` 
    - Upon `Approve & Freeze` of the revised graph, `cartd` **replays every unchanged upstream Node from the Run Log** (matching node contract + input Snapshot digest; zero redundant LLM calls) and executes only from the first diverged Node onward.
 
 ### 3. Explicit Human Gate Steps (`gate`) *(User Decision)*
-Add a fourth pure functional primitive to the Starlark Plan DSL ([Plan DSL design](./2026-12-15-plan-dsl-design.md)):
+Add a fourth pure functional primitive to the Starlark Plan DSL ([Plan DSL design](./2026-12-15-plan-dsl-spec.md)):
 
 ```python
 reviewed = gate(

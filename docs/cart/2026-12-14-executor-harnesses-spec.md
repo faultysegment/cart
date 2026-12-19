@@ -1,8 +1,11 @@
-# Executor Harnesses & EULA Boundary Design
+# Specification: Executor Harnesses & EULA Boundary
 
-**Date:** 2026-12-14  
-**Status:** Approved (updated: v1 local subprocess runner, no container daemon)  
-**Scope:** How `cart` integrates with subscription-backed, unmodified first-party LLM vendor coding harnesses locally without relying on direct pay-as-you-go LLM API keys.
+- **Date:** 2026-12-14
+- **Status:** Approved (updated: v1 local subprocess runner, no container daemon)
+- **Target File:** `docs/cart/2026-12-14-executor-harnesses-spec.md`
+- **Scope:** How `cart` integrates with subscription-backed, unmodified first-party LLM vendor coding harnesses locally without relying on direct pay-as-you-go LLM API keys.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-14-executor-harnesses-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-untrusted-executors-and-runners` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -44,7 +47,7 @@ This design establishes a neutral, EULA-safe Executor boundary behind a pluggabl
 ## Constraints
 
 - **Deployment model:** Local orchestrator running on a developer's own machine using that developer's own installed binaries and subscriptions.
-- **Architectural invariants:** Must uphold [AGENTS.md](../../../AGENTS.md) Invariants 1–5 (deterministic control flow, immutable Snapshots, clean-slate Nodes, formal boundaries, and external Oracles).
+- **Architectural invariants:** Must uphold [AGENTS.md](../../AGENTS.md) Invariants 1–5 (deterministic control flow, immutable Snapshots, clean-slate Nodes, formal boundaries, and external Oracles).
 
 ---
 

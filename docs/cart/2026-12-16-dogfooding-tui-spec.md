@@ -1,8 +1,11 @@
-# Dogfooding TUI (`cart tui`) Design — Milestone 2
+# Specification: Dogfooding TUI (`cart tui`) — Milestone 2
 
-**Date:** 2026-12-16
-**Status:** Approved
-**Scope:** Milestone 2 prototype interactive client (`cart tui`) and minimal daemon planning-PTY extension.
+- **Date:** 2026-12-16
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-16-dogfooding-tui-spec.md`
+- **Scope:** Milestone 2 prototype interactive client (`cart tui`) and minimal daemon planning-PTY extension.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-16-dogfooding-tui-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-interactive-pty-workflows-and-tui` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 

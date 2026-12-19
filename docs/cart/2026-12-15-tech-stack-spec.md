@@ -1,8 +1,11 @@
-# Tech Stack & Language Split Design
+# Specification: Tech Stack & Language Split
 
-**Date:** 2026-12-15  
-**Status:** Approved  
-**Scope:** Implementation languages, core libraries, and build/protocol boundary across the `cartd` daemon, headless CLI, and minimalist native GPU GUI client.
+- **Date:** 2026-12-15
+- **Status:** Approved
+- **Target File:** `docs/cart/2026-12-15-tech-stack-spec.md`
+- **Scope:** Implementation languages, core libraries, and build/protocol boundary across the `cartd` daemon, headless CLI, and minimalist native GPU GUI client.
+- **Origin:** Migrated from historical `docs/superpowers/specs/2026-12-15-tech-stack-design.md` (original date and body prose preserved).
+- **Related ADRs:** `2026-12-18-self-contained-pure-go-stack`, `2026-12-18-daemon-client-grpc-protocol` (see `docs/adr/` via `cart adr list` for current architecture and planned changes).
 
 ---
 
@@ -41,7 +44,7 @@ Splitting the backend/CLI in **Go** and the minimalist native GUI in **Rust (GPU
 ## Constraints
 
 - Must support **Linux** (Vulkan via Wayland/X11) and **macOS** (Metal) for `cart-gui`, and Linux/macOS for `cartd` + `cart` CLI.
-- Must compose cleanly with the [Executor Harnesses design](./2026-12-14-executor-harnesses-design.md), [Plan DSL design](./2026-12-15-plan-dsl-design.md), and updated [Daemon & Client Architecture design](./2026-12-15-daemon-client-architecture-design.md).
+- Must compose cleanly with the [Executor Harnesses design](./2026-12-14-executor-harnesses-spec.md), [Plan DSL design](./2026-12-15-plan-dsl-spec.md), and updated [Daemon & Client Architecture design](./2026-12-15-daemon-client-architecture-spec.md).
 
 ---
 
