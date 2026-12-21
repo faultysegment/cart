@@ -31,9 +31,10 @@ type BoundaryReport struct {
 	Violations []string
 }
 
-// VerifyBoundaries enforces formal write boundaries (allow_write) and rejects any symlink
-// (including multi-hop chained symlinks or symlink loops) escaping the workspace root,
-// purely on the host against Git trees.
+// VerifyBoundaries enforces formal write boundaries (allow_write), rejects newly added
+// or converted 160000 gitlink/submodule entries, and rejects any symlink (including
+// multi-hop chained symlinks or symlink loops) escaping the workspace root, purely on
+// the host against Git trees.
 func (s *Store) VerifyBoundaries(ctx context.Context, baseTreeSHA, candidateTreeSHA string, allowWrite []string) (*BoundaryReport, error) {
 	changes, err := s.diffTreeRaw(ctx, baseTreeSHA, candidateTreeSHA)
 	if err != nil {
@@ -48,6 +49,10 @@ func (s *Store) VerifyBoundaries(ctx context.Context, baseTreeSHA, candidateTree
 		if !plan.MatchAny(allowWrite, ch.Path) {
 			rep.Passed = false
 			rep.Violations = append(rep.Violations, fmt.Sprintf("path %q (%s) is outside allow_write %v", ch.Path, ch.Status, allowWrite))
+		}
+		if ch.NewMode == "160000" && ch.Status != "D" && ch.OldMode != "160000" {
+			rep.Passed = false
+			rep.Violations = append(rep.Violations, fmt.Sprintf("path %q (%s) introduces forbidden gitlink/submodule entry (mode 160000)", ch.Path, ch.Status))
 		}
 		if ch.NewMode == "120000" && ch.Status != "D" {
 			changedSymlinks[ch.Path] = true
