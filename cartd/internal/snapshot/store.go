@@ -1,12 +1,16 @@
 package snapshot
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -200,6 +204,449 @@ func (s *Store) RemoveWorktree(ctx context.Context, attemptDir string) error {
 	_, _ = s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "worktree", "remove", "--force", attemptDir)
 	_ = os.RemoveAll(attemptDir)
 	_, _ = s.runGit(ctx, "", nil, "--git-dir", s.bareDir, "worktree", "prune")
+	return nil
+}
+
+// MaterializeTree exports treeSHA from cartd's private bare store into a fresh,
+// self-contained, history-free directory at targetDir with zero .git metadata,
+// zero bare-store references, and zero remotes.
+func (s *Store) MaterializeTree(ctx context.Context, targetDir string, treeSHA string) error {
+	if strings.TrimSpace(targetDir) == "" {
+		return fmt.Errorf("targetDir is required")
+	}
+	if strings.TrimSpace(treeSHA) == "" {
+		return fmt.Errorf("treeSHA is required")
+	}
+	if strings.HasPrefix(treeSHA, "-") {
+		return fmt.Errorf("invalid treeSHA %q", treeSHA)
+	}
+
+	absTarget, err := filepath.Abs(targetDir)
+	if err != nil {
+		return fmt.Errorf("resolve targetDir %q: %w", targetDir, err)
+	}
+
+	createdDir := false
+	if info, err := os.Lstat(absTarget); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("targetDir %q exists and is not a directory", targetDir)
+		}
+		entries, readErr := os.ReadDir(absTarget)
+		if readErr != nil {
+			return fmt.Errorf("read targetDir %q: %w", targetDir, readErr)
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("targetDir %q must be empty", targetDir)
+		}
+		if err := os.Chmod(absTarget, 0o700); err != nil {
+			return fmt.Errorf("chmod targetDir %q: %w", targetDir, err)
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(absTarget), 0o700); err != nil {
+			return fmt.Errorf("mkdir targetDir parent: %w", err)
+		}
+		if err := os.Mkdir(absTarget, 0o700); err != nil {
+			return fmt.Errorf("mkdir targetDir: %w", err)
+		}
+		if err := os.Chmod(absTarget, 0o700); err != nil {
+			_ = removeTreeWritable(absTarget)
+			return fmt.Errorf("chmod targetDir: %w", err)
+		}
+		createdDir = true
+	} else {
+		return fmt.Errorf("lstat targetDir %q: %w", targetDir, err)
+	}
+
+	cleanupOnErr := func() {
+		if createdDir {
+			_ = removeTreeWritable(absTarget)
+		}
+	}
+
+	cmdCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		cmdCtx,
+		"git",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"--git-dir", s.bareDir,
+		"archive", "--format=tar", treeSHA,
+	)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cleanupOnErr()
+		return fmt.Errorf("git archive stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		cleanupOnErr()
+		return fmt.Errorf("start git archive %s: %w", treeSHA, err)
+	}
+
+	extractErr := extractTarStream(stdout, absTarget)
+	if extractErr != nil {
+		cancel()
+		waitErr := cmd.Wait()
+		cleanupOnErr()
+		if waitErr != nil && stderr.Len() > 0 {
+			return fmt.Errorf("materialize tree %s: %w (git archive stderr: %s)", treeSHA, extractErr, strings.TrimSpace(stderr.String()))
+		}
+		return fmt.Errorf("materialize tree %s: %w", treeSHA, extractErr)
+	}
+	if err := cmd.Wait(); err != nil {
+		cleanupOnErr()
+		return fmt.Errorf("git archive %s: %w: %s", treeSHA, err, strings.TrimSpace(stderr.String()))
+	}
+
+	if _, err := os.Lstat(filepath.Join(absTarget, ".git")); err == nil {
+		cleanupOnErr()
+		return fmt.Errorf("materialized workspace %q unexpectedly contains .git", targetDir)
+	} else if !os.IsNotExist(err) {
+		cleanupOnErr()
+		return fmt.Errorf("verify materialized workspace .git absence: %w", err)
+	}
+	return nil
+}
+
+// RemoveMaterializedWorkspace removes a materialized workspace directory cleanly.
+func (s *Store) RemoveMaterializedWorkspace(targetDir string) error {
+	if strings.TrimSpace(targetDir) == "" {
+		return nil
+	}
+	return removeTreeWritable(targetDir)
+}
+
+// NeutralizeGitEntries walks dir using os.Lstat (never following symlinks) and deletes
+// any .git file, symlink, or directory planted at root or any nested subdirectory before capture.
+func NeutralizeGitEntries(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("dir is required")
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("lstat %q: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%q is not a directory", dir)
+	}
+	return neutralizeGitDir(dir)
+}
+
+func neutralizeGitDir(current string) error {
+	entries, err := os.ReadDir(current)
+	if err != nil {
+		return fmt.Errorf("read dir %q: %w", current, err)
+	}
+	for _, entry := range entries {
+		full := filepath.Join(current, entry.Name())
+		info, err := os.Lstat(full)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return fmt.Errorf("lstat %q: %w", full, err)
+		}
+		if entry.Name() == ".git" {
+			isDir := info.Mode()&os.ModeSymlink == 0 && info.IsDir()
+			if err := removeWithWritableParent(current, full, isDir); err != nil {
+				return fmt.Errorf("remove %q: %w", full, err)
+			}
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if info.IsDir() {
+			if err := neutralizeGitDir(full); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func removeWithWritableParent(parentDir, target string, isDir bool) error {
+	removeOnce := func() error {
+		if isDir {
+			return removeTreeWritable(target)
+		}
+		return os.Remove(target)
+	}
+	err := removeOnce()
+	if err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	if parentInfo, statErr := os.Lstat(parentDir); statErr == nil && parentInfo.IsDir() {
+		origPerm := parentInfo.Mode().Perm()
+		if origPerm&0o200 == 0 {
+			if chErr := os.Chmod(parentDir, origPerm|0o700); chErr == nil {
+				defer func() { _ = os.Chmod(parentDir, origPerm) }()
+				if retryErr := removeOnce(); retryErr == nil || os.IsNotExist(retryErr) {
+					return nil
+				} else {
+					return retryErr
+				}
+			}
+		}
+	}
+	return err
+}
+
+func removeTreeWritable(target string) error {
+	err := os.RemoveAll(target)
+	if err == nil || os.IsNotExist(err) {
+		return nil
+	}
+	_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if info, lErr := os.Lstat(p); lErr == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink == 0 && d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		}
+		return nil
+	})
+	return os.RemoveAll(target)
+}
+
+func extractTarStream(r io.Reader, targetDir string) error {
+	absTarget, err := filepath.Abs(targetDir)
+	if err != nil {
+		return fmt.Errorf("resolve targetDir: %w", err)
+	}
+	tr := tar.NewReader(r)
+	symlinks := make(map[string]string)
+
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read tar header: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader || hdr.Name == "pax_global_header" {
+			continue
+		}
+
+		cleaned, skip, err := cleanTarPath(hdr.Name)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		if cleaned == "." {
+			if hdr.Typeflag == tar.TypeDir {
+				continue
+			}
+			return fmt.Errorf("invalid tar root entry %q (type %q)", hdr.Name, hdr.Typeflag)
+		}
+
+		dst := filepath.Join(absTarget, filepath.FromSlash(cleaned))
+		rel, err := filepath.Rel(absTarget, dst)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("tar entry %q escapes target directory", hdr.Name)
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := ensureNoSymlinkParent(absTarget, cleaned); err != nil {
+				return err
+			}
+			if info, lErr := os.Lstat(dst); lErr == nil {
+				if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+					return fmt.Errorf("tar directory %q conflicts with existing non-directory", cleaned)
+				}
+			} else if !os.IsNotExist(lErr) {
+				return fmt.Errorf("lstat %q: %w", cleaned, lErr)
+			}
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return fmt.Errorf("mkdir %q: %w", cleaned, err)
+			}
+
+		case tar.TypeReg, tar.TypeRegA:
+			if err := ensureNoSymlinkParent(absTarget, cleaned); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return fmt.Errorf("mkdir parent for %q: %w", cleaned, err)
+			}
+			if info, lErr := os.Lstat(dst); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("tar file %q conflicts with existing symlink", cleaned)
+			}
+			mode := os.FileMode(0o644)
+			if hdr.Mode&0o111 != 0 {
+				mode = 0o755
+			}
+			f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if err != nil {
+				return fmt.Errorf("create %q: %w", cleaned, err)
+			}
+			if _, err := io.Copy(f, tr); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("write %q: %w", cleaned, err)
+			}
+			if err := f.Chmod(mode); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("chmod %q: %w", cleaned, err)
+			}
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("close %q: %w", cleaned, err)
+			}
+
+		case tar.TypeSymlink:
+			if err := validateRelativeSymlinkTarget(cleaned, hdr.Linkname); err != nil {
+				return err
+			}
+			if err := ensureNoSymlinkParent(absTarget, cleaned); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return fmt.Errorf("mkdir parent for symlink %q: %w", cleaned, err)
+			}
+			if err := os.Symlink(hdr.Linkname, dst); err != nil {
+				return fmt.Errorf("create symlink %q -> %q: %w", cleaned, hdr.Linkname, err)
+			}
+			symlinks[cleaned] = hdr.Linkname
+
+		case tar.TypeLink:
+			linkClean, linkSkip, err := cleanTarPath(hdr.Linkname)
+			if err != nil || linkSkip || linkClean == "." {
+				return fmt.Errorf("hardlink %q target %q is outside target directory or invalid", cleaned, hdr.Linkname)
+			}
+			linkSrc := filepath.Join(absTarget, filepath.FromSlash(linkClean))
+			linkRel, relErr := filepath.Rel(absTarget, linkSrc)
+			if relErr != nil || linkRel == ".." || strings.HasPrefix(linkRel, ".."+string(filepath.Separator)) || filepath.IsAbs(linkRel) {
+				return fmt.Errorf("hardlink %q target %q escapes target directory", cleaned, hdr.Linkname)
+			}
+			if err := ensureNoSymlinkParent(absTarget, linkClean); err != nil {
+				return err
+			}
+			linkInfo, lErr := os.Lstat(linkSrc)
+			if lErr != nil || !linkInfo.Mode().IsRegular() {
+				return fmt.Errorf("hardlink %q target %q must reference an existing regular file inside target directory", cleaned, hdr.Linkname)
+			}
+			if err := ensureNoSymlinkParent(absTarget, cleaned); err != nil {
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return fmt.Errorf("mkdir parent for hardlink %q: %w", cleaned, err)
+			}
+			if err := os.Link(linkSrc, dst); err != nil {
+				return fmt.Errorf("create hardlink %q -> %q: %w", cleaned, linkClean, err)
+			}
+
+		case tar.TypeChar, tar.TypeBlock:
+			return fmt.Errorf("forbidden device node tar entry %q", hdr.Name)
+		case tar.TypeFifo:
+			return fmt.Errorf("forbidden FIFO tar entry %q", hdr.Name)
+		default:
+			return fmt.Errorf("unsupported tar entry %q (type %q)", hdr.Name, hdr.Typeflag)
+		}
+	}
+
+	if len(symlinks) > 0 {
+		symPaths := make([]string, 0, len(symlinks))
+		for p := range symlinks {
+			symPaths = append(symPaths, p)
+		}
+		sort.Strings(symPaths)
+		for _, symPath := range symPaths {
+			if escaped, reason, _ := resolveSymlinkInTree(symPath, symlinks); escaped {
+				return fmt.Errorf("symlink %q escapes target directory (%s)", symPath, reason)
+			}
+		}
+	}
+
+	if _, err := os.Lstat(filepath.Join(absTarget, ".git")); err == nil {
+		return fmt.Errorf("materialized workspace %q unexpectedly contains .git", targetDir)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("verify .git absence: %w", err)
+	}
+	return nil
+}
+
+func cleanTarPath(raw string) (cleaned string, skip bool, err error) {
+	if raw == "" {
+		return "", false, fmt.Errorf("empty tar entry path")
+	}
+	if strings.ContainsRune(raw, '\x00') {
+		return "", false, fmt.Errorf("tar entry path %q contains NUL byte", raw)
+	}
+	if strings.HasPrefix(raw, "/") || filepath.IsAbs(raw) {
+		return "", false, fmt.Errorf("tar entry path %q must be relative", raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", false, fmt.Errorf("tar entry path %q contains parent traversal", raw)
+		}
+	}
+	cleaned = path.Clean(raw)
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", false, fmt.Errorf("tar entry path %q is invalid", raw)
+	}
+	for _, seg := range strings.Split(cleaned, "/") {
+		if seg == ".." {
+			return "", false, fmt.Errorf("tar entry path %q contains parent traversal", raw)
+		}
+		if seg == ".git" {
+			return "", true, nil
+		}
+	}
+	return cleaned, false, nil
+}
+
+func validateRelativeSymlinkTarget(symPath, target string) error {
+	if target == "" || strings.ContainsRune(target, '\x00') || strings.HasPrefix(target, "/") || strings.ContainsRune(target, '\\') || filepath.IsAbs(target) {
+		return fmt.Errorf("symlink %q has absolute or invalid target %q", symPath, target)
+	}
+	var stack []string
+	if dir := path.Dir(symPath); dir != "." && dir != "" {
+		stack = strings.Split(dir, "/")
+	}
+	for _, seg := range strings.Split(target, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return fmt.Errorf("symlink %q target %q escapes workspace root", symPath, target)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+	}
+	return nil
+}
+
+func ensureNoSymlinkParent(absTarget, relSlash string) error {
+	parts := strings.Split(relSlash, "/")
+	cur := absTarget
+	for i := 0; i < len(parts)-1; i++ {
+		cur = filepath.Join(cur, parts[i])
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("lstat parent %q: %w", strings.Join(parts[:i+1], "/"), err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("cannot extract %q through symlink parent %q", relSlash, strings.Join(parts[:i+1], "/"))
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("parent %q for %q is not a directory", strings.Join(parts[:i+1], "/"), relSlash)
+		}
+	}
 	return nil
 }
 

@@ -18,6 +18,14 @@ const (
 	KindGate  NodeKind = "gate"
 )
 
+// ExecutionMode classifies where a node/merge Executor and its Oracle run.
+type ExecutionMode string
+
+const (
+	ModeIsolated   ExecutionMode = "isolated"
+	ModeUnisolated ExecutionMode = "unisolated"
+)
+
 // OracleKind classifies declarative Oracle checks.
 type OracleKind string
 
@@ -31,6 +39,7 @@ type OracleSpec struct {
 	Kind      OracleKind   `json:"kind"`
 	Command   string       `json:"command,omitempty"`
 	Hermetic  bool         `json:"hermetic,omitempty"`
+	Network   bool         `json:"network,omitempty"`
 	EnvVars   []string     `json:"env_vars,omitempty"`
 	Toolchain []string     `json:"toolchain,omitempty"`
 	Children  []OracleSpec `json:"children,omitempty"`
@@ -38,21 +47,23 @@ type OracleSpec struct {
 
 // NodeIR is the canonical, immutable representation of one Execution Graph step.
 type NodeIR struct {
-	ID           string      `json:"id"`
-	Kind         NodeKind    `json:"kind"`
-	BaseID       string      `json:"base_id,omitempty"`
-	ParentIDs    []string    `json:"parent_ids,omitempty"`
-	CandidateIDs []string    `json:"candidate_ids,omitempty"`
-	LCAID        string      `json:"lca_id,omitempty"`
-	Goal         string      `json:"goal,omitempty"`
-	Prompt       string      `json:"prompt,omitempty"`
-	Inputs       []string    `json:"inputs,omitempty"`
-	Inspect      []string    `json:"inspect,omitempty"`
-	AllowWrite   []string    `json:"allow_write,omitempty"`
-	ADRs         []string    `json:"adrs,omitempty"`
-	Executor     string      `json:"executor,omitempty"`
-	Oracle       *OracleSpec `json:"oracle,omitempty"`
-	Retries      int         `json:"retries,omitempty"`
+	ID           string        `json:"id"`
+	Kind         NodeKind      `json:"kind"`
+	BaseID       string        `json:"base_id,omitempty"`
+	ParentIDs    []string      `json:"parent_ids,omitempty"`
+	CandidateIDs []string      `json:"candidate_ids,omitempty"`
+	LCAID        string        `json:"lca_id,omitempty"`
+	Goal         string        `json:"goal,omitempty"`
+	Prompt       string        `json:"prompt,omitempty"`
+	Inputs       []string      `json:"inputs,omitempty"`
+	Inspect      []string      `json:"inspect,omitempty"`
+	AllowWrite   []string      `json:"allow_write,omitempty"`
+	ADRs         []string      `json:"adrs,omitempty"`
+	Executor     string        `json:"executor,omitempty"`
+	Oracle       *OracleSpec   `json:"oracle,omitempty"`
+	Retries      int           `json:"retries,omitempty"`
+	Mode         ExecutionMode `json:"mode,omitempty"`
+	Image        string        `json:"image,omitempty"`
 }
 
 // GraphIR is the frozen, topologically ordered Execution Graph produced by evaluating a Plan.
@@ -101,28 +112,48 @@ func (g *GraphIR) Preview() string {
 		deps := n.AllDependencies()
 		switch n.Kind {
 		case KindNode:
+			modeMeta := formatNodeModePreview(n)
 			if len(n.ADRs) > 0 {
-				fmt.Fprintf(&b, "  [node]  %s (after: %s) executor=%s retries=%d allow_write=%v adrs=%v\n",
-					n.ID, strings.Join(deps, ","), n.Executor, n.Retries, n.AllowWrite, n.ADRs)
+				fmt.Fprintf(&b, "  [node]  %s (after: %s) %s executor=%s retries=%d allow_write=%v adrs=%v\n",
+					n.ID, strings.Join(deps, ","), modeMeta, n.Executor, n.Retries, n.AllowWrite, n.ADRs)
 			} else {
-				fmt.Fprintf(&b, "  [node]  %s (after: %s) executor=%s retries=%d allow_write=%v\n",
-					n.ID, strings.Join(deps, ","), n.Executor, n.Retries, n.AllowWrite)
+				fmt.Fprintf(&b, "  [node]  %s (after: %s) %s executor=%s retries=%d allow_write=%v\n",
+					n.ID, strings.Join(deps, ","), modeMeta, n.Executor, n.Retries, n.AllowWrite)
 			}
 		case KindJoin:
 			fmt.Fprintf(&b, "  [join]  %s (parents: %s, lca: %s)\n",
 				n.ID, strings.Join(n.ParentIDs, ","), n.LCAID)
 		case KindMerge:
+			modeMeta := formatNodeModePreview(n)
 			if len(n.ADRs) > 0 {
-				fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) executor=%s retries=%d allow_write=%v adrs=%v\n",
-					n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), n.Executor, n.Retries, n.AllowWrite, n.ADRs)
+				fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) %s executor=%s retries=%d allow_write=%v adrs=%v\n",
+					n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), modeMeta, n.Executor, n.Retries, n.AllowWrite, n.ADRs)
 			} else {
-				fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) executor=%s retries=%d allow_write=%v\n",
-					n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), n.Executor, n.Retries, n.AllowWrite)
+				fmt.Fprintf(&b, "  [merge] %s (base: %s, candidates: %s) %s executor=%s retries=%d allow_write=%v\n",
+					n.ID, n.BaseID, strings.Join(n.CandidateIDs, ","), modeMeta, n.Executor, n.Retries, n.AllowWrite)
 			}
 		case KindGate:
 			fmt.Fprintf(&b, "  [gate]  %s (base: %s) prompt=%q\n",
 				n.ID, n.BaseID, n.Prompt)
 		}
+	}
+	return b.String()
+}
+
+func formatNodeModePreview(n NodeIR) string {
+	mode := n.Mode
+	if mode == "" {
+		mode = ModeIsolated
+	}
+	var b strings.Builder
+	b.WriteString("mode=")
+	b.WriteString(string(mode))
+	if mode == ModeUnisolated {
+		b.WriteString(" [HOST]")
+	}
+	if n.Image != "" {
+		b.WriteString(" image=")
+		b.WriteString(n.Image)
 	}
 	return b.String()
 }

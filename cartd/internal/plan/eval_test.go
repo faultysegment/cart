@@ -833,3 +833,716 @@ func TestEvalStarlarkErrorFormattingAndBacktrace(t *testing.T) {
 		}
 	})
 }
+
+func TestEvalModeImageAndNetworkDefaultsAndParsing(t *testing.T) {
+	validDigest := strings.Repeat("a", 64)
+	src := `
+def plan(root):
+    n_default = node(
+        id = "n-default",
+        base = root,
+        goal = "Default isolated node",
+        inputs = ["a/**"],
+        allow_write = ["a/**"],
+        executor = "claude",
+        oracle = cmd("go test ./a/..."),
+        retries = 1,
+    )
+    n_empty_mode = node(
+        id = "n-empty-mode",
+        base = root,
+        goal = "Explicit empty mode normalizes to isolated",
+        inputs = ["b/**"],
+        allow_write = ["b/**"],
+        executor = "claude",
+        oracle = cmd("go test ./b/...", network = False),
+        retries = 0,
+        mode = "",
+    )
+    n_custom_img = node(
+        id = "n-custom-img",
+        base = root,
+        goal = "Custom isolated image",
+        inputs = ["c/**"],
+        allow_write = ["c/**"],
+        executor = "claude",
+        oracle = cmd("curl -fsS https://example.com", network = True),
+        retries = 0,
+        mode = "isolated",
+        image = "ghcr.io/org/cart-sandbox:v1.2.3@sha256:` + validDigest + `",
+    )
+    n_host = node(
+        id = "n-host",
+        base = root,
+        goal = "Unisolated host node",
+        inputs = ["d/**"],
+        allow_write = ["d/**"],
+        executor = "agy",
+        oracle = all_of(cmd("go vet ./..."), cmd("go test ./...", network = True)),
+        retries = 0,
+        mode = "unisolated",
+    )
+    joined = join(n_default, n_empty_mode, id = "join-ab")
+    gated = gate(id = "gate-ab", base = joined, prompt = "Review")
+    m_default = merge(
+        id = "m-default",
+        base = gated,
+        candidates = [n_custom_img, n_host],
+        goal = "Default isolated merge",
+        inputs = ["c/**", "d/**"],
+        allow_write = ["c/**", "d/**"],
+        executor = "claude",
+        oracle = cmd("go test ./..."),
+        retries = 1,
+        image = "localhost:5000/team/my-go:1.27",
+    )
+    return merge(
+        id = "m-host",
+        base = gated,
+        candidates = [m_default, n_host],
+        goal = "Unisolated host merge",
+        inputs = ["c/**", "d/**"],
+        allow_write = ["c/**", "d/**"],
+        executor = "claude",
+        oracle = cmd("go test ./..."),
+        retries = 0,
+        mode = "unisolated",
+    )
+`
+	g, err := Eval("modes.star", []byte(src), DefaultEvalOptions())
+	if err != nil {
+		t.Fatalf("Eval failed: %v", err)
+	}
+
+	if got := g.Nodes["n-default"].Mode; got != ModeIsolated {
+		t.Errorf("n-default.Mode = %q, want %q", got, ModeIsolated)
+	}
+	if got := g.Nodes["n-default"].Image; got != "" {
+		t.Errorf("n-default.Image = %q, want empty", got)
+	}
+	if g.Nodes["n-default"].Oracle.Network {
+		t.Errorf("n-default.Oracle.Network = true, want false")
+	}
+
+	if got := g.Nodes["n-empty-mode"].Mode; got != ModeIsolated {
+		t.Errorf("n-empty-mode.Mode = %q, want %q", got, ModeIsolated)
+	}
+	if g.Nodes["n-empty-mode"].Oracle.Network {
+		t.Errorf("n-empty-mode.Oracle.Network = true, want false")
+	}
+
+	if got := g.Nodes["n-custom-img"].Mode; got != ModeIsolated {
+		t.Errorf("n-custom-img.Mode = %q, want %q", got, ModeIsolated)
+	}
+	wantImg := "ghcr.io/org/cart-sandbox:v1.2.3@sha256:" + validDigest
+	if got := g.Nodes["n-custom-img"].Image; got != wantImg {
+		t.Errorf("n-custom-img.Image = %q, want %q", got, wantImg)
+	}
+	if !g.Nodes["n-custom-img"].Oracle.Network {
+		t.Errorf("n-custom-img.Oracle.Network = false, want true")
+	}
+
+	if got := g.Nodes["n-host"].Mode; got != ModeUnisolated {
+		t.Errorf("n-host.Mode = %q, want %q", got, ModeUnisolated)
+	}
+	hostOracle := g.Nodes["n-host"].Oracle
+	if hostOracle.Kind != OracleAllOf || len(hostOracle.Children) != 2 {
+		t.Fatalf("n-host.Oracle = %+v, want all_of with 2 children", hostOracle)
+	}
+	if hostOracle.Children[0].Network {
+		t.Errorf("n-host.Oracle.Children[0].Network = true, want false")
+	}
+	if !hostOracle.Children[1].Network {
+		t.Errorf("n-host.Oracle.Children[1].Network = false, want true")
+	}
+
+	if got := g.Nodes["join-ab"].Mode; got != "" {
+		t.Errorf("join-ab.Mode = %q, want empty", got)
+	}
+	if got := g.Nodes["join-ab"].Image; got != "" {
+		t.Errorf("join-ab.Image = %q, want empty", got)
+	}
+	if got := g.Nodes["gate-ab"].Mode; got != "" {
+		t.Errorf("gate-ab.Mode = %q, want empty", got)
+	}
+	if got := g.Nodes["gate-ab"].Image; got != "" {
+		t.Errorf("gate-ab.Image = %q, want empty", got)
+	}
+
+	if got := g.Nodes["m-default"].Mode; got != ModeIsolated {
+		t.Errorf("m-default.Mode = %q, want %q", got, ModeIsolated)
+	}
+	if got := g.Nodes["m-default"].Image; got != "localhost:5000/team/my-go:1.27" {
+		t.Errorf("m-default.Image = %q, want %q", got, "localhost:5000/team/my-go:1.27")
+	}
+	if got := g.Nodes["m-host"].Mode; got != ModeUnisolated {
+		t.Errorf("m-host.Mode = %q, want %q", got, ModeUnisolated)
+	}
+}
+
+func TestEvalValidImageRefs(t *testing.T) {
+	hex64 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	validRefs := []string{
+		"cart-sandbox:local",
+		"my-go:1.27",
+		"debian:bookworm-slim",
+		"ubuntu",
+		"library/ubuntu:24.04",
+		"localhost/cart-sandbox",
+		"localhost:5000/cart-sandbox:local",
+		"127.0.0.1:5000/org/app:v1_2-rc.3",
+		"ghcr.io/my-org/sub_ns/cart-sandbox:v1.0.0",
+		"gcr.io/my-project/image@sha256:" + hex64,
+		"registry.example.com:8443/team/app:1.0@sha256:" + hex64,
+		"org/a.b_c--d__e:_tag",
+	}
+	for _, ref := range validRefs {
+		t.Run(ref, func(t *testing.T) {
+			if err := validateImageRef(ref); err != nil {
+				t.Fatalf("validateImageRef(%q) unexpected error: %v", ref, err)
+			}
+		})
+	}
+}
+
+func TestEvalRejectsInvalidModeAndImage(t *testing.T) {
+	hex64 := strings.Repeat("a", 64)
+	upperHex64 := strings.Repeat("A", 64)
+
+	t.Run("validateImageRef rejects empty", func(t *testing.T) {
+		if err := validateImageRef(""); err == nil {
+			t.Fatal("expected validateImageRef(\"\") to fail")
+		}
+	})
+
+	nodeAndMergeCases := []struct {
+		name         string
+		extraArgs    string
+		wantNodeErr  string
+		wantMergeErr string
+	}{
+		{
+			name:         "invalid mode value",
+			extraArgs:    `mode = "sandbox"`,
+			wantNodeErr:  `node "n1": invalid mode "sandbox" (expected "isolated" or "unisolated")`,
+			wantMergeErr: `merge "m1": invalid mode "sandbox" (expected "isolated" or "unisolated")`,
+		},
+		{
+			name:         "invalid mode uppercase",
+			extraArgs:    `mode = "ISOLATED"`,
+			wantNodeErr:  `node "n1": invalid mode "ISOLATED" (expected "isolated" or "unisolated")`,
+			wantMergeErr: `merge "m1": invalid mode "ISOLATED" (expected "isolated" or "unisolated")`,
+		},
+		{
+			name:         "non-string mode",
+			extraArgs:    `mode = 123`,
+			wantNodeErr:  `for parameter "mode"`,
+			wantMergeErr: `for parameter "mode"`,
+		},
+		{
+			name:         "image forbidden when unisolated",
+			extraArgs:    `mode = "unisolated", image = "cart-sandbox:local"`,
+			wantNodeErr:  `node "n1": image "cart-sandbox:local" cannot be set when mode="unisolated"`,
+			wantMergeErr: `merge "m1": image "cart-sandbox:local" cannot be set when mode="unisolated"`,
+		},
+		{
+			name:         "image leading dash",
+			extraArgs:    `image = "--privileged"`,
+			wantNodeErr:  `must not start with '-'`,
+			wantMergeErr: `must not start with '-'`,
+		},
+		{
+			name:         "image leading whitespace",
+			extraArgs:    `image = " cart-sandbox:local"`,
+			wantNodeErr:  `contains whitespace`,
+			wantMergeErr: `contains whitespace`,
+		},
+		{
+			name:         "image trailing whitespace",
+			extraArgs:    `image = "cart-sandbox:local "`,
+			wantNodeErr:  `contains whitespace`,
+			wantMergeErr: `contains whitespace`,
+		},
+		{
+			name:         "image inner space",
+			extraArgs:    `image = "cart sandbox:local"`,
+			wantNodeErr:  `contains whitespace`,
+			wantMergeErr: `contains whitespace`,
+		},
+		{
+			name:         "image tab control char",
+			extraArgs:    `image = "cart\tsandbox:local"`,
+			wantNodeErr:  `contains control character`,
+			wantMergeErr: `contains control character`,
+		},
+		{
+			name:         "image newline control char",
+			extraArgs:    `image = "cart\nsandbox:local"`,
+			wantNodeErr:  `contains control character`,
+			wantMergeErr: `contains control character`,
+		},
+		{
+			name:         "image NUL byte",
+			extraArgs:    `image = "cart\x00sandbox:local"`,
+			wantNodeErr:  `contains control character`,
+			wantMergeErr: `contains control character`,
+		},
+		{
+			name:         "image ESC control char",
+			extraArgs:    `image = "cart\x1bsandbox:local"`,
+			wantNodeErr:  `contains control character`,
+			wantMergeErr: `contains control character`,
+		},
+		{
+			name:         "image shell semicolon",
+			extraArgs:    `image = "img:1;rm"`,
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image shell pipe",
+			extraArgs:    `image = "img:1|cat"`,
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image shell ampersand",
+			extraArgs:    `image = "img:1&id"`,
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image shell dollar",
+			extraArgs:    `image = "img:$(id)"`,
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image shell backtick",
+			extraArgs:    "image = \"img:`id`\"",
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image shell single quote",
+			extraArgs:    `image = "img:'a'"`,
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image shell double quote",
+			extraArgs:    `image = 'img:"a"'`,
+			wantNodeErr:  `forbidden shell character`,
+			wantMergeErr: `forbidden shell character`,
+		},
+		{
+			name:         "image empty tag",
+			extraArgs:    `image = "cart-sandbox:"`,
+			wantNodeErr:  `invalid tag`,
+			wantMergeErr: `invalid tag`,
+		},
+		{
+			name:         "image tag leading dot",
+			extraArgs:    `image = "cart-sandbox:.hidden"`,
+			wantNodeErr:  `invalid tag`,
+			wantMergeErr: `invalid tag`,
+		},
+		{
+			name:         "image tag leading dash",
+			extraArgs:    `image = "cart-sandbox:-bad"`,
+			wantNodeErr:  `invalid tag`,
+			wantMergeErr: `invalid tag`,
+		},
+		{
+			name:         "image tag too long",
+			extraArgs:    `image = "cart-sandbox:` + strings.Repeat("a", 129) + `"`,
+			wantNodeErr:  `invalid tag`,
+			wantMergeErr: `invalid tag`,
+		},
+		{
+			name:         "image extra colon",
+			extraArgs:    `image = "cart-sandbox:tag:extra"`,
+			wantNodeErr:  `invalid repository segment`,
+			wantMergeErr: `invalid repository segment`,
+		},
+		{
+			name:         "image short sha256 digest",
+			extraArgs:    `image = "cart-sandbox@sha256:deadbeef"`,
+			wantNodeErr:  `invalid digest`,
+			wantMergeErr: `invalid digest`,
+		},
+		{
+			name:         "image non-sha256 digest",
+			extraArgs:    `image = "cart-sandbox@sha512:` + hex64 + hex64 + `"`,
+			wantNodeErr:  `invalid digest`,
+			wantMergeErr: `invalid digest`,
+		},
+		{
+			name:         "image uppercase sha256 digest",
+			extraArgs:    `image = "cart-sandbox@sha256:` + upperHex64 + `"`,
+			wantNodeErr:  `invalid digest`,
+			wantMergeErr: `invalid digest`,
+		},
+		{
+			name:         "image digest only",
+			extraArgs:    `image = "@sha256:` + hex64 + `"`,
+			wantNodeErr:  `missing image name`,
+			wantMergeErr: `missing image name`,
+		},
+		{
+			name:         "image leading slash",
+			extraArgs:    `image = "/cart-sandbox:local"`,
+			wantNodeErr:  `invalid repository name`,
+			wantMergeErr: `invalid repository name`,
+		},
+		{
+			name:         "image double slash",
+			extraArgs:    `image = "org//cart-sandbox:local"`,
+			wantNodeErr:  `invalid repository name`,
+			wantMergeErr: `invalid repository name`,
+		},
+		{
+			name:         "image uppercase repository path",
+			extraArgs:    `image = "MyOrg/cart-sandbox:local"`,
+			wantNodeErr:  `invalid repository segment`,
+			wantMergeErr: `invalid repository segment`,
+		},
+		{
+			name:         "image double dot in path",
+			extraArgs:    `image = "cart..sandbox:local"`,
+			wantNodeErr:  `invalid repository segment`,
+			wantMergeErr: `invalid repository segment`,
+		},
+		{
+			name:         "image invalid registry port",
+			extraArgs:    `image = "localhost:99999/cart-sandbox:local"`,
+			wantNodeErr:  `invalid registry port`,
+			wantMergeErr: `invalid registry port`,
+		},
+		{
+			name:         "image non-numeric registry port",
+			extraArgs:    `image = "localhost:abc/cart-sandbox:local"`,
+			wantNodeErr:  `invalid registry port`,
+			wantMergeErr: `invalid registry port`,
+		},
+	}
+
+	for _, tc := range nodeAndMergeCases {
+		t.Run("node/"+tc.name, func(t *testing.T) {
+			src := `
+def plan(root):
+    return node(
+        id = "n1", base = root, goal = "A", inputs = [],
+        allow_write = ["a/**"], executor = "mock", oracle = cmd("true"),
+        retries = 0, ` + tc.extraArgs + `,
+    )
+`
+			_, err := Eval("bad_node.star", []byte(src), DefaultEvalOptions())
+			if err == nil {
+				t.Fatalf("expected error for node %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantNodeErr) {
+				t.Errorf("error %q missing expected substring %q", err.Error(), tc.wantNodeErr)
+			}
+		})
+
+		t.Run("merge/"+tc.name, func(t *testing.T) {
+			src := `
+def plan(root):
+    a = node(id="a", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    b = node(id="b", base=root, goal="B", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return merge(
+        id = "m1", base = root, candidates = [a, b], goal = "M", inputs = [],
+        allow_write = ["a/**"], executor = "mock", oracle = cmd("true"),
+        retries = 0, ` + tc.extraArgs + `,
+    )
+`
+			_, err := Eval("bad_merge.star", []byte(src), DefaultEvalOptions())
+			if err == nil {
+				t.Fatalf("expected error for merge %s, got nil", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantMergeErr) {
+				t.Errorf("error %q missing expected substring %q", err.Error(), tc.wantMergeErr)
+			}
+		})
+	}
+}
+
+func TestEvalJoinAndGateRejectModeAndImage(t *testing.T) {
+	cases := map[string]string{
+		"join with mode": `
+def plan(root):
+    a = node(id="a", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    b = node(id="b", base=root, goal="B", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return join(a, b, mode="unisolated")
+`,
+		"join with image": `
+def plan(root):
+    a = node(id="a", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    b = node(id="b", base=root, goal="B", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return join(a, b, image="cart-sandbox:local")
+`,
+		"gate with mode": `
+def plan(root):
+    return gate(id="g1", base=root, prompt="Review", mode="unisolated")
+`,
+		"gate with image": `
+def plan(root):
+    return gate(id="g1", base=root, prompt="Review", image="cart-sandbox:local")
+`,
+	}
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Eval(name+".star", []byte(src), DefaultEvalOptions()); err == nil {
+				t.Fatalf("case %q: expected error, got nil", name)
+			}
+		})
+	}
+}
+
+func TestEvalRejectsHermeticWithNetworkEnabledCmd(t *testing.T) {
+	cases := map[string]string{
+		"direct hermetic(cmd(..., network=True))": `
+def plan(root):
+    return node(
+        id = "n1", base = root, goal = "A", inputs = [], allow_write = ["a/**"],
+        executor = "mock", oracle = hermetic(cmd("curl https://example.com", network = True)), retries = 0,
+    )
+`,
+		"nested in all_of": `
+def plan(root):
+    return node(
+        id = "n1", base = root, goal = "A", inputs = [], allow_write = ["a/**"],
+        executor = "mock", oracle = hermetic(all_of(cmd("a"), cmd("b", network = True))), retries = 0,
+    )
+`,
+		"deeply nested in all_of": `
+def plan(root):
+    return node(
+        id = "n1", base = root, goal = "A", inputs = [], allow_write = ["a/**"],
+        executor = "mock", oracle = hermetic(all_of(cmd("a"), all_of(cmd("b"), cmd("c", network = True)))), retries = 0,
+    )
+`,
+	}
+	const wantErr = "hermetic() cannot wrap a network-enabled cmd(..., network=True) oracle"
+	for name, src := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Eval("hermetic_net.star", []byte(src), DefaultEvalOptions())
+			if err == nil {
+				t.Fatalf("case %q: expected error, got nil", name)
+			}
+			if !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("case %q: error %q missing %q", name, err.Error(), wantErr)
+			}
+		})
+	}
+}
+
+func TestEvalDigestChangesOnModeImageAndNetwork(t *testing.T) {
+	evalOne := func(t *testing.T, extraNodeArgs, oracleExpr, extraMergeArgs string) string {
+		t.Helper()
+		src := `
+def plan(root):
+    a = node(
+        id = "a", base = root, goal = "A", inputs = ["a/**"], allow_write = ["a/**"],
+        executor = "mock", oracle = ` + oracleExpr + `, retries = 0` + extraNodeArgs + `,
+    )
+    b = node(
+        id = "b", base = root, goal = "B", inputs = ["b/**"], allow_write = ["b/**"],
+        executor = "mock", oracle = cmd("true"), retries = 0,
+    )
+    return merge(
+        id = "m", base = root, candidates = [a, b], goal = "M", inputs = ["a/**", "b/**"],
+        allow_write = ["a/**", "b/**"], executor = "mock", oracle = cmd("true"), retries = 0` + extraMergeArgs + `,
+    )
+`
+		g, err := Eval("digest.star", []byte(src), DefaultEvalOptions())
+		if err != nil {
+			t.Fatalf("Eval failed: %v", err)
+		}
+		return g.Digest
+	}
+
+	base := evalOne(t, "", `cmd("go test ./...")`, "")
+	explicitIsolated := evalOne(t, `, mode = "isolated"`, `cmd("go test ./...")`, `, mode = "isolated"`)
+	emptyMode := evalOne(t, `, mode = ""`, `cmd("go test ./...", network = False)`, `, mode = ""`)
+	if base != explicitIsolated || base != emptyMode {
+		t.Fatalf("omitted/empty/explicit isolated mode should produce identical digests: base=%q explicit=%q empty=%q", base, explicitIsolated, emptyMode)
+	}
+
+	nodeUnisolated := evalOne(t, `, mode = "unisolated"`, `cmd("go test ./...")`, "")
+	if nodeUnisolated == base {
+		t.Fatalf("changing node mode to unisolated did not change GraphIR.Digest")
+	}
+
+	mergeUnisolated := evalOne(t, "", `cmd("go test ./...")`, `, mode = "unisolated"`)
+	if mergeUnisolated == base {
+		t.Fatalf("changing merge mode to unisolated did not change GraphIR.Digest")
+	}
+
+	nodeImage1 := evalOne(t, `, image = "my-go:1.27"`, `cmd("go test ./...")`, "")
+	nodeImage2 := evalOne(t, `, image = "my-go:1.28"`, `cmd("go test ./...")`, "")
+	if nodeImage1 == base || nodeImage2 == base || nodeImage1 == nodeImage2 {
+		t.Fatalf("changing node image did not produce distinct digests: base=%q img1=%q img2=%q", base, nodeImage1, nodeImage2)
+	}
+
+	mergeImage := evalOne(t, "", `cmd("go test ./...")`, `, image = "my-go:1.27"`)
+	if mergeImage == base {
+		t.Fatalf("changing merge image did not change GraphIR.Digest")
+	}
+
+	networkTrue := evalOne(t, "", `cmd("go test ./...", network = True)`, "")
+	if networkTrue == base {
+		t.Fatalf("changing cmd network=True did not change GraphIR.Digest")
+	}
+
+	allOfNoNet := evalOne(t, "", `all_of(cmd("go vet ./..."), cmd("go test ./..."))`, "")
+	allOfNet := evalOne(t, "", `all_of(cmd("go vet ./..."), cmd("go test ./...", network = True))`, "")
+	if allOfNoNet == allOfNet {
+		t.Fatalf("changing nested all_of cmd network=True did not change GraphIR.Digest")
+	}
+}
+
+func TestEvalPreviewModeImageAndHostTag(t *testing.T) {
+	src := `
+def plan(root):
+    build = node(
+        id = "build",
+        base = root,
+        goal = "Build default isolated",
+        inputs = ["cartd/**"],
+        allow_write = ["cartd/**"],
+        executor = "claude",
+        oracle = cmd("go test ./..."),
+        retries = 1,
+    )
+    custom = node(
+        id = "custom",
+        base = root,
+        goal = "Build custom image",
+        inputs = ["pkg/**"],
+        allow_write = ["pkg/**"],
+        executor = "claude",
+        oracle = cmd("go test ./..."),
+        retries = 1,
+        image = "my-go:1.27",
+    )
+    quick = node(
+        id = "quick",
+        base = root,
+        goal = "Quick host edit",
+        inputs = ["README.md"],
+        allow_write = ["README.md"],
+        executor = "claude",
+        oracle = cmd("true"),
+        retries = 0,
+        mode = "unisolated",
+    )
+    joined = join(build, custom, id = "join-bc")
+    gated = gate(id = "review", base = joined, prompt = "Approve")
+    m_iso = merge(
+        id = "merge-iso",
+        base = gated,
+        candidates = [build, custom],
+        goal = "Merge isolated",
+        inputs = ["cartd/**"],
+        allow_write = ["cartd/**"],
+        executor = "claude",
+        oracle = cmd("go test ./..."),
+        retries = 1,
+        image = "my-go:1.27",
+    )
+    return merge(
+        id = "merge-host",
+        base = gated,
+        candidates = [m_iso, quick],
+        goal = "Merge on host",
+        inputs = ["README.md"],
+        allow_write = ["README.md"],
+        executor = "claude",
+        oracle = cmd("true"),
+        retries = 0,
+        mode = "unisolated",
+    )
+`
+	g, err := Eval("preview_modes.star", []byte(src), DefaultEvalOptions())
+	if err != nil {
+		t.Fatalf("Eval failed: %v", err)
+	}
+	preview := g.Preview()
+	lines := strings.Split(preview, "\n")
+
+	findLine := func(needle string) string {
+		for _, line := range lines {
+			if strings.Contains(line, needle) {
+				return line
+			}
+		}
+		t.Fatalf("preview missing line containing %q:\n%s", needle, preview)
+		return ""
+	}
+
+	wantBuild := "  [node]  build (after: root) mode=isolated executor=claude retries=1 allow_write=[cartd/**]"
+	if got := findLine("[node]  build "); got != wantBuild {
+		t.Errorf("build preview line:\ngot:  %q\nwant: %q", got, wantBuild)
+	}
+
+	wantCustom := "  [node]  custom (after: root) mode=isolated image=my-go:1.27 executor=claude retries=1 allow_write=[pkg/**]"
+	if got := findLine("[node]  custom "); got != wantCustom {
+		t.Errorf("custom preview line:\ngot:  %q\nwant: %q", got, wantCustom)
+	}
+
+	wantQuick := "  [node]  quick (after: root) mode=unisolated [HOST] executor=claude retries=0 allow_write=[README.md]"
+	if got := findLine("[node]  quick "); got != wantQuick {
+		t.Errorf("quick preview line:\ngot:  %q\nwant: %q", got, wantQuick)
+	}
+
+	wantMergeIso := "  [merge] merge-iso (base: review, candidates: build,custom) mode=isolated image=my-go:1.27 executor=claude retries=1 allow_write=[cartd/**]"
+	if got := findLine("[merge] merge-iso "); got != wantMergeIso {
+		t.Errorf("merge-iso preview line:\ngot:  %q\nwant: %q", got, wantMergeIso)
+	}
+
+	wantMergeHost := "  [merge] merge-host (base: review, candidates: merge-iso,quick) mode=unisolated [HOST] executor=claude retries=0 allow_write=[README.md]"
+	if got := findLine("[merge] merge-host "); got != wantMergeHost {
+		t.Errorf("merge-host preview line:\ngot:  %q\nwant: %q", got, wantMergeHost)
+	}
+
+	joinLine := findLine("[join]  join-bc ")
+	if strings.Contains(joinLine, "mode=") || strings.Contains(joinLine, "image=") || strings.Contains(joinLine, "[HOST]") {
+		t.Errorf("join line should not include mode/image/[HOST]: %q", joinLine)
+	}
+
+	gateLine := findLine("[gate]  review ")
+	if strings.Contains(gateLine, "mode=") || strings.Contains(gateLine, "image=") || strings.Contains(gateLine, "[HOST]") {
+		t.Errorf("gate line should not include mode/image/[HOST]: %q", gateLine)
+	}
+}
+
+func TestEvalPositionalBackwardsCompatAndInvalidCmdNetworkType(t *testing.T) {
+	posSrc := `
+def plan(root):
+    a = node("a", root, "A", ["a/**"], ["a/**"], "mock", cmd("true"), 1, [])
+    b = node("b", root, "B", ["b/**"], ["b/**"], "mock", cmd("true"), 0)
+    return merge("m", root, [a, b], "M", ["a/**", "b/**"], ["a/**", "b/**"], "mock", cmd("true"), 0, [])
+`
+	g, err := Eval("positional.star", []byte(posSrc), DefaultEvalOptions())
+	if err != nil {
+		t.Fatalf("positional Eval failed: %v", err)
+	}
+	for _, id := range []string{"a", "b", "m"} {
+		if g.Nodes[id].Mode != ModeIsolated {
+			t.Errorf("%s.Mode = %q, want %q", id, g.Nodes[id].Mode, ModeIsolated)
+		}
+		if g.Nodes[id].Image != "" {
+			t.Errorf("%s.Image = %q, want empty", id, g.Nodes[id].Image)
+		}
+	}
+
+	badNetSrc := `
+def plan(root):
+    return node(id="n1", base=root, goal="A", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true", network="yes"))
+`
+	if _, err := Eval("bad_net.star", []byte(badNetSrc), DefaultEvalOptions()); err == nil {
+		t.Fatal("expected non-bool network arg on cmd() to fail")
+	}
+}

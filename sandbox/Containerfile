@@ -1,0 +1,125 @@
+# Default OCI sandbox image for cart isolated execution mode.
+# Build locally as:
+#   podman build -t cart-sandbox:local -f sandbox/Containerfile sandbox/
+#   docker build -t cart-sandbox:local -f sandbox/Containerfile sandbox/
+
+FROM debian:bookworm-slim
+
+# Minimal baseline tools required for isolated executors and external oracles.
+RUN set -eu; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        coreutils \
+        curl \
+        diffutils \
+        findutils \
+        git \
+        grep \
+        gzip \
+        jq \
+        patch \
+        ripgrep \
+        sed \
+        tar \
+        xz-utils; \
+    rm -rf /var/lib/apt/lists/*
+
+# Optional Node.js LTS runtime (set INSTALL_NODE_MAJOR="" to skip).
+ARG INSTALL_NODE_MAJOR="22"
+RUN set -eu; \
+    if [ -n "${INSTALL_NODE_MAJOR}" ]; then \
+        case "${INSTALL_NODE_MAJOR}" in \
+            *[!0-9]*) \
+                echo "Invalid INSTALL_NODE_MAJOR: ${INSTALL_NODE_MAJOR} (expected digits only, e.g. 22)" >&2; \
+                exit 1; \
+                ;; \
+        esac; \
+        arch="$(dpkg --print-architecture)"; \
+        case "${arch}" in \
+            amd64) node_arch="x64" ;; \
+            arm64) node_arch="arm64" ;; \
+            *) \
+                echo "Unsupported architecture for Node.js: ${arch}" >&2; \
+                exit 1; \
+                ;; \
+        esac; \
+        base_url="https://nodejs.org/dist/latest-v${INSTALL_NODE_MAJOR}.x"; \
+        curl -fsSL "${base_url}/SHASUMS256.txt" -o /tmp/node-SHASUMS256.txt; \
+        entry="$(grep -E "^[0-9a-f]{64}[[:space:]]+node-v${INSTALL_NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-${node_arch}\.tar\.xz\$" /tmp/node-SHASUMS256.txt | head -n 1 || true)"; \
+        if [ -z "${entry}" ]; then \
+            echo "Failed to find Node.js v${INSTALL_NODE_MAJOR}.x (${node_arch}) in SHASUMS256.txt" >&2; \
+            exit 1; \
+        fi; \
+        set -- ${entry}; \
+        node_sha="$1"; \
+        node_tarball="$2"; \
+        curl -fsSL "${base_url}/${node_tarball}" -o "/tmp/${node_tarball}"; \
+        printf '%s  /tmp/%s\n' "${node_sha}" "${node_tarball}" > /tmp/node.sha256; \
+        sha256sum -c /tmp/node.sha256; \
+        tar -xJf "/tmp/${node_tarball}" -C /usr/local --strip-components=1 --no-same-owner; \
+        rm -f \
+            "/tmp/${node_tarball}" \
+            /tmp/node-SHASUMS256.txt \
+            /tmp/node.sha256 \
+            /usr/local/CHANGELOG.md \
+            /usr/local/LICENSE \
+            /usr/local/README.md; \
+        node --version; \
+        npm --version; \
+    fi
+
+# Optional Go toolchain (e.g. INSTALL_GO_VERSION="1.27.0"; empty skips Go).
+ARG INSTALL_GO_VERSION=""
+RUN set -eu; \
+    if [ -n "${INSTALL_GO_VERSION}" ]; then \
+        case "${INSTALL_GO_VERSION}" in \
+            *[!0-9a-zA-Z._-]*) \
+                echo "Invalid INSTALL_GO_VERSION: ${INSTALL_GO_VERSION}" >&2; \
+                exit 1; \
+                ;; \
+        esac; \
+        arch="$(dpkg --print-architecture)"; \
+        case "${arch}" in \
+            amd64|arm64) go_arch="${arch}" ;; \
+            *) \
+                echo "Unsupported architecture for Go: ${arch}" >&2; \
+                exit 1; \
+                ;; \
+        esac; \
+        go_tarball="go${INSTALL_GO_VERSION}.linux-${go_arch}.tar.gz"; \
+        curl -fsSL "https://go.dev/dl/${go_tarball}" -o "/tmp/${go_tarball}"; \
+        curl -fsSL "https://go.dev/dl/${go_tarball}.sha256" -o /tmp/go.sha256; \
+        go_sha="$(tr -d '[:space:]' < /tmp/go.sha256)"; \
+        if [ -z "${go_sha}" ]; then \
+            echo "Empty SHA-256 checksum for ${go_tarball}" >&2; \
+            exit 1; \
+        fi; \
+        printf '%s  /tmp/%s\n' "${go_sha}" "${go_tarball}" > /tmp/go.sha256.check; \
+        sha256sum -c /tmp/go.sha256.check; \
+        rm -rf /usr/local/go; \
+        tar -xzf "/tmp/${go_tarball}" -C /usr/local --no-same-owner; \
+        rm -f "/tmp/${go_tarball}" /tmp/go.sha256 /tmp/go.sha256.check; \
+        /usr/local/go/bin/go version; \
+    fi
+
+# Non-root user and standard workspace / XDG profile directories.
+RUN set -eu; \
+    groupadd --gid 1000 cart; \
+    useradd --uid 1000 --gid 1000 --home-dir /home/cart --create-home --shell /bin/bash cart; \
+    install -d -o 1000 -g 1000 -m 0755 \
+        /workspace \
+        /home/cart \
+        /home/cart/.config \
+        /home/cart/.local \
+        /home/cart/.local/share \
+        /home/cart/.local/state \
+        /home/cart/.cache
+
+ENV HOME=/home/cart \
+    PATH="/usr/local/go/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+WORKDIR /workspace
+USER 1000:1000
+ENTRYPOINT []

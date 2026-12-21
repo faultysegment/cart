@@ -3,6 +3,7 @@ package ptymgr
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -327,5 +328,112 @@ done:
 	}
 	if err := mgr.WriteInput(longID, []byte("after-close\n")); err == nil {
 		t.Fatal("expected WriteInput after CloseAll to fail on closed session")
+	}
+}
+
+func TestPTYOnExitFiresOnceOnNaturalExit(t *testing.T) {
+	mgr := NewManager(16 * 1024)
+	defer mgr.CloseAll()
+
+	var calls atomic.Int32
+	sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    KindVendorLogin,
+		Command: []string{"sh", "-c", "printf 'done\\n'"},
+		Dir:     t.TempDir(),
+		OnExit: func() {
+			calls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	code, err := mgr.Wait(sessID)
+	if err != nil || code != 0 {
+		t.Fatalf("expected clean exit 0, got code=%d err=%v", code, err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected OnExit to fire exactly once after natural exit, got %d", got)
+	}
+
+	// Subsequent CloseAll calls must not fire OnExit again.
+	mgr.CloseAll()
+	mgr.CloseAll()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected OnExit count to remain 1 after CloseAll, got %d", got)
+	}
+}
+
+func TestPTYOnExitFiresOnceOnCloseAll(t *testing.T) {
+	mgr := NewManager(16 * 1024)
+
+	var calls atomic.Int32
+	sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+		Kind:    KindVendorLogin,
+		Command: []string{"sh", "-c", "sleep 30"},
+		Dir:     t.TempDir(),
+		OnExit: func() {
+			calls.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	doneCh, err := mgr.Done(sessID)
+	if err != nil {
+		t.Fatalf("Done: %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected OnExit not to fire while session is running, got %d", got)
+	}
+
+	mgr.CloseAll()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected OnExit to fire exactly once on CloseAll, got %d", got)
+	}
+
+	// Wait for session.pump() to observe process exit and finish; OnExit must still have fired only once.
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for session done channel after CloseAll")
+	}
+
+	mgr.CloseAll()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected OnExit count to remain 1 after pump completion and repeated CloseAll, got %d", got)
+	}
+}
+
+func TestPTYOnExitFiresOnceUnderConcurrentExitAndCloseAll(t *testing.T) {
+	for i := 0; i < 15; i++ {
+		mgr := NewManager(16 * 1024)
+		var calls atomic.Int32
+		sessID, err := mgr.StartSession(context.Background(), StartPTYRequest{
+			Kind:    KindVendorLogin,
+			Command: []string{"sh", "-c", "printf 'race\\n'"},
+			Dir:     t.TempDir(),
+			OnExit: func() {
+				calls.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("iteration %d: StartSession: %v", i, err)
+		}
+		doneCh, err := mgr.Done(sessID)
+		if err != nil {
+			t.Fatalf("iteration %d: Done: %v", i, err)
+		}
+
+		mgr.CloseAll()
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("iteration %d: timed out waiting for session exit", i)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("iteration %d: expected OnExit count 1, got %d", i, got)
+		}
 	}
 }

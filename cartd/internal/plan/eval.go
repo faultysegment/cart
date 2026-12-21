@@ -3,8 +3,11 @@ package plan
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/faultysegment/cart/cartd/internal/adr"
 	"go.starlark.net/starlark"
@@ -340,6 +343,8 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 		executor  string
 		oracleV   *oracleVal
 		retries   int
+		modeStr   string
+		image     string
 	)
 	if err := starlark.UnpackArgs("node", args, kwargs,
 		"id", &id,
@@ -351,6 +356,8 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 		"oracle", &oracleV,
 		"retries?", &retries,
 		"adrs?", &adrsVal,
+		"mode?", &modeStr,
+		"image?", &image,
 	); err != nil {
 		return nil, err
 	}
@@ -362,6 +369,13 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 	}
 	if retries < 0 {
 		return nil, fmt.Errorf("node %q retries must be >= 0, got %d", id, retries)
+	}
+	mode, err := parseExecutionMode("node", id, modeStr)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateNodeImage("node", id, mode, image); err != nil {
+		return nil, err
 	}
 	inputs, err := unpackPatterns("inputs", inputsVal)
 	if err != nil {
@@ -387,6 +401,8 @@ func (b *builder) builtinNode(_ *starlark.Thread, _ *starlark.Builtin, args star
 		Executor:   executor,
 		Oracle:     &specCopy,
 		Retries:    retries,
+		Mode:       mode,
+		Image:      image,
 	})
 }
 
@@ -459,6 +475,8 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 		executor      string
 		oracleV       *oracleVal
 		retries       int
+		modeStr       string
+		image         string
 	)
 	if err := starlark.UnpackArgs("merge", args, kwargs,
 		"id", &id,
@@ -471,6 +489,8 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 		"oracle", &oracleV,
 		"retries?", &retries,
 		"adrs?", &adrsVal,
+		"mode?", &modeStr,
+		"image?", &image,
 	); err != nil {
 		return nil, err
 	}
@@ -482,6 +502,13 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 	}
 	if retries < 0 {
 		return nil, fmt.Errorf("merge %q retries must be >= 0, got %d", id, retries)
+	}
+	mode, err := parseExecutionMode("merge", id, modeStr)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateNodeImage("merge", id, mode, image); err != nil {
+		return nil, err
 	}
 	candIDs, err := unpackSnapshots(candidatesVal)
 	if err != nil {
@@ -515,6 +542,8 @@ func (b *builder) builtinMerge(_ *starlark.Thread, _ *starlark.Builtin, args sta
 		Executor:     executor,
 		Oracle:       &specCopy,
 		Retries:      retries,
+		Mode:         mode,
+		Image:        image,
 	})
 }
 
@@ -550,8 +579,14 @@ func (b *builder) builtinGate(_ *starlark.Thread, _ *starlark.Builtin, args star
 }
 
 func builtinCmd(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	var command string
-	if err := starlark.UnpackArgs("cmd", args, kwargs, "command", &command); err != nil {
+	var (
+		command string
+		network bool
+	)
+	if err := starlark.UnpackArgs("cmd", args, kwargs,
+		"command", &command,
+		"network?", &network,
+	); err != nil {
 		return nil, err
 	}
 	if command == "" {
@@ -562,6 +597,7 @@ func builtinCmd(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kw
 			Kind:     OracleCmd,
 			Command:  command,
 			Hermetic: false, // safe-by-default: non-hermetic unless wrapped in hermetic()
+			Network:  network,
 		},
 	}, nil
 }
@@ -587,11 +623,17 @@ func builtinHermetic(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tupl
 	if err != nil {
 		return nil, err
 	}
-	spec := markHermetic(inner.spec, envVars, toolchain)
+	spec, err := markHermetic(inner.spec, envVars, toolchain)
+	if err != nil {
+		return nil, err
+	}
 	return &oracleVal{spec: spec}, nil
 }
 
-func markHermetic(s OracleSpec, envVars, toolchain []string) OracleSpec {
+func markHermetic(s OracleSpec, envVars, toolchain []string) (OracleSpec, error) {
+	if s.Network {
+		return OracleSpec{}, fmt.Errorf("hermetic() cannot wrap a network-enabled cmd(..., network=True) oracle")
+	}
 	s.Hermetic = true
 	if len(envVars) > 0 {
 		s.EnvVars = append([]string(nil), envVars...)
@@ -604,11 +646,15 @@ func markHermetic(s OracleSpec, envVars, toolchain []string) OracleSpec {
 	if len(s.Children) > 0 {
 		children := make([]OracleSpec, len(s.Children))
 		for i, c := range s.Children {
-			children[i] = markHermetic(c, envVars, toolchain)
+			marked, err := markHermetic(c, envVars, toolchain)
+			if err != nil {
+				return OracleSpec{}, err
+			}
+			children[i] = marked
 		}
 		s.Children = children
 	}
-	return s
+	return s, nil
 }
 
 func builtinAllOf(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -719,4 +765,128 @@ func unpackSnapshots(v starlark.Value) ([]string, error) {
 		out = append(out, sv.id)
 	}
 	return out, nil
+}
+
+var (
+	ociDomainLabelRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$`)
+	ociPathCompRe    = regexp.MustCompile(`^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$`)
+	ociTagRe         = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$`)
+	ociDigestRe      = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+)
+
+func parseExecutionMode(kind, id, raw string) (ExecutionMode, error) {
+	switch ExecutionMode(raw) {
+	case "", ModeIsolated:
+		return ModeIsolated, nil
+	case ModeUnisolated:
+		return ModeUnisolated, nil
+	default:
+		return "", fmt.Errorf("%s %q: invalid mode %q (expected %q or %q)", kind, id, raw, ModeIsolated, ModeUnisolated)
+	}
+}
+
+func validateNodeImage(kind, id string, mode ExecutionMode, image string) error {
+	if image == "" {
+		return nil
+	}
+	if mode == ModeUnisolated {
+		return fmt.Errorf("%s %q: image %q cannot be set when mode=%q", kind, id, image, ModeUnisolated)
+	}
+	if err := validateImageRef(image); err != nil {
+		return fmt.Errorf("%s %q: %w", kind, id, err)
+	}
+	return nil
+}
+
+// validateImageRef validates an OCI image reference of the form
+// [registry/][namespace/]name[:tag][@sha256:<64-hex>], rejecting whitespace,
+// control characters, NUL bytes, shell metacharacters, and leading '-'.
+func validateImageRef(ref string) error {
+	if ref == "" {
+		return fmt.Errorf("invalid image reference %q: must be non-empty", ref)
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("invalid image reference %q: must not start with '-'", ref)
+	}
+	for _, r := range ref {
+		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return fmt.Errorf("invalid image reference %q: contains control character", ref)
+		}
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("invalid image reference %q: contains whitespace", ref)
+		}
+		if strings.ContainsRune(";|&$`'\"\\()<>?*[]{}!~#", r) {
+			return fmt.Errorf("invalid image reference %q: contains forbidden shell character %q", ref, r)
+		}
+	}
+
+	nameAndTag := ref
+	if before, digest, hasDigest := strings.Cut(ref, "@"); hasDigest {
+		if !ociDigestRe.MatchString(digest) {
+			return fmt.Errorf("invalid image reference %q: invalid digest %q (expected sha256:<64-hex>)", ref, digest)
+		}
+		nameAndTag = before
+	}
+	if nameAndTag == "" {
+		return fmt.Errorf("invalid image reference %q: missing image name", ref)
+	}
+
+	namePart := nameAndTag
+	lastSlash := strings.LastIndex(nameAndTag, "/")
+	lastColon := strings.LastIndex(nameAndTag, ":")
+	if lastColon > lastSlash {
+		tag := nameAndTag[lastColon+1:]
+		if !ociTagRe.MatchString(tag) {
+			return fmt.Errorf("invalid image reference %q: invalid tag %q", ref, tag)
+		}
+		namePart = nameAndTag[:lastColon]
+	}
+	if namePart == "" || strings.HasPrefix(namePart, "/") || strings.HasSuffix(namePart, "/") || strings.Contains(namePart, "//") {
+		return fmt.Errorf("invalid image reference %q: invalid repository name %q", ref, namePart)
+	}
+
+	segments := strings.Split(namePart, "/")
+	pathSegments := segments
+	if len(segments) > 1 && (strings.Contains(segments[0], ".") || strings.Contains(segments[0], ":") || segments[0] == "localhost") {
+		if err := validateOCIRegistry(segments[0]); err != nil {
+			return fmt.Errorf("invalid image reference %q: %w", ref, err)
+		}
+		pathSegments = segments[1:]
+	}
+	if len(pathSegments) == 0 {
+		return fmt.Errorf("invalid image reference %q: missing repository path", ref)
+	}
+	for _, seg := range pathSegments {
+		if !ociPathCompRe.MatchString(seg) {
+			return fmt.Errorf("invalid image reference %q: invalid repository segment %q", ref, seg)
+		}
+	}
+	return nil
+}
+
+func validateOCIRegistry(reg string) error {
+	host, port, hasPort := strings.Cut(reg, ":")
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return fmt.Errorf("invalid registry host %q", host)
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !ociDomainLabelRe.MatchString(label) {
+			return fmt.Errorf("invalid registry host %q", host)
+		}
+	}
+	if hasPort {
+		if port == "" {
+			return fmt.Errorf("invalid registry port in %q", reg)
+		}
+		for _, r := range port {
+			if r < '0' || r > '9' {
+				return fmt.Errorf("invalid registry port %q", port)
+			}
+		}
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid registry port %q", port)
+		}
+	}
+	return nil
 }

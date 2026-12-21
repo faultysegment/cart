@@ -38,6 +38,9 @@ type StartPTYRequest struct {
 	RunID   string
 	NodeID  string
 	Harness string
+	// OnExit is an optional cleanup hook executed at most once when the session
+	// process exits or when Manager.CloseAll terminates active sessions.
+	OnExit func()
 }
 
 // SessionInfo exposes read-only metadata for a PTY session.
@@ -54,6 +57,9 @@ type session struct {
 	info SessionInfo
 	cmd  *exec.Cmd
 	ptmx *os.File
+
+	onExit     func()
+	onExitOnce sync.Once
 
 	mu        sync.Mutex
 	closed    bool
@@ -129,6 +135,7 @@ func (m *Manager) StartSession(_ context.Context, req StartPTYRequest) (string, 
 		},
 		cmd:       cmd,
 		ptmx:      ptmx,
+		onExit:    req.OnExit,
 		maxReplay: m.maxReplay,
 		subs:      make(map[int]chan []byte),
 		done:      make(chan struct{}),
@@ -169,6 +176,11 @@ func (s *session) pump() {
 		s.closed = true
 		_ = s.ptmx.Close()
 	}
+	s.mu.Unlock()
+
+	s.runOnExit()
+
+	s.mu.Lock()
 	s.exitCode = code
 	s.exitErr = waitErr
 	for id, ch := range s.subs {
@@ -177,6 +189,13 @@ func (s *session) pump() {
 	}
 	close(s.done)
 	s.mu.Unlock()
+}
+
+func (s *session) runOnExit() {
+	if s.onExit == nil {
+		return
+	}
+	s.onExitOnce.Do(s.onExit)
 }
 
 func (s *session) appendAndBroadcast(chunk []byte) {
@@ -310,6 +329,9 @@ func (m *Manager) CloseAll() {
 			_ = s.ptmx.Close()
 		}
 		s.mu.Unlock()
+	}
+	for _, s := range list {
+		s.runOnExit()
 	}
 }
 

@@ -1,6 +1,8 @@
 package snapshot
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1885,5 +1887,597 @@ func TestVerifyADRBoundariesWhenBaseHasNoADRDir(t *testing.T) {
 	// Fast-path: VerifyADRBoundaries returns nil without reading git when changes do not touch docs/adr.
 	if violations, err := st.VerifyADRBoundaries(ctx, "invalid-sha", "invalid-sha", []Change{{Status: "M", Path: "pkg/auth/auth.go"}}); err != nil || violations != nil {
 		t.Fatalf("expected immediate nil return when no docs/adr changes, got violations=%v err=%v", violations, err)
+	}
+}
+
+func buildTestTar(t *testing.T, entries []struct {
+	hdr  tar.Header
+	body string
+}) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := e.hdr
+		if hdr.Typeflag == tar.TypeReg || hdr.Typeflag == 0 {
+			hdr.Size = int64(len(e.body))
+		}
+		if err := tw.WriteHeader(&hdr); err != nil {
+			t.Fatalf("tar WriteHeader(%q): %v", hdr.Name, err)
+		}
+		if len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("tar Write(%q): %v", hdr.Name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestMaterializeTreeAndRemoveMaterializedWorkspace(t *testing.T) {
+	for _, objectFormat := range []string{"sha1", "sha256"} {
+		t.Run(objectFormat, func(t *testing.T) {
+			ctx := context.Background()
+			userRepo := filepath.Join(t.TempDir(), "user-repo")
+			mustWrite(t, filepath.Join(userRepo, "README.md"), "hello materialize\n")
+			mustWrite(t, filepath.Join(userRepo, "pkg", "auth", "auth.go"), "package auth\n")
+			mustWrite(t, filepath.Join(userRepo, "pkg", "billing", "bill.go"), "package billing\n")
+			mustWrite(t, filepath.Join(userRepo, "docs", "café.txt"), "utf8 content\n")
+			mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-visible.md"),
+				makeADRContent("Visible ADR", "approved", "2026-12-17", "Visible."))
+			mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-hidden.md"),
+				makeADRContent("Hidden ADR", "approved", "2026-12-17", "Hidden secret."))
+
+			scriptPath := filepath.Join(userRepo, "scripts", "run.sh")
+			mustWrite(t, scriptPath, "#!/bin/sh\necho ok\n")
+			if err := os.Chmod(scriptPath, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("../billing/bill.go", filepath.Join(userRepo, "pkg", "auth", "bill_link.go")); err != nil {
+				t.Fatal(err)
+			}
+
+			runGit(t, userRepo, "init", "--object-format="+objectFormat, "-b", "main")
+			runGit(t, userRepo, "add", "-A")
+			runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+
+			st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			_, rootTree, err := st.CaptureRoot(ctx, false)
+			if err != nil {
+				t.Fatalf("CaptureRoot: %v", err)
+			}
+			filteredTree, err := st.CreateFilteredTree(ctx, rootTree, []string{"docs/adr/2026-12-17-hidden.md"})
+			if err != nil {
+				t.Fatalf("CreateFilteredTree: %v", err)
+			}
+
+			targetDir := filepath.Join(t.TempDir(), "attempt", "workspace")
+			if err := st.MaterializeTree(ctx, targetDir, filteredTree); err != nil {
+				t.Fatalf("MaterializeTree: %v", err)
+			}
+
+			// Assert targetDir permissions are 0700.
+			dirInfo, err := os.Lstat(targetDir)
+			if err != nil {
+				t.Fatalf("lstat targetDir: %v", err)
+			}
+			if gotPerm := dirInfo.Mode().Perm(); gotPerm != 0o700 {
+				t.Fatalf("expected targetDir perm 0700, got %04o", gotPerm)
+			}
+
+			// Assert zero .git metadata.
+			if _, err := os.Lstat(filepath.Join(targetDir, ".git")); !os.IsNotExist(err) {
+				t.Fatalf("expected zero .git in materialized workspace, got err=%v", err)
+			}
+
+			// Assert hidden ADR is absent and visible ADR is present.
+			if _, err := os.Lstat(filepath.Join(targetDir, "docs", "adr", "2026-12-17-hidden.md")); !os.IsNotExist(err) {
+				t.Fatalf("expected hidden ADR absent from materialized workspace, got err=%v", err)
+			}
+			if b, err := os.ReadFile(filepath.Join(targetDir, "docs", "adr", "2026-12-17-visible.md")); err != nil || !strings.Contains(string(b), "Visible.") {
+				t.Fatalf("expected visible ADR present, got %q err=%v", string(b), err)
+			}
+
+			// Assert regular file mode normalized to 0644 and content exact.
+			readmeInfo, err := os.Lstat(filepath.Join(targetDir, "README.md"))
+			if err != nil {
+				t.Fatalf("lstat README.md: %v", err)
+			}
+			if gotPerm := readmeInfo.Mode().Perm(); gotPerm != 0o644 {
+				t.Fatalf("expected regular file mode 0644, got %04o", gotPerm)
+			}
+			if b, err := os.ReadFile(filepath.Join(targetDir, "README.md")); err != nil || string(b) != "hello materialize\n" {
+				t.Fatalf("README.md content mismatch: got %q err=%v", string(b), err)
+			}
+			if b, err := os.ReadFile(filepath.Join(targetDir, "docs", "café.txt")); err != nil || string(b) != "utf8 content\n" {
+				t.Fatalf("UTF-8 file content mismatch: got %q err=%v", string(b), err)
+			}
+
+			// Assert executable bit normalized to 0755.
+			execInfo, err := os.Lstat(filepath.Join(targetDir, "scripts", "run.sh"))
+			if err != nil {
+				t.Fatalf("lstat scripts/run.sh: %v", err)
+			}
+			if gotPerm := execInfo.Mode().Perm(); gotPerm != 0o755 {
+				t.Fatalf("expected executable file mode 0755, got %04o", gotPerm)
+			}
+
+			// Assert safe relative symlink preserved and readable.
+			linkPath := filepath.Join(targetDir, "pkg", "auth", "bill_link.go")
+			linkInfo, err := os.Lstat(linkPath)
+			if err != nil {
+				t.Fatalf("lstat symlink: %v", err)
+			}
+			if linkInfo.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("expected %s to be a symlink, mode=%v", linkPath, linkInfo.Mode())
+			}
+			linkTarget, err := os.Readlink(linkPath)
+			if err != nil || linkTarget != "../billing/bill.go" {
+				t.Fatalf("unexpected symlink target: %q err=%v", linkTarget, err)
+			}
+			if b, err := os.ReadFile(linkPath); err != nil || string(b) != "package billing\n" {
+				t.Fatalf("reading through safe symlink failed: %q err=%v", string(b), err)
+			}
+
+			// Reject invalid arguments and non-empty targetDir.
+			if err := st.MaterializeTree(ctx, "", filteredTree); err == nil {
+				t.Fatalf("expected error for empty targetDir")
+			}
+			if err := st.MaterializeTree(ctx, filepath.Join(t.TempDir(), "empty-tree"), ""); err == nil {
+				t.Fatalf("expected error for empty treeSHA")
+			}
+			if err := st.MaterializeTree(ctx, filepath.Join(t.TempDir(), "flag-tree"), "--format=zip"); err == nil {
+				t.Fatalf("expected error for flag-like treeSHA")
+			}
+			if err := st.MaterializeTree(ctx, targetDir, filteredTree); err == nil {
+				t.Fatalf("expected error for non-empty targetDir")
+			}
+			if err := st.MaterializeTree(ctx, filepath.Join(t.TempDir(), "bad-sha"), "deadbeefdeadbeef"); err == nil {
+				t.Fatalf("expected error for invalid treeSHA")
+			}
+
+			// Make a nested directory read-only and verify RemoveMaterializedWorkspace still cleans it up.
+			roDir := filepath.Join(targetDir, "ro-dir")
+			mustWrite(t, filepath.Join(roDir, "locked.txt"), "locked\n")
+			if err := os.Chmod(roDir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RemoveMaterializedWorkspace(targetDir); err != nil {
+				t.Fatalf("RemoveMaterializedWorkspace: %v", err)
+			}
+			if _, err := os.Lstat(targetDir); !os.IsNotExist(err) {
+				t.Fatalf("expected targetDir removed, got err=%v", err)
+			}
+			// Idempotent second call.
+			if err := st.RemoveMaterializedWorkspace(targetDir); err != nil {
+				t.Fatalf("second RemoveMaterializedWorkspace should be idempotent: %v", err)
+			}
+		})
+	}
+}
+
+func TestMaterializeTreeTarSafetyRejections(t *testing.T) {
+	t.Run("skip_pax_global_header_and_dotgit_and_normalize_modes", func(t *testing.T) {
+		targetDir := filepath.Join(t.TempDir(), "ws")
+		if err := os.MkdirAll(targetDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw := buildTestTar(t, []struct {
+			hdr  tar.Header
+			body string
+		}{
+			{hdr: tar.Header{Typeflag: tar.TypeXGlobalHeader, PAXRecords: map[string]string{"comment": "deadbeef"}}, body: ""},
+			{hdr: tar.Header{Name: "pax_global_header", Typeflag: tar.TypeReg, Mode: 0o644}, body: "legacy pax"},
+			{hdr: tar.Header{Name: ".git", Typeflag: tar.TypeDir, Mode: 0o755}},
+			{hdr: tar.Header{Name: ".git/config", Typeflag: tar.TypeReg, Mode: 0o644}, body: "[core]\n"},
+			{hdr: tar.Header{Name: "sub/.git/hooks/pre-commit", Typeflag: tar.TypeReg, Mode: 0o755}, body: "#!/bin/sh\n"},
+			{hdr: tar.Header{Name: "sub/plain.txt", Typeflag: tar.TypeReg, Mode: 0o600}, body: "plain\n"},
+			{hdr: tar.Header{Name: "sub/exec.sh", Typeflag: tar.TypeReg, Mode: 0o711}, body: "#!/bin/sh\n"},
+			{hdr: tar.Header{Name: "sub/hard.txt", Typeflag: tar.TypeLink, Linkname: "sub/plain.txt"}},
+		})
+		if err := extractTarStream(bytes.NewReader(raw), targetDir); err != nil {
+			t.Fatalf("extractTarStream: %v", err)
+		}
+		for _, absent := range []string{"pax_global_header", ".git", "sub/.git"} {
+			if _, err := os.Lstat(filepath.Join(targetDir, filepath.FromSlash(absent))); !os.IsNotExist(err) {
+				t.Fatalf("expected %q to be skipped, got err=%v", absent, err)
+			}
+		}
+		plainInfo, err := os.Lstat(filepath.Join(targetDir, "sub", "plain.txt"))
+		if err != nil || plainInfo.Mode().Perm() != 0o644 {
+			t.Fatalf("expected plain.txt normalized to 0644, info=%v err=%v", plainInfo, err)
+		}
+		execInfo, err := os.Lstat(filepath.Join(targetDir, "sub", "exec.sh"))
+		if err != nil || execInfo.Mode().Perm() != 0o755 {
+			t.Fatalf("expected exec.sh normalized to 0755, info=%v err=%v", execInfo, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(targetDir, "sub", "hard.txt")); err != nil || string(b) != "plain\n" {
+			t.Fatalf("expected safe internal hardlink readable, got %q err=%v", string(b), err)
+		}
+	})
+
+	rejectCases := []struct {
+		name    string
+		entries []struct {
+			hdr  tar.Header
+			body string
+		}
+	}{
+		{
+			name: "absolute_path",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "/etc/evil", Typeflag: tar.TypeReg, Mode: 0o644}, body: "bad"},
+			},
+		},
+		{
+			name: "dotdot_traversal_root",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: "bad"},
+			},
+		},
+		{
+			name: "dotdot_traversal_nested",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "a/../../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: "bad"},
+			},
+		},
+		{
+			name: "dotdot_segment_inside_path",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "a/../b.txt", Typeflag: tar.TypeReg, Mode: 0o644}, body: "bad"},
+			},
+		},
+		{
+			name: "char_device",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "devnull", Typeflag: tar.TypeChar, Mode: 0o644, Devmajor: 1, Devminor: 3}},
+			},
+		},
+		{
+			name: "block_device",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "devblk", Typeflag: tar.TypeBlock, Mode: 0o644, Devmajor: 8, Devminor: 0}},
+			},
+		},
+		{
+			name: "fifo",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "pipe", Typeflag: tar.TypeFifo, Mode: 0o644}},
+			},
+		},
+		{
+			name: "hardlink_absolute_outside",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "hl", Typeflag: tar.TypeLink, Linkname: "/etc/passwd"}},
+			},
+		},
+		{
+			name: "hardlink_relative_outside",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "hl", Typeflag: tar.TypeLink, Linkname: "../outside"}},
+			},
+		},
+		{
+			name: "symlink_absolute",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "sym", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"}},
+			},
+		},
+		{
+			name: "symlink_relative_escape",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "pkg/sym", Typeflag: tar.TypeSymlink, Linkname: "../../outside"}},
+			},
+		},
+		{
+			name: "symlink_chained_escape",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "pkg/up", Typeflag: tar.TypeSymlink, Linkname: ".."}},
+				{hdr: tar.Header{Name: "pkg/leak", Typeflag: tar.TypeSymlink, Linkname: "up/../outside"}},
+			},
+		},
+		{
+			name: "symlink_loop",
+			entries: []struct {
+				hdr  tar.Header
+				body string
+			}{
+				{hdr: tar.Header{Name: "a", Typeflag: tar.TypeSymlink, Linkname: "b"}},
+				{hdr: tar.Header{Name: "b", Typeflag: tar.TypeSymlink, Linkname: "a"}},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			targetDir := filepath.Join(t.TempDir(), "ws")
+			if err := os.MkdirAll(targetDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			raw := buildTestTar(t, tc.entries)
+			if err := extractTarStream(bytes.NewReader(raw), targetDir); err == nil {
+				t.Fatalf("expected extractTarStream to reject %s, got nil", tc.name)
+			}
+		})
+	}
+
+	t.Run("nul_byte_rejected", func(t *testing.T) {
+		if _, _, err := cleanTarPath("foo\x00bar.txt"); err == nil {
+			t.Fatalf("expected cleanTarPath to reject NUL byte")
+		}
+		if err := validateRelativeSymlinkTarget("sym", "foo\x00bar"); err == nil {
+			t.Fatalf("expected validateRelativeSymlinkTarget to reject NUL byte")
+		}
+	})
+}
+
+func TestNeutralizeGitEntriesBeforeCaptureFilteredWorkspace(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	mustWrite(t, filepath.Join(userRepo, "docs", "adr", "2026-12-17-hidden.md"),
+		makeADRContent("Hidden ADR", "approved", "2026-12-17", "Immutable hidden body."))
+	runGit(t, userRepo, "add", "-A")
+	runGit(t, userRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "add hidden adr")
+
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+	hiddenPaths := []string{"docs/adr/2026-12-17-hidden.md"}
+	filteredTree, err := st.CreateFilteredTree(ctx, rootTree, hiddenPaths)
+	if err != nil {
+		t.Fatalf("CreateFilteredTree: %v", err)
+	}
+
+	wsDir := filepath.Join(t.TempDir(), "ws")
+	if err := st.MaterializeTree(ctx, wsDir, filteredTree); err != nil {
+		t.Fatalf("MaterializeTree: %v", err)
+	}
+	defer func() { _ = st.RemoveMaterializedWorkspace(wsDir) }()
+
+	// Outside directories to prove NeutralizeGitEntries NEVER follows symlinks.
+	outsideRoot := t.TempDir()
+	outsideTarget := filepath.Join(outsideRoot, "do-not-delete")
+	mustWrite(t, filepath.Join(outsideTarget, "keep.txt"), "safe\n")
+	outsideWithGit := filepath.Join(outsideRoot, "linked-dir")
+	mustWrite(t, filepath.Join(outsideWithGit, ".git", "HEAD"), "ref: refs/heads/main\n")
+
+	// Simulate untrusted Executor tampering:
+	// 1. git init at workspace root
+	runGit(t, wsDir, "init", "-b", "evil")
+	// 2. git init + commit inside nested sub/ (would otherwise become a 160000 gitlink!)
+	subDir := filepath.Join(wsDir, "sub")
+	mustWrite(t, filepath.Join(subDir, "nested.txt"), "nested payload\n")
+	runGit(t, subDir, "init", "-b", "main")
+	runGit(t, subDir, "add", "-A")
+	runGit(t, subDir, "-c", "user.name=Evil", "-c", "user.email=evil@example.com", "commit", "-m", "nested repo")
+	// 3. .git regular file in pkg/auth/.git
+	mustWrite(t, filepath.Join(wsDir, "pkg", "auth", ".git"), "gitdir: /tmp/evil\n")
+	// 4. .git symlink pointing outside workspace (must unlink symlink only, never touch outsideTarget)
+	if err := os.Symlink(outsideTarget, filepath.Join(wsDir, "pkg", "billing", ".git")); err != nil {
+		t.Fatal(err)
+	}
+	// 5. directory symlink pointing outside workspace containing a .git dir (must NOT follow)
+	dirSym := filepath.Join(wsDir, "pkg", "ext_link")
+	if err := os.Symlink(outsideWithGit, dirSym); err != nil {
+		t.Fatal(err)
+	}
+	// 6. Authorized code change
+	mustWrite(t, filepath.Join(wsDir, "pkg", "auth", "auth.go"), "package auth\n// neutralized\n")
+
+	if err := NeutralizeGitEntries(wsDir); err != nil {
+		t.Fatalf("NeutralizeGitEntries: %v", err)
+	}
+
+	// All planted .git entries inside wsDir must be deleted.
+	for _, gone := range []string{
+		filepath.Join(wsDir, ".git"),
+		filepath.Join(wsDir, "sub", ".git"),
+		filepath.Join(wsDir, "pkg", "auth", ".git"),
+		filepath.Join(wsDir, "pkg", "billing", ".git"),
+	} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Fatalf("expected %q removed by NeutralizeGitEntries, err=%v", gone, err)
+		}
+	}
+
+	// Symlink targets outside wsDir must be completely untouched.
+	if b, err := os.ReadFile(filepath.Join(outsideTarget, "keep.txt")); err != nil || string(b) != "safe\n" {
+		t.Fatalf("outsideTarget was modified or deleted: %q err=%v", string(b), err)
+	}
+	if _, err := os.Lstat(filepath.Join(outsideWithGit, ".git", "HEAD")); err != nil {
+		t.Fatalf("NeutralizeGitEntries followed symlink into outsideWithGit/.git: %v", err)
+	}
+
+	// Remove the outside-pointing dirSym before capture so VerifyBoundaries checks the neutralized tree cleanly.
+	if err := os.Remove(dirSym); err != nil {
+		t.Fatal(err)
+	}
+
+	candTree, collided, err := st.CaptureFilteredWorkspace(ctx, wsDir, rootTree, hiddenPaths)
+	if err != nil {
+		t.Fatalf("CaptureFilteredWorkspace: %v", err)
+	}
+	if len(collided) != 0 {
+		t.Fatalf("expected zero hidden collisions, got %v", collided)
+	}
+
+	// Verify nested file captured as a normal file (no 160000 gitlink) and hidden ADR restored byte-for-byte.
+	rep, err := st.VerifyBoundaries(ctx, rootTree, candTree, []string{"pkg/auth/**", "sub/**"})
+	if err != nil {
+		t.Fatalf("VerifyBoundaries: %v", err)
+	}
+	if !rep.Passed {
+		t.Fatalf("expected boundaries to pass after NeutralizeGitEntries, violations=%v", rep.Violations)
+	}
+	files, err := st.ListTreeFiles(ctx, candTree)
+	if err != nil {
+		t.Fatalf("ListTreeFiles: %v", err)
+	}
+	foundNested := false
+	foundHidden := false
+	for _, f := range files {
+		if f == "sub/nested.txt" {
+			foundNested = true
+		}
+		if f == "docs/adr/2026-12-17-hidden.md" {
+			foundHidden = true
+		}
+		if f == ".git" || strings.HasSuffix(f, "/.git") || strings.Contains(f, "/.git/") {
+			t.Fatalf("captured tree unexpectedly contains .git path %q", f)
+		}
+	}
+	if !foundNested {
+		t.Fatalf("expected sub/nested.txt captured as normal blob, files=%v", files)
+	}
+	if !foundHidden {
+		t.Fatalf("expected hidden ADR restored in candidate tree, files=%v", files)
+	}
+
+	// Error cases for NeutralizeGitEntries.
+	if err := NeutralizeGitEntries(""); err == nil {
+		t.Fatalf("expected error for empty dir")
+	}
+	if err := NeutralizeGitEntries(filepath.Join(t.TempDir(), "does-not-exist")); err == nil {
+		t.Fatalf("expected error for non-existent dir")
+	}
+}
+
+func TestVerifyBoundariesRejectsGitlinkEntries(t *testing.T) {
+	ctx := context.Background()
+	userRepo := initUserRepo(t)
+	st, err := Open(filepath.Join(t.TempDir(), "bare.git"), userRepo)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	_, rootTree, err := st.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatalf("CaptureRoot: %v", err)
+	}
+
+	// Case 1: Newly added 160000 gitlink (e.g. nested git repo captured without neutralization).
+	wsAdd := filepath.Join(t.TempDir(), "ws-add-gitlink")
+	if err := st.MaterializeTree(ctx, wsAdd, rootTree); err != nil {
+		t.Fatalf("MaterializeTree: %v", err)
+	}
+	subRepo := filepath.Join(wsAdd, "pkg", "auth", "nested")
+	mustWrite(t, filepath.Join(subRepo, "file.txt"), "sub\n")
+	runGit(t, subRepo, "init", "-b", "main")
+	runGit(t, subRepo, "add", "-A")
+	runGit(t, subRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "sub commit")
+
+	candAdd, err := st.CaptureWorkspace(ctx, wsAdd, rootTree)
+	if err != nil {
+		t.Fatalf("CaptureWorkspace: %v", err)
+	}
+	repAdd, err := st.VerifyBoundaries(ctx, rootTree, candAdd, []string{"**"})
+	if err != nil {
+		t.Fatalf("VerifyBoundaries(add gitlink): %v", err)
+	}
+	if repAdd.Passed {
+		t.Fatalf("expected newly added 160000 gitlink to be rejected even under allow_write=[**], changes=%+v", repAdd.Changed)
+	}
+	if !strings.Contains(strings.Join(repAdd.Violations, "\n"), "160000") {
+		t.Fatalf("expected violation mentioning 160000, got %v", repAdd.Violations)
+	}
+
+	// Case 2: Existing regular file converted to a 160000 gitlink (OldMode=100644 -> NewMode=160000).
+	wsConv := filepath.Join(t.TempDir(), "ws-conv-gitlink")
+	if err := st.MaterializeTree(ctx, wsConv, rootTree); err != nil {
+		t.Fatalf("MaterializeTree: %v", err)
+	}
+	convPath := filepath.Join(wsConv, "pkg", "auth", "auth.go")
+	if err := os.Remove(convPath); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(convPath, "inside.txt"), "sub\n")
+	runGit(t, convPath, "init", "-b", "main")
+	runGit(t, convPath, "add", "-A")
+	runGit(t, convPath, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "converted gitlink")
+
+	candConv, err := st.CaptureWorkspace(ctx, wsConv, rootTree)
+	if err != nil {
+		t.Fatalf("CaptureWorkspace(conv): %v", err)
+	}
+	repConv, err := st.VerifyBoundaries(ctx, rootTree, candConv, []string{"**"})
+	if err != nil {
+		t.Fatalf("VerifyBoundaries(conv gitlink): %v", err)
+	}
+	if repConv.Passed {
+		t.Fatalf("expected converted 160000 gitlink to be rejected, changes=%+v", repConv.Changed)
+	}
+	if !strings.Contains(strings.Join(repConv.Violations, "\n"), "160000") {
+		t.Fatalf("expected violation mentioning 160000, got %v", repConv.Violations)
+	}
+
+	// Case 3: Pre-existing 160000 gitlink updated (OldMode=160000 -> NewMode=160000) is permitted within allow_write.
+	mustWrite(t, filepath.Join(subRepo, "file.txt"), "sub v2\n")
+	runGit(t, subRepo, "add", "-A")
+	runGit(t, subRepo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "sub commit 2")
+	candUpd, err := st.CaptureWorkspace(ctx, wsAdd, candAdd)
+	if err != nil {
+		t.Fatalf("CaptureWorkspace(update existing gitlink): %v", err)
+	}
+	repUpd, err := st.VerifyBoundaries(ctx, candAdd, candUpd, []string{"pkg/auth/**"})
+	if err != nil {
+		t.Fatalf("VerifyBoundaries(update existing gitlink): %v", err)
+	}
+	if !repUpd.Passed {
+		t.Fatalf("expected updating pre-existing 160000 gitlink within allow_write to pass, violations=%v", repUpd.Violations)
+	}
+
+	// Case 4: Pre-existing 160000 gitlink deleted (OldMode=160000, Status=D) is permitted within allow_write.
+	repDel, err := st.VerifyBoundaries(ctx, candAdd, rootTree, []string{"pkg/auth/**"})
+	if err != nil {
+		t.Fatalf("VerifyBoundaries(delete existing gitlink): %v", err)
+	}
+	if !repDel.Passed {
+		t.Fatalf("expected deleting pre-existing 160000 gitlink within allow_write to pass, violations=%v", repDel.Violations)
 	}
 }
