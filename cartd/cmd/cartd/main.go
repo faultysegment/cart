@@ -63,7 +63,10 @@ func main() {
 	defer stop()
 
 	reg := runner.DefaultRegistry()
+	ociClient := runner.NewCLIOciClient()
+	containerRunner := runner.NewContainerRunner(ociClient)
 	orch := engine.NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), reg)
+	orch.SetContainerBackend(ociClient, containerRunner)
 	if err := orch.RecoverRuns(ctx); err != nil {
 		log.Printf("recover runs warning: %v", err)
 	}
@@ -82,6 +85,7 @@ func main() {
 		Orchestrator: orch,
 		Registry:     reg,
 		PTYManager:   ptyMgr,
+		OCIClient:    ociClient,
 	})
 
 	errCh := make(chan error, 2)

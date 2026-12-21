@@ -8,12 +8,16 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,7 +92,7 @@ func makeSelfSignedCert(t *testing.T, dir string) (certPath, keyPath string) {
 	return certPath, keyPath
 }
 
-func newTestServer(t *testing.T) (*Server, func()) {
+func newTestServerWithoutOCI(t *testing.T) (*Server, func()) {
 	t.Helper()
 	stateDir := t.TempDir()
 	cfgPath := filepath.Join(stateDir, "config.json")
@@ -121,6 +125,65 @@ func newTestServer(t *testing.T) (*Server, func()) {
 		orch.Stop()
 		st.Close()
 	}
+	return srv, cleanup
+}
+
+func newDefaultTestFakeOCI(t *testing.T) *fakeOCIClient {
+	t.Helper()
+	binDir := t.TempDir()
+	fakeBin := filepath.Join(binDir, "fake-oci")
+	script := `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --entrypoint=*)
+      shift
+      shift
+      exec "$@"
+      ;;
+  esac
+  shift
+done
+exit 0
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	return &fakeOCIClient{
+		runtimeInfo: runner.OCIRuntimeInfo{
+			Kind:      "podman",
+			Binary:    fakeBin,
+			Version:   "5.2.0",
+			Available: true,
+			Rootless:  true,
+			Detail:    "podman 5.2.0 (rootless)",
+		},
+		images: map[string]*runner.ImageInfo{
+			config.DefaultSandboxImage: {
+				Ref:      config.DefaultSandboxImage,
+				Digest:   digest,
+				Platform: "linux/amd64",
+				User:     "1000:1000",
+			},
+		},
+		probeResults: map[string]runner.ReadinessStatus{
+			"mock": {
+				Name:      "mock",
+				Binary:    "/bin/sh",
+				Installed: true,
+				Ready:     true,
+				Detail:    "built-in deterministic test harness (container sh)",
+			},
+		},
+	}
+}
+
+func newTestServer(t *testing.T) (*Server, func()) {
+	t.Helper()
+	srv, cleanup := newTestServerWithoutOCI(t)
+	fakeOCI := newDefaultTestFakeOCI(t)
+	srv.deps.OCIClient = fakeOCI
+	srv.deps.Orchestrator.SetContainerBackend(fakeOCI, fakeIsolatedRunner{})
 	return srv, cleanup
 }
 
@@ -188,7 +251,7 @@ func TestUnixSocketPermissionsAndEvalRunStream(t *testing.T) {
 
 	planSrc := []byte(`
 def plan(root):
-    return node(id="n1", base=root, goal="noop", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="n1", base=root, goal="noop", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `)
 	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{Filename: "p.star", Source: planSrc})
 	if err != nil || evalResp.Graph.Digest == "" {
@@ -288,12 +351,13 @@ func TestAttachPTYBidirectionalStream(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// Start a vendor_login PTY using the built-in mock harness.
+	// Start a host vendor_login PTY using the built-in mock harness.
 	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
 		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
 		Harness: "mock",
 		Rows:    24,
 		Cols:    80,
+		Mode:    cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
 	})
 	if err != nil || startResp.SessionId == "" {
 		t.Fatalf("StartPTY failed: resp=%+v err=%v", startResp, err)
@@ -601,7 +665,7 @@ func TestStartPTYInterventionReusesPreservedWorktreeAndRejectsMismatchedSession(
 	repo := initTestRepo(t)
 	planSrc := []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="create ok.txt", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0)
+    return node(id="s1", base=root, goal="create ok.txt", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0, mode="unisolated")
 `)
 	startRunResp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
 		RepoDir:  repo,
@@ -1144,6 +1208,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("true"),
         retries=0,
+        mode="unisolated",
     )
 `)
 
@@ -1280,7 +1345,7 @@ func TestPreflightPlanValidationErrors(t *testing.T) {
 
 	validPlan := []byte(`
 def plan(root):
-    return node(id="n1", base=root, goal="noop", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="n1", base=root, goal="noop", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `)
 	repo := initTestRepo(t)
 
@@ -1359,6 +1424,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("true"),
         retries=0,
+        mode="unisolated",
     )
 `)
 
@@ -1849,6 +1915,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("true"),
         retries=0,
+        mode="unisolated",
     )
     s2 = node(
         id="n2",
@@ -1859,6 +1926,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("true"),
         retries=0,
+        mode="unisolated",
     )
     return merge(
         id="m1",
@@ -1871,6 +1939,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("true"),
         retries=0,
+        mode="unisolated",
     )
 `)
 
@@ -2446,5 +2515,1054 @@ func TestStartPTYPlanningEnvIsolationAndSocketInjection(t *testing.T) {
 		if strings.Contains(adrOut, forbidden) {
 			t.Fatalf("PTY_KIND_ADR_PROPOSE unexpectedly contained %q:\n%s", forbidden, adrOut)
 		}
+	}
+}
+
+// fakeOCIClient is a thread-safe test double for runner.OCIClient.
+type fakeOCIClient struct {
+	mu sync.Mutex
+
+	runtimeInfo   runner.OCIRuntimeInfo
+	images        map[string]*runner.ImageInfo
+	inspectErrs   map[string]error
+	probeResults  map[string]runner.ReadinessStatus
+	buildLoginFn  func(rt runner.OCIRuntimeInfo, req runner.LoginContainerRequest) ([]string, error)
+	forceRemoveCh chan string
+
+	detectPrefs     []string
+	inspectCalls    []inspectCall
+	probeCallCount  int
+	lastProbeSpecs  []runner.HarnessProbeSpec
+	forceRemoved    []string
+	forceRemoveDead []bool
+}
+
+type inspectCall struct {
+	Ref        string
+	PullPolicy string
+}
+
+func (f *fakeOCIClient) DetectRuntime(_ context.Context, preference string) runner.OCIRuntimeInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detectPrefs = append(f.detectPrefs, preference)
+	return f.runtimeInfo
+}
+
+func (f *fakeOCIClient) InspectImage(_ context.Context, _ runner.OCIRuntimeInfo, ref string, pullPolicy string) (*runner.ImageInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inspectCalls = append(f.inspectCalls, inspectCall{Ref: ref, PullPolicy: pullPolicy})
+	if err, ok := f.inspectErrs[ref]; ok {
+		return nil, err
+	}
+	if img, ok := f.images[ref]; ok {
+		cp := *img
+		return &cp, nil
+	}
+	return nil, fmt.Errorf("sandbox image %q not found locally", ref)
+}
+
+func (f *fakeOCIClient) ProbeHarnessesInImage(_ context.Context, _ runner.OCIRuntimeInfo, _ *runner.ImageInfo, specs []runner.HarnessProbeSpec) map[string]runner.ReadinessStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probeCallCount++
+	f.lastProbeSpecs = append([]runner.HarnessProbeSpec(nil), specs...)
+	out := make(map[string]runner.ReadinessStatus, len(specs))
+	for _, s := range specs {
+		if st, ok := f.probeResults[s.Name]; ok {
+			out[s.Name] = st
+		} else {
+			out[s.Name] = runner.ReadinessStatus{
+				Name:      s.Name,
+				Binary:    s.ContainerBinary,
+				Installed: false,
+				Ready:     false,
+				Detail:    "binary not found in image PATH",
+			}
+		}
+	}
+	return out
+}
+
+func (f *fakeOCIClient) BuildRunArgs(_ runner.OCIRuntimeInfo, req runner.ProcessRequest) ([]string, error) {
+	if req.Sandbox == nil {
+		return nil, errors.New("missing sandbox")
+	}
+	return append([]string{"run", "--rm", req.Sandbox.Image}, req.Command...), nil
+}
+
+func (f *fakeOCIClient) BuildLoginArgs(rt runner.OCIRuntimeInfo, req runner.LoginContainerRequest) ([]string, error) {
+	f.mu.Lock()
+	fn := f.buildLoginFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(rt, req)
+	}
+	return runner.BuildLoginArgs(rt, req)
+}
+
+func (f *fakeOCIClient) ForceRemove(ctx context.Context, _ runner.OCIRuntimeInfo, containerName string) error {
+	_, hasDeadline := ctx.Deadline()
+	f.mu.Lock()
+	f.forceRemoved = append(f.forceRemoved, containerName)
+	f.forceRemoveDead = append(f.forceRemoveDead, hasDeadline)
+	ch := f.forceRemoveCh
+	f.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- containerName:
+		default:
+		}
+	}
+	return nil
+}
+
+type fakeIsolatedRunner struct{}
+
+func (fakeIsolatedRunner) Run(_ context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+	if req.Sandbox == nil {
+		return nil, errors.New("fakeIsolatedRunner requires SandboxSpec")
+	}
+	return &runner.ProcessResult{ExitCode: 0, Output: []byte("fake isolated ok\n")}, nil
+}
+
+type fakeLoginPortsAdapter struct {
+	name  string
+	ports []uint32
+}
+
+func (a fakeLoginPortsAdapter) Name() string { return a.name }
+func (a fakeLoginPortsAdapter) CheckReady(_ context.Context, bin string) runner.ReadinessStatus {
+	return runner.ReadinessStatus{Name: a.name, Binary: bin, Installed: true, Ready: true, Detail: "ok"}
+}
+func (a fakeLoginPortsAdapter) LoginCommand(bin string) []string {
+	return []string{bin, "login"}
+}
+func (a fakeLoginPortsAdapter) PlanCommand(bin, _ string) []string { return []string{bin} }
+func (a fakeLoginPortsAdapter) BuildExecCommand(bin, prompt, _ string) []string {
+	return []string{bin, prompt}
+}
+func (a fakeLoginPortsAdapter) DefaultLoginPorts() []uint32 { return a.ports }
+
+func newTestServerWithOCI(t *testing.T, oci runner.OCIClient, cr runner.Runner) (*Server, func()) {
+	t.Helper()
+	srv, cleanup := newTestServerWithoutOCI(t)
+	if oci != nil {
+		srv.deps.OCIClient = oci
+		srv.deps.Orchestrator.SetContainerBackend(oci, cr)
+	}
+	return srv, cleanup
+}
+
+func TestSynthesizePlanRPC(t *testing.T) {
+	srv, cleanup := newTestServer(t)
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "synth.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	// 1) Default UNSPECIFIED mode synthesizes isolated plan with deterministic ordering & digest.
+	respA, err := client.SynthesizePlan(ctx, &cartv1.SynthesizePlanRequest{
+		Task: &cartv1.SingleTaskSpec{
+			Goal:          "Fix glob matcher",
+			Inputs:        []string{"b/2.go", "a/1.go", "a/1.go"},
+			AllowWrite:    []string{"b/**", "a/**"},
+			Executor:      "mock",
+			Oracles:       []string{"go test ./a/...", "go vet ./..."},
+			Adrs:          []string{"docs/adr/2026-12-17-beta.md", "2026-12-17-alpha"},
+			Retries:       2,
+			Image:         "my-go:1.27",
+			OracleNetwork: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SynthesizePlan(A): %v", err)
+	}
+	if respA.GetFilename() != plan.SynthesizedTaskFilename {
+		t.Fatalf("Filename = %q, want %q", respA.GetFilename(), plan.SynthesizedTaskFilename)
+	}
+	if len(respA.GetSource()) == 0 {
+		t.Fatal("expected non-empty synthesized Starlark source")
+	}
+	if !strings.Contains(respA.GetPreview(), "mode=isolated") || !strings.Contains(respA.GetPreview(), "image=my-go:1.27") {
+		t.Fatalf("Preview missing mode/image:\n%s", respA.GetPreview())
+	}
+	if len(respA.GetGraph().GetNodes()) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(respA.GetGraph().GetNodes()))
+	}
+	n := respA.GetGraph().GetNodes()[0]
+	if n.GetId() != "task" || n.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED || n.GetImage() != "my-go:1.27" {
+		t.Fatalf("unexpected synthesized NodeSpec: %+v", n)
+	}
+	if n.GetOracle().GetKind() != "all_of" || len(n.GetOracle().GetChildren()) != 2 {
+		t.Fatalf("expected all_of oracle with 2 children, got %+v", n.GetOracle())
+	}
+	for i, child := range n.GetOracle().GetChildren() {
+		if !child.GetNetwork() {
+			t.Fatalf("oracle child %d expected network=true, got %+v", i, child)
+		}
+	}
+
+	// Permuting inputs/allow_write/adrs yields byte-identical source and identical graph digest.
+	respB, err := client.SynthesizePlan(ctx, &cartv1.SynthesizePlanRequest{
+		Task: &cartv1.SingleTaskSpec{
+			Goal:          "Fix glob matcher",
+			Inputs:        []string{"a/1.go", "b/2.go"},
+			AllowWrite:    []string{"a/**", "b/**"},
+			Executor:      "mock",
+			Oracles:       []string{"go test ./a/...", "go vet ./..."},
+			Adrs:          []string{"2026-12-17-alpha", "2026-12-17-beta"},
+			Retries:       2,
+			Mode:          cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+			Image:         "my-go:1.27",
+			OracleNetwork: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SynthesizePlan(B): %v", err)
+	}
+	if string(respA.GetSource()) != string(respB.GetSource()) || respA.GetGraph().GetDigest() != respB.GetGraph().GetDigest() {
+		t.Fatalf("SynthesizePlan not deterministic across permutations:\nA=%s\nB=%s", respA.GetSource(), respB.GetSource())
+	}
+
+	// 2) Validation errors return InvalidArgument.
+	for _, tc := range []struct {
+		name string
+		req  *cartv1.SynthesizePlanRequest
+	}{
+		{"nil task", &cartv1.SynthesizePlanRequest{}},
+		{"empty goal", &cartv1.SynthesizePlanRequest{Task: &cartv1.SingleTaskSpec{Executor: "mock", Oracles: []string{"true"}}}},
+		{"empty executor", &cartv1.SynthesizePlanRequest{Task: &cartv1.SingleTaskSpec{Goal: "g", Oracles: []string{"true"}}}},
+		{"empty oracles", &cartv1.SynthesizePlanRequest{Task: &cartv1.SingleTaskSpec{Goal: "g", Executor: "mock"}}},
+		{"image with unisolated", &cartv1.SynthesizePlanRequest{Task: &cartv1.SingleTaskSpec{
+			Goal: "g", Executor: "mock", Oracles: []string{"true"},
+			Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED, Image: "img:1",
+		}}},
+		{"oracle_network with unisolated", &cartv1.SynthesizePlanRequest{Task: &cartv1.SingleTaskSpec{
+			Goal: "g", Executor: "mock", Oracles: []string{"true"},
+			Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED, OracleNetwork: true,
+		}}},
+		{"unknown mode enum", &cartv1.SynthesizePlanRequest{Task: &cartv1.SingleTaskSpec{
+			Goal: "g", Executor: "mock", Oracles: []string{"true"},
+			Mode: cartv1.ExecutionMode(99),
+		}}},
+	} {
+		if _, err := client.SynthesizePlan(ctx, tc.req); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("SynthesizePlan(%s): code=%v (err=%v), want InvalidArgument", tc.name, status.Code(err), err)
+		}
+	}
+
+	// 3) Unisolated single-task synthesis executes end-to-end through ApproveAndStartRun -> GetRun.
+	unisoResp, err := client.SynthesizePlan(ctx, &cartv1.SynthesizePlanRequest{
+		Task: &cartv1.SingleTaskSpec{
+			Goal:       "noop host check",
+			Inputs:     []string{"a/f.txt"},
+			AllowWrite: []string{"a/**"},
+			Executor:   "mock",
+			Oracles:    []string{"true"},
+			Mode:       cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+		},
+	})
+	if err != nil {
+		t.Fatalf("SynthesizePlan(unisolated): %v", err)
+	}
+	if !strings.Contains(unisoResp.GetPreview(), "mode=unisolated [HOST]") {
+		t.Fatalf("unisolated preview missing [HOST]:\n%s", unisoResp.GetPreview())
+	}
+	repo := initTestRepo(t)
+	startResp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+		RepoDir:        repo,
+		Filename:       unisoResp.GetFilename(),
+		Source:         unisoResp.GetSource(),
+		ExpectedDigest: unisoResp.GetGraph().GetDigest(),
+	})
+	if err != nil {
+		t.Fatalf("ApproveAndStartRun(synthesized unisolated): %v", err)
+	}
+	runResp, err := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: startResp.GetRunId()})
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if len(runResp.GetNodes()) != 1 || runResp.GetNodes()[0].GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+		t.Fatalf("GetRun nodes unexpected mode: %+v", runResp.GetNodes())
+	}
+}
+
+func TestPreflightPlanSandboxErrorsAndWarnings(t *testing.T) {
+	const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	fakeOCI := &fakeOCIClient{
+		runtimeInfo: runner.OCIRuntimeInfo{
+			Available: false,
+			Detail:    "podman not found",
+		},
+		images:       map[string]*runner.ImageInfo{},
+		inspectErrs:  map[string]error{},
+		probeResults: map[string]runner.ReadinessStatus{},
+	}
+	srv, cleanup := newTestServerWithOCI(t, fakeOCI, fakeIsolatedRunner{})
+	defer cleanup()
+
+	sockPath := filepath.Join(t.TempDir(), "preflight-sandbox.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	repo := initTestRepo(t)
+
+	// 1) Unisolated plan has zero sandbox errors/warnings even when OCI runtime is unavailable.
+	unisoPlan := []byte(`
+def plan(root):
+    return node(id="u1", base=root, goal="host", inputs=["a/f.txt"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), mode="unisolated")
+`)
+	unisoPF, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{RepoDir: repo, Source: unisoPlan})
+	if err != nil {
+		t.Fatalf("PreflightPlan(unisolated): %v", err)
+	}
+	if len(unisoPF.GetSandboxErrors()) != 0 || len(unisoPF.GetSandboxWarnings()) != 0 {
+		t.Fatalf("unisolated plan had unexpected sandbox issues: errs=%+v warns=%+v", unisoPF.GetSandboxErrors(), unisoPF.GetSandboxWarnings())
+	}
+
+	// 2) Isolated plan when runtime unavailable -> SANDBOX_ISSUE_KIND_RUNTIME_UNAVAILABLE.
+	isoPlan := []byte(`
+def plan(root):
+    return node(id="i1", base=root, goal="iso", inputs=["a/f.txt"], allow_write=["a/**"], executor="claude", oracle=cmd("true"), mode="isolated")
+`)
+	rtDownPF, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{RepoDir: repo, Source: isoPlan})
+	if err != nil {
+		t.Fatalf("PreflightPlan(runtime unavailable): %v", err)
+	}
+	hasErrKind := func(issues []*cartv1.SandboxIssue, kind cartv1.SandboxIssueKind) bool {
+		for _, iss := range issues {
+			if iss.GetKind() == kind {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasErrKind(rtDownPF.GetSandboxErrors(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_RUNTIME_UNAVAILABLE) {
+		t.Fatalf("expected RUNTIME_UNAVAILABLE error, got %+v", rtDownPF.GetSandboxErrors())
+	}
+	if !hasErrKind(rtDownPF.GetSandboxErrors(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_HARNESS_UNACKED) {
+		t.Fatalf("expected HARNESS_UNACKED error for claude, got %+v", rtDownPF.GetSandboxErrors())
+	}
+	if !hasErrKind(rtDownPF.GetSandboxWarnings(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_PROFILE_UNINITIALIZED) {
+		t.Fatalf("expected PROFILE_UNINITIALIZED warning for claude, got %+v", rtDownPF.GetSandboxWarnings())
+	}
+
+	// 3) Runtime available (rootless docker on linux), image missing -> IMAGE_MISSING + ROOTLESS_DOCKER_UID_WARNING.
+	fakeOCI.mu.Lock()
+	fakeOCI.runtimeInfo = runner.OCIRuntimeInfo{
+		Kind:      "docker",
+		Binary:    "/usr/bin/docker",
+		Version:   "27.0.0",
+		Available: true,
+		Rootless:  true,
+		Detail:    "docker 27.0.0 (rootless)",
+	}
+	fakeOCI.mu.Unlock()
+	imgMissPF, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{RepoDir: repo, Source: isoPlan})
+	if err != nil {
+		t.Fatalf("PreflightPlan(image missing): %v", err)
+	}
+	if !hasErrKind(imgMissPF.GetSandboxErrors(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_IMAGE_MISSING) {
+		t.Fatalf("expected IMAGE_MISSING error, got %+v", imgMissPF.GetSandboxErrors())
+	}
+	if runtime.GOOS == "linux" && !hasErrKind(imgMissPF.GetSandboxWarnings(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_ROOTLESS_DOCKER_UID_WARNING) {
+		t.Fatalf("expected ROOTLESS_DOCKER_UID_WARNING on Linux rootless docker, got %+v", imgMissPF.GetSandboxWarnings())
+	}
+
+	// 4) Image present with root user -> IMAGE_INVALID.
+	fakeOCI.mu.Lock()
+	fakeOCI.runtimeInfo = runner.OCIRuntimeInfo{
+		Kind:      "podman",
+		Binary:    "/usr/bin/podman",
+		Version:   "5.2.0",
+		Available: true,
+		Rootless:  true,
+		Detail:    "podman 5.2.0 (rootless)",
+	}
+	fakeOCI.images[config.DefaultSandboxImage] = &runner.ImageInfo{
+		Ref:      config.DefaultSandboxImage,
+		Digest:   testDigest,
+		Platform: "linux/amd64",
+		User:     "root",
+	}
+	fakeOCI.mu.Unlock()
+	rootImgPF, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{RepoDir: repo, Source: isoPlan})
+	if err != nil {
+		t.Fatalf("PreflightPlan(root image): %v", err)
+	}
+	if !hasErrKind(rootImgPF.GetSandboxErrors(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_IMAGE_INVALID) {
+		t.Fatalf("expected IMAGE_INVALID error for root user image, got %+v", rootImgPF.GetSandboxErrors())
+	}
+
+	// 5) Image non-root, claude missing in image -> HARNESS_MISSING_IN_IMAGE.
+	fakeOCI.mu.Lock()
+	fakeOCI.images[config.DefaultSandboxImage].User = "1000:1000"
+	fakeOCI.mu.Unlock()
+	if _, err := client.AckHarnessRisk(ctx, &cartv1.AckHarnessRiskRequest{Harness: "claude"}); err != nil {
+		t.Fatalf("AckHarnessRisk(claude): %v", err)
+	}
+	missingHarnessPF, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{RepoDir: repo, Source: isoPlan})
+	if err != nil {
+		t.Fatalf("PreflightPlan(missing harness): %v", err)
+	}
+	if !hasErrKind(missingHarnessPF.GetSandboxErrors(), cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_HARNESS_MISSING_IN_IMAGE) {
+		t.Fatalf("expected HARNESS_MISSING_IN_IMAGE error, got %+v", missingHarnessPF.GetSandboxErrors())
+	}
+
+	// 6) Harness ready in image + profile initialized -> zero sandbox errors and warnings.
+	fakeOCI.mu.Lock()
+	fakeOCI.probeResults["claude"] = runner.ReadinessStatus{
+		Name: "claude", Binary: "/usr/local/bin/claude", Installed: true, Ready: true, Detail: "claude 1.2.3",
+	}
+	fakeOCI.mu.Unlock()
+	profDir := filepath.Join(srv.deps.Config.StateDir, "profiles", "claude")
+	if err := os.MkdirAll(profDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profDir, "state"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	okPF, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{RepoDir: repo, Source: isoPlan})
+	if err != nil {
+		t.Fatalf("PreflightPlan(all ready): %v", err)
+	}
+	if len(okPF.GetSandboxErrors()) != 0 || len(okPF.GetSandboxWarnings()) != 0 {
+		t.Fatalf("expected zero sandbox issues when ready, errs=%+v warns=%+v", okPF.GetSandboxErrors(), okPF.GetSandboxWarnings())
+	}
+}
+
+func TestDoctorHostAndIsolatedReadiness(t *testing.T) {
+	const testDigest = "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+	t.Run("nil OCIClient reports sandbox unavailable and profile state", func(t *testing.T) {
+		srv, cleanup := newTestServerWithoutOCI(t)
+		defer cleanup()
+
+		claudeProf := filepath.Join(srv.deps.Config.StateDir, "profiles", "claude")
+		if err := os.MkdirAll(claudeProf, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeProf, "creds"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err := srv.Doctor(context.Background(), &cartv1.DoctorRequest{})
+		if err != nil {
+			t.Fatalf("Doctor: %v", err)
+		}
+		if resp.GetSandbox() == nil || resp.GetSandbox().GetAvailable() || resp.GetSandbox().GetDefaultImageReady() {
+			t.Fatalf("expected unavailable sandbox, got %+v", resp.GetSandbox())
+		}
+		if resp.GetSandbox().GetDefaultImage() != config.DefaultSandboxImage {
+			t.Fatalf("DefaultImage = %q, want %q", resp.GetSandbox().GetDefaultImage(), config.DefaultSandboxImage)
+		}
+		byName := map[string]*cartv1.HarnessStatus{}
+		for _, h := range resp.GetHarnesses() {
+			byName[h.GetName()] = h
+		}
+		if !byName["mock"].GetInstalled() || !byName["mock"].GetReady() {
+			t.Fatalf("expected mock host ready, got %+v", byName["mock"])
+		}
+		if byName["mock"].GetIsolatedInstalled() || byName["mock"].GetIsolatedReady() || !strings.HasPrefix(byName["mock"].GetIsolatedDetail(), "sandbox unavailable:") {
+			t.Fatalf("expected mock isolated unavailable, got %+v", byName["mock"])
+		}
+		if byName["claude"].GetProfileDir() != claudeProf || !byName["claude"].GetProfileInitialized() {
+			t.Fatalf("expected claude profile initialized at %q, got dir=%q init=%v", claudeProf, byName["claude"].GetProfileDir(), byName["claude"].GetProfileInitialized())
+		}
+		if byName["agy"].GetProfileInitialized() {
+			t.Fatalf("expected agy profile uninitialized, got %+v", byName["agy"])
+		}
+	})
+
+	t.Run("ready runtime enforces pullPolicy never and single batched probe", func(t *testing.T) {
+		fakeOCI := &fakeOCIClient{
+			runtimeInfo: runner.OCIRuntimeInfo{
+				Kind:      "podman",
+				Binary:    "/usr/bin/podman",
+				Version:   "5.1.0",
+				Available: true,
+				Rootless:  true,
+				Detail:    "podman 5.1.0 (rootless)",
+			},
+			images: map[string]*runner.ImageInfo{
+				"custom-sandbox:v2": {
+					Ref:      "custom-sandbox:v2",
+					Digest:   testDigest,
+					Platform: "linux/amd64",
+					User:     "1000:1000",
+				},
+			},
+			probeResults: map[string]runner.ReadinessStatus{
+				"agy":    {Name: "agy", Binary: "agy", Installed: false, Ready: false, Detail: "binary not found in image PATH"},
+				"claude": {Name: "claude", Binary: "/usr/local/bin/claude", Installed: true, Ready: true, Detail: "claude 2.0.0"},
+				"mock":   {Name: "mock", Binary: "/bin/sh", Installed: true, Ready: true, Detail: "built-in deterministic test harness (container sh)"},
+			},
+		}
+		srv, cleanup := newTestServerWithOCI(t, fakeOCI, fakeIsolatedRunner{})
+		defer cleanup()
+
+		// Even when config pull_policy is "missing", Doctor MUST remain strictly read-only ("never").
+		srv.deps.Config.Sandbox.DefaultImage = "custom-sandbox:v2"
+		srv.deps.Config.Sandbox.PullPolicy = "missing"
+
+		agyProf := filepath.Join(srv.deps.Config.StateDir, "profiles", "agy")
+		if err := os.MkdirAll(agyProf, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agyProf, "session"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err := srv.Doctor(context.Background(), &cartv1.DoctorRequest{})
+		if err != nil {
+			t.Fatalf("Doctor: %v", err)
+		}
+		sb := resp.GetSandbox()
+		if !sb.GetAvailable() || !sb.GetRootless() || sb.GetRuntime() != "podman" || sb.GetBinary() != "/usr/bin/podman" || sb.GetVersion() != "5.1.0" {
+			t.Fatalf("unexpected SandboxStatus runtime fields: %+v", sb)
+		}
+		if !sb.GetDefaultImageReady() || sb.GetDefaultImage() != "custom-sandbox:v2" || sb.GetDefaultImageDigest() != testDigest || sb.GetPlatform() != "linux/amd64" {
+			t.Fatalf("unexpected SandboxStatus image fields: %+v", sb)
+		}
+
+		fakeOCI.mu.Lock()
+		inspectCalls := append([]inspectCall(nil), fakeOCI.inspectCalls...)
+		probeCalls := fakeOCI.probeCallCount
+		probeSpecs := append([]runner.HarnessProbeSpec(nil), fakeOCI.lastProbeSpecs...)
+		fakeOCI.mu.Unlock()
+
+		if len(inspectCalls) != 1 || inspectCalls[0].Ref != "custom-sandbox:v2" || inspectCalls[0].PullPolicy != "never" {
+			t.Fatalf("Doctor InspectImage calls = %+v, want single read-only pullPolicy=never", inspectCalls)
+		}
+		if probeCalls != 1 || len(probeSpecs) < 3 {
+			t.Fatalf("Doctor ProbeHarnessesInImage calls=%d specs=%d, want 1 batched call for all harnesses", probeCalls, len(probeSpecs))
+		}
+
+		byName := map[string]*cartv1.HarnessStatus{}
+		for _, h := range resp.GetHarnesses() {
+			byName[h.GetName()] = h
+		}
+		if !byName["claude"].GetIsolatedInstalled() || !byName["claude"].GetIsolatedReady() || byName["claude"].GetIsolatedDetail() != "claude 2.0.0" {
+			t.Fatalf("unexpected claude isolated status: %+v", byName["claude"])
+		}
+		if !byName["mock"].GetIsolatedInstalled() || !byName["mock"].GetIsolatedReady() || !strings.Contains(byName["mock"].GetIsolatedDetail(), "container sh") {
+			t.Fatalf("unexpected mock isolated status: %+v", byName["mock"])
+		}
+		if byName["agy"].GetIsolatedInstalled() || byName["agy"].GetIsolatedReady() || !byName["agy"].GetProfileInitialized() {
+			t.Fatalf("unexpected agy isolated/profile status: %+v", byName["agy"])
+		}
+	})
+
+	t.Run("missing or root-user default image skips batched probe", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			img  *runner.ImageInfo
+		}{
+			{"missing image", nil},
+			{"root user image", &runner.ImageInfo{Ref: config.DefaultSandboxImage, Digest: testDigest, Platform: "linux/amd64", User: "0:0"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fakeOCI := &fakeOCIClient{
+					runtimeInfo: runner.OCIRuntimeInfo{
+						Kind: "podman", Binary: "/usr/bin/podman", Version: "5.1.0", Available: true, Rootless: true, Detail: "podman 5.1.0",
+					},
+					images: map[string]*runner.ImageInfo{},
+				}
+				if tc.img != nil {
+					fakeOCI.images[config.DefaultSandboxImage] = tc.img
+				}
+				srv, cleanup := newTestServerWithOCI(t, fakeOCI, fakeIsolatedRunner{})
+				defer cleanup()
+
+				resp, err := srv.Doctor(context.Background(), &cartv1.DoctorRequest{})
+				if err != nil {
+					t.Fatalf("Doctor: %v", err)
+				}
+				if !resp.GetSandbox().GetAvailable() || resp.GetSandbox().GetDefaultImageReady() {
+					t.Fatalf("expected runtime available but image not ready, got %+v", resp.GetSandbox())
+				}
+				fakeOCI.mu.Lock()
+				calls := fakeOCI.probeCallCount
+				fakeOCI.mu.Unlock()
+				if calls != 0 {
+					t.Fatalf("expected 0 ProbeHarnessesInImage calls when default image not ready, got %d", calls)
+				}
+				for _, h := range resp.GetHarnesses() {
+					if h.GetIsolatedInstalled() || h.GetIsolatedReady() || !strings.HasPrefix(h.GetIsolatedDetail(), "sandbox unavailable:") {
+						t.Fatalf("harness %q unexpected isolated status: %+v", h.GetName(), h)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestApproveAndStartRunFailClosedAndGetRunIsolatedFields(t *testing.T) {
+	const customDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	// 1) Fail closed with FailedPrecondition when OCI runtime unavailable; zero runs created.
+	fakeDown := &fakeOCIClient{
+		runtimeInfo: runner.OCIRuntimeInfo{Available: false, Detail: "docker daemon not running"},
+	}
+	srvDown, cleanupDown := newTestServerWithOCI(t, fakeDown, fakeIsolatedRunner{})
+	defer cleanupDown()
+
+	repo := initTestRepo(t)
+	isoPlan := []byte(`
+def plan(root):
+    return node(
+        id="iso1",
+        base=root,
+        goal="isolated task",
+        inputs=["a/f.txt"],
+        allow_write=["a/**"],
+        executor="mock",
+        oracle=cmd("true", network=True),
+        retries=0,
+        mode="isolated",
+        image="custom-img:1.0",
+    )
+`)
+	if _, err := srvDown.ApproveAndStartRun(context.Background(), &cartv1.ApproveAndStartRunRequest{
+		RepoDir:  repo,
+		Filename: "plan.star",
+		Source:   isoPlan,
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ApproveAndStartRun(runtime down) code=%v (err=%v), want FailedPrecondition", status.Code(err), err)
+	}
+	runsDown, err := srvDown.ListRuns(context.Background(), &cartv1.ListRunsRequest{})
+	if err != nil || len(runsDown.GetRuns()) != 0 {
+		t.Fatalf("expected 0 runs after fail-closed start, got runs=%+v err=%v", runsDown.GetRuns(), err)
+	}
+
+	// 2) When OCI runtime + image + harness are ready, ApproveAndStartRun succeeds and GetRun exposes
+	// Mode, Image, ResolvedImageDigest on NodeState and Mode, Image, Oracle.Network on Graph.
+	fakeReady := &fakeOCIClient{
+		runtimeInfo: runner.OCIRuntimeInfo{
+			Kind: "podman", Binary: "/usr/bin/podman", Version: "5.2.0", Available: true, Rootless: true, Detail: "podman 5.2.0",
+		},
+		images: map[string]*runner.ImageInfo{
+			"custom-img:1.0": {
+				Ref:      "custom-img:1.0",
+				Digest:   customDigest,
+				Platform: "linux/amd64",
+				User:     "1000:1000",
+			},
+		},
+		probeResults: map[string]runner.ReadinessStatus{
+			"mock": {Name: "mock", Binary: "/bin/sh", Installed: true, Ready: true, Detail: "ok"},
+		},
+	}
+	srvReady, cleanupReady := newTestServerWithOCI(t, fakeReady, fakeIsolatedRunner{})
+	defer cleanupReady()
+
+	startResp, err := srvReady.ApproveAndStartRun(context.Background(), &cartv1.ApproveAndStartRunRequest{
+		RepoDir:  repo,
+		Filename: "plan.star",
+		Source:   isoPlan,
+	})
+	if err != nil || startResp.GetRunId() == "" {
+		t.Fatalf("ApproveAndStartRun(ready isolated): resp=%+v err=%v", startResp, err)
+	}
+
+	runResp, err := srvReady.GetRun(context.Background(), &cartv1.GetRunRequest{RunId: startResp.GetRunId()})
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if len(runResp.GetNodes()) != 1 {
+		t.Fatalf("expected 1 node state, got %+v", runResp.GetNodes())
+	}
+	ns := runResp.GetNodes()[0]
+	if ns.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED || ns.GetImage() != "custom-img:1.0" || ns.GetResolvedImageDigest() != customDigest {
+		t.Fatalf("NodeState missing isolated fields: mode=%v image=%q digest=%q", ns.GetMode(), ns.GetImage(), ns.GetResolvedImageDigest())
+	}
+	if len(runResp.GetGraph().GetNodes()) != 1 {
+		t.Fatalf("expected 1 graph node spec, got %+v", runResp.GetGraph().GetNodes())
+	}
+	gn := runResp.GetGraph().GetNodes()[0]
+	if gn.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED || gn.GetImage() != "custom-img:1.0" || !gn.GetOracle().GetNetwork() {
+		t.Fatalf("Graph NodeSpec missing isolated/network fields: mode=%v image=%q oracle=%+v", gn.GetMode(), gn.GetImage(), gn.GetOracle())
+	}
+}
+
+func TestStartPTYIsolatedAndUnisolatedLoginAndNonLoginRejections(t *testing.T) {
+	const testDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	// Create a fake OCI CLI script that prints its argv (one per line) and exits 0 (or sleeps when CART_TEST_SLEEP=1).
+	binDir := t.TempDir()
+	fakeRTBin := filepath.Join(binDir, "fake-podman")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  printf 'ARG=%s\n' "$arg"
+done
+if [ -n "$CART_TEST_LOGIN_SLEEP" ]; then
+  sleep "$CART_TEST_LOGIN_SLEEP"
+fi
+exit 0
+`
+	if err := os.WriteFile(fakeRTBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	forceCh := make(chan string, 16)
+	fakeOCI := &fakeOCIClient{
+		runtimeInfo: runner.OCIRuntimeInfo{
+			Kind:      "podman",
+			Binary:    fakeRTBin,
+			Version:   "5.2.0",
+			Available: true,
+			Rootless:  true,
+			Detail:    "podman 5.2.0 (rootless)",
+		},
+		images: map[string]*runner.ImageInfo{
+			config.DefaultSandboxImage: {
+				Ref:      config.DefaultSandboxImage,
+				Digest:   testDigest,
+				Platform: "linux/amd64",
+				User:     "1000:1000",
+			},
+		},
+		forceRemoveCh: forceCh,
+	}
+
+	srv, cleanup := newTestServerWithOCI(t, fakeOCI, fakeIsolatedRunner{})
+	defer cleanup()
+
+	// Register a harness with DefaultLoginPorts() for macOS/Windows port testing.
+	srv.deps.Registry.Register(fakeLoginPortsAdapter{name: "portvendor", ports: []uint32{1455, 8989}})
+	srv.deps.Config.Harnesses["portvendor"] = &config.HarnessConfig{
+		Name:            "portvendor",
+		Binary:          "portvendor",
+		ContainerBinary: "portvendor-bin",
+		MaxConcurrency:  1,
+		RiskAcked:       true,
+	}
+
+	sockPath := filepath.Join(t.TempDir(), "login-pty.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	go func() { _ = srv.ServeUnix(ctx, sockPath) }()
+	waitForUnixSocket(t, sockPath)
+
+	client, conn, err := DialUnix(ctx, sockPath)
+	if err != nil {
+		t.Fatalf("DialUnix: %v", err)
+	}
+	defer conn.Close()
+
+	repo := t.TempDir()
+
+	// 1) Non-login PTY kinds MUST reject EXECUTION_MODE_ISOLATED, non-empty image, or non-empty forward_ports with InvalidArgument.
+	for _, kind := range []cartv1.PTYKind{
+		cartv1.PTYKind_PTY_KIND_ANALYSIS,
+		cartv1.PTYKind_PTY_KIND_PLANNING,
+		cartv1.PTYKind_PTY_KIND_ADR_PROPOSE,
+		cartv1.PTYKind_PTY_KIND_PAUSED_NODE_SHELL,
+	} {
+		for _, tc := range []struct {
+			name string
+			req  *cartv1.StartPTYRequest
+		}{
+			{"isolated mode", &cartv1.StartPTYRequest{Kind: kind, Harness: "mock", RepoDir: repo, Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED}},
+			{"non-empty image", &cartv1.StartPTYRequest{Kind: kind, Harness: "mock", RepoDir: repo, Image: "custom:1"}},
+			{"non-empty forward_ports", &cartv1.StartPTYRequest{Kind: kind, Harness: "mock", RepoDir: repo, ForwardPorts: []uint32{8080}}},
+			{"unsupported mode enum", &cartv1.StartPTYRequest{Kind: kind, Harness: "mock", RepoDir: repo, Mode: cartv1.ExecutionMode(99)}},
+		} {
+			if _, err := client.StartPTY(ctx, tc.req); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("StartPTY(%v, %s) code=%v (err=%v), want InvalidArgument", kind, tc.name, status.Code(err), err)
+			}
+		}
+	}
+
+	// 2) VENDOR_LOGIN with UNISOLATED runs on host PTY and rejects image/forward_ports with InvalidArgument.
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "mock",
+		Mode:    cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+		Image:   "custom:1",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("StartPTY(UNISOLATED + image) code=%v, want InvalidArgument", status.Code(err))
+	}
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:         cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness:      "mock",
+		Mode:         cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+		ForwardPorts: []uint32{8080},
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("StartPTY(UNISOLATED + forward_ports) code=%v, want InvalidArgument", status.Code(err))
+	}
+	hostResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "mock",
+		Mode:    cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(VENDOR_LOGIN UNISOLATED): %v", err)
+	}
+	hostOut := readPTYOutput(t, ctx, client, hostResp.GetSessionId())
+	if !strings.Contains(hostOut, "mock harness requires no login") {
+		t.Fatalf("unexpected UNISOLATED login output: %q", hostOut)
+	}
+
+	// 3) VENDOR_LOGIN isolated validates forward_ports (1024..65535) and unsafe image refs with InvalidArgument.
+	for _, badPort := range []uint32{0, 80, 1023, 65536} {
+		if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:         cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+			Harness:      "claude",
+			Mode:         cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+			ForwardPorts: []uint32{badPort},
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("StartPTY(port=%d) code=%v, want InvalidArgument", badPort, status.Code(err))
+		}
+	}
+	for _, badImg := range []string{"-flag", "has space", "img;rm -rf /"} {
+		if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+			Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+			Harness: "claude",
+			Mode:    cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+			Image:   badImg,
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("StartPTY(image=%q) code=%v, want InvalidArgument", badImg, status.Code(err))
+		}
+	}
+
+	// 4) Default UNSPECIFIED VENDOR_LOGIN launches isolated container login with profile mount,
+	// NO /workspace, NO host $HOME, native Linux --network=host, and invokes ForceRemove OnExit.
+	hostHome := os.Getenv("HOME")
+	isoDefaultResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "claude",
+		RepoDir: repo,
+		Rows:    24,
+		Cols:    200,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(VENDOR_LOGIN default isolated): %v", err)
+	}
+	isoOut := readPTYOutput(t, ctx, client, isoDefaultResp.GetSessionId())
+
+	expectedProfDir := filepath.Join(srv.deps.Config.StateDir, "profiles", "claude")
+	if fi, statErr := os.Stat(expectedProfDir); statErr != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 profile dir %q to be created, fi=%v err=%v", expectedProfDir, fi, statErr)
+	}
+
+	for _, want := range []string{
+		"ARG=run",
+		"ARG=--rm",
+		"ARG=-it",
+		"ARG=--read-only",
+		"ARG=--cap-drop=ALL",
+		"ARG=--security-opt=no-new-privileges",
+		"ARG=--init",
+		"src=" + expectedProfDir + ",dst=/home/cart",
+		"ARG=--workdir",
+		"ARG=/home/cart",
+		"ARG=HOME=/home/cart",
+		"ARG=TERM=xterm-256color",
+		"ARG=--entrypoint=",
+		"ARG=" + testDigest,
+		"ARG=claude",
+		"ARG=auth",
+		"ARG=login",
+	} {
+		if !strings.Contains(isoOut, want) {
+			t.Fatalf("isolated login PTY args missing %q:\n%s", want, isoOut)
+		}
+	}
+	if runtime.GOOS == "linux" && !strings.Contains(isoOut, "ARG=--network=host") {
+		t.Fatalf("expected --network=host on native Linux with no forward_ports:\n%s", isoOut)
+	}
+	if strings.Contains(isoOut, "/workspace") || strings.Contains(isoOut, repo) {
+		t.Fatalf("isolated login container must NOT mount /workspace or repoDir:\n%s", isoOut)
+	}
+	if hostHome != "" && hostHome != "/" && strings.Contains(isoOut, "src="+hostHome) {
+		t.Fatalf("isolated login container must NOT mount host HOME %q:\n%s", hostHome, isoOut)
+	}
+
+	// Verify OnExit registered ForceRemove and invoked it with a deadline (~5s) for the container name.
+	var removedName string
+	select {
+	case removedName = <-forceCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnExit ForceRemove after isolated login PTY exit")
+	}
+	if !strings.HasPrefix(removedName, "cart-login-claude-") {
+		t.Fatalf("ForceRemove container name = %q, want prefix cart-login-claude-", removedName)
+	}
+	if !strings.Contains(isoOut, "ARG="+removedName) {
+		t.Fatalf("ForceRemove container name %q did not match --name arg in PTY output:\n%s", removedName, isoOut)
+	}
+	fakeOCI.mu.Lock()
+	hasDeadline := len(fakeOCI.forceRemoveDead) > 0 && fakeOCI.forceRemoveDead[len(fakeOCI.forceRemoveDead)-1]
+	fakeOCI.mu.Unlock()
+	if !hasDeadline {
+		t.Fatal("expected ForceRemove OnExit context to have a 5s deadline")
+	}
+
+	// 5) Explicit forward_ports uses -p 127.0.0.1:<p>:<p> and does NOT pass --network=host.
+	portResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:         cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness:      "claude",
+		Mode:         cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+		ForwardPorts: []uint32{8080, 9090},
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(isolated with forward_ports): %v", err)
+	}
+	portOut := readPTYOutput(t, ctx, client, portResp.GetSessionId())
+	for _, want := range []string{"ARG=127.0.0.1:8080:8080", "ARG=127.0.0.1:9090:9090"} {
+		if !strings.Contains(portOut, want) {
+			t.Fatalf("isolated login with forward_ports missing %q:\n%s", want, portOut)
+		}
+	}
+	if strings.Contains(portOut, "--network=host") {
+		t.Fatalf("isolated login with explicit forward_ports must not pass --network=host:\n%s", portOut)
+	}
+	select {
+	case <-forceCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnExit ForceRemove (forward_ports)")
+	}
+
+	// 6) macOS/Windows DefaultLoginPorts forwarding when no explicit forward_ports are provided.
+	var capturedDefaultPorts []uint32
+	fakeOCI.mu.Lock()
+	fakeOCI.buildLoginFn = func(rt runner.OCIRuntimeInfo, req runner.LoginContainerRequest) ([]string, error) {
+		capturedDefaultPorts = append([]uint32(nil), req.DefaultPorts...)
+		// Simulate non-Linux VM port publishing of DefaultPorts without --network=host.
+		args := []string{"run", "--rm", "-it", "--name", req.ContainerName}
+		for _, p := range req.DefaultPorts {
+			args = append(args, "-p", fmt.Sprintf("127.0.0.1:%d:%d", p, p))
+		}
+		args = append(args, "--entrypoint=", req.Image)
+		args = append(args, req.Command...)
+		return args, nil
+	}
+	fakeOCI.mu.Unlock()
+	vmResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "portvendor",
+		Mode:    cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+	})
+	if err != nil {
+		t.Fatalf("StartPTY(portvendor): %v", err)
+	}
+	vmOut := readPTYOutput(t, ctx, client, vmResp.GetSessionId())
+	if len(capturedDefaultPorts) != 2 || capturedDefaultPorts[0] != 1455 || capturedDefaultPorts[1] != 8989 {
+		t.Fatalf("expected DefaultLoginPorts [1455 8989] passed to BuildLoginArgs, got %v", capturedDefaultPorts)
+	}
+	for _, want := range []string{"ARG=127.0.0.1:1455:1455", "ARG=127.0.0.1:8989:8989", "ARG=portvendor-bin", "ARG=login"} {
+		if !strings.Contains(vmOut, want) {
+			t.Fatalf("portvendor login output missing %q:\n%s", want, vmOut)
+		}
+	}
+	select {
+	case <-forceCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnExit ForceRemove (portvendor)")
+	}
+	fakeOCI.mu.Lock()
+	fakeOCI.buildLoginFn = nil
+	fakeOCI.mu.Unlock()
+
+	// 7) Fail closed with FailedPrecondition when runtime or image is unavailable or image user is root.
+	fakeOCI.mu.Lock()
+	fakeOCI.images[config.DefaultSandboxImage].User = "root"
+	fakeOCI.mu.Unlock()
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "claude",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("StartPTY(root user image) code=%v, want FailedPrecondition", status.Code(err))
+	}
+
+	fakeOCI.mu.Lock()
+	delete(fakeOCI.images, config.DefaultSandboxImage)
+	fakeOCI.mu.Unlock()
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "claude",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("StartPTY(missing image) code=%v, want FailedPrecondition", status.Code(err))
+	}
+
+	fakeOCI.mu.Lock()
+	fakeOCI.runtimeInfo.Available = false
+	fakeOCI.mu.Unlock()
+	if _, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "claude",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("StartPTY(runtime unavailable) code=%v, want FailedPrecondition", status.Code(err))
+	}
+
+	// Nil OCIClient also fails closed with FailedPrecondition.
+	srvNoOCI, cleanupNoOCI := newTestServerWithoutOCI(t)
+	defer cleanupNoOCI()
+	if _, err := srvNoOCI.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "claude",
+	}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("StartPTY(nil OCIClient) code=%v, want FailedPrecondition", status.Code(err))
+	}
+
+	// 8) CloseAll on daemon shutdown invokes OnExit ForceRemove for an active login PTY.
+	t.Setenv("CART_TEST_LOGIN_SLEEP", "30")
+	closeCh := make(chan string, 4)
+	fakeCloseOCI := &fakeOCIClient{
+		runtimeInfo: runner.OCIRuntimeInfo{
+			Kind:      "podman",
+			Binary:    fakeRTBin,
+			Version:   "5.2.0",
+			Available: true,
+			Rootless:  true,
+			Detail:    "podman 5.2.0 (rootless)",
+		},
+		images: map[string]*runner.ImageInfo{
+			config.DefaultSandboxImage: {
+				Ref:      config.DefaultSandboxImage,
+				Digest:   testDigest,
+				Platform: "linux/amd64",
+				User:     "1000:1000",
+			},
+		},
+		forceRemoveCh: closeCh,
+	}
+	srvClose, cleanupClose := newTestServerWithOCI(t, fakeCloseOCI, fakeIsolatedRunner{})
+	defer cleanupClose()
+	if _, err := srvClose.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness: "claude",
+	}); err != nil {
+		t.Fatalf("StartPTY(long-running login): %v", err)
+	}
+	srvClose.deps.PTYManager.CloseAll()
+	select {
+	case name := <-closeCh:
+		if !strings.HasPrefix(name, "cart-login-claude-") {
+			t.Fatalf("CloseAll ForceRemove name = %q, want cart-login-claude-*", name)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for CloseAll to invoke OnExit ForceRemove")
 	}
 }
