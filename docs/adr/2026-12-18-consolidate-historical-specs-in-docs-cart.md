@@ -1,7 +1,9 @@
 ---
 title: Consolidate Historical Specifications Under docs/cart/ and Retire docs/superpowers/
-status: proposed
+status: implemented
 date: 2026-12-18
+approved_at: 2026-12-19T20:13:47Z
+implemented_at: 2026-12-19T20:13:51Z
 ---
 
 # Consolidate Historical Specifications Under docs/cart/ and Retire docs/superpowers/

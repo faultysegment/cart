@@ -1,7 +1,8 @@
 ---
 title: Two-Mode Agent Execution and OCI Container Isolated Runs
-status: proposed
+status: approved
 date: 2026-12-19
+approved_at: 2026-12-21T17:49:25Z
 ---
 
 # Two-Mode Agent Execution and OCI Container Isolated Runs
