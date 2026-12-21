@@ -294,10 +294,10 @@ func TestBuildPlannerPromptWithSpecAndADRs(t *testing.T) {
 		t.Fatalf("did not expect Selected Approved ADR IDs line when selectedApprovedIDs is empty:\n%s", gotEmpty)
 	}
 
-	// DSL documentation always includes adrs=[...] on node and merge and auto-include guidance.
+	// DSL documentation always includes adrs=[...], mode, image on node and merge and auto-include guidance.
 	for _, want := range []string{
-		"node(id, base, goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)",
-		"merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1)",
+		`node(id, base, goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1, mode="isolated", image="")`,
+		`merge(id, base, candidates=[snapA, snapB], goal, inputs=[...], allow_write=[...], adrs=[...], executor=..., oracle=..., retries=1, mode="isolated", image="")`,
 		"all `Implemented` ADRs are automatically included",
 		"related `Approved` ADRs",
 	} {
@@ -483,5 +483,20 @@ func TestBuildADRProposePrompt(t *testing.T) {
 	}
 	if strings.Contains(p, "`git commit`") {
 		t.Fatalf("ADR propose prompt must not contain generic `git commit` instruction:\n%s", p)
+	}
+}
+
+func TestBuildPlannerPromptDocumentsModeImageAndOracleNetwork(t *testing.T) {
+	p := BuildPlannerPromptWithSpecAndADRs("plan.star", "Add isolated execution", "docs/cart/spec.md", "", nil, []string{"claude", "agy"})
+	for _, want := range []string{
+		`mode="isolated"`,
+		`mode="unisolated"`,
+		`image="..."`,
+		`cmd("...", network=True)`,
+		`cannot be wrapped in ` + "`hermetic(...)`",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("planner prompt missing %q:\n%s", want, p)
+		}
 	}
 }
