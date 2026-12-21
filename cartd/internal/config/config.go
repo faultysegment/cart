@@ -7,18 +7,23 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
+// DefaultSandboxImage is the built-in default OCI sandbox image reference.
+const DefaultSandboxImage = "cart-sandbox:local"
+
 // HarnessConfig holds per-harness execution limits and user legal-risk acknowledgment.
 type HarnessConfig struct {
-	Name           string   `json:"name"`
-	Binary         string   `json:"binary"`
-	MaxConcurrency int      `json:"max_concurrency"`
-	RiskAcked      bool     `json:"risk_acked"`
-	RiskAckedAt    string   `json:"risk_acked_at,omitempty"`
-	EnvAllowlist   []string `json:"env_allowlist,omitempty"`
+	Name            string   `json:"name"`
+	Binary          string   `json:"binary"`
+	ContainerBinary string   `json:"container_binary,omitempty"`
+	MaxConcurrency  int      `json:"max_concurrency"`
+	RiskAcked       bool     `json:"risk_acked"`
+	RiskAckedAt     string   `json:"risk_acked_at,omitempty"`
+	EnvAllowlist    []string `json:"env_allowlist,omitempty"`
 }
 
 // RemoteConfig configures the opt-in remote TLS/TCP gRPC listener.
@@ -29,12 +34,126 @@ type RemoteConfig struct {
 	BearerToken string `json:"bearer_token,omitempty"`
 }
 
+// SandboxConfig configures OCI container isolation for isolated execution mode.
+type SandboxConfig struct {
+	Runtime          string            `json:"runtime,omitempty"`            // "auto" (default), "podman", or "docker"
+	DefaultImage     string            `json:"default_image,omitempty"`      // Default: "cart-sandbox:local"
+	RepoImages       map[string]string `json:"repo_images,omitempty"`        // Optional abs_repo_dir -> image ref
+	PullPolicy       string            `json:"pull_policy,omitempty"`        // "never" (default) or "missing"
+	MemoryLimit      string            `json:"memory_limit,omitempty"`       // Default: "4g"
+	CPULimit         string            `json:"cpu_limit,omitempty"`          // Default: "2"
+	PIDsLimit        int               `json:"pids_limit,omitempty"`         // Default: 512
+	TmpfsSize        string            `json:"tmpfs_size,omitempty"`         // Default: "512m"
+	SELinuxRelabel   string            `json:"selinux_relabel,omitempty"`    // "auto" (default), "none", "shared", "private"
+	ExecTimeoutSec   int               `json:"exec_timeout_sec,omitempty"`   // Default: 900 (15m)
+	OracleTimeoutSec int               `json:"oracle_timeout_sec,omitempty"` // Default: 300 (5m)
+}
+
+// DefaultSandboxConfig returns safe defaults for OCI container isolation.
+func DefaultSandboxConfig() SandboxConfig {
+	return SandboxConfig{
+		Runtime:          "auto",
+		DefaultImage:     DefaultSandboxImage,
+		PullPolicy:       "never",
+		MemoryLimit:      "4g",
+		CPULimit:         "2",
+		PIDsLimit:        512,
+		TmpfsSize:        "512m",
+		SELinuxRelabel:   "auto",
+		ExecTimeoutSec:   900,
+		OracleTimeoutSec: 300,
+	}
+}
+
+// EffectiveDefaultImage returns the configured global default sandbox image,
+// falling back to DefaultSandboxImage ("cart-sandbox:local") when unset.
+func (s SandboxConfig) EffectiveDefaultImage() string {
+	if img := strings.TrimSpace(s.DefaultImage); img != "" {
+		return img
+	}
+	return DefaultSandboxImage
+}
+
+// ResolveImageForRepo returns the effective sandbox image reference for repoDir,
+// following precedence: repo_images[abs_repo] > default_image > "cart-sandbox:local".
+func (s SandboxConfig) ResolveImageForRepo(repoDir string) string {
+	if strings.TrimSpace(repoDir) != "" && len(s.RepoImages) > 0 {
+		absRepo := filepath.Clean(repoDir)
+		if resolved, err := filepath.Abs(repoDir); err == nil {
+			absRepo = resolved
+		}
+		if img := lookupRepoImage(s.RepoImages, absRepo); img != "" {
+			return img
+		}
+		if evalRepo, err := filepath.EvalSymlinks(absRepo); err == nil && evalRepo != absRepo {
+			if img := lookupRepoImage(s.RepoImages, evalRepo); img != "" {
+				return img
+			}
+		}
+	}
+	return s.EffectiveDefaultImage()
+}
+
+func lookupRepoImage(repoImages map[string]string, targetAbs string) string {
+	if img := strings.TrimSpace(repoImages[targetAbs]); img != "" {
+		return img
+	}
+	keys := make([]string, 0, len(repoImages))
+	for k := range repoImages {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if filepath.Clean(k) == targetAbs {
+			if img := strings.TrimSpace(repoImages[k]); img != "" {
+				return img
+			}
+		}
+	}
+	return ""
+}
+
+func applySandboxDefaults(s *SandboxConfig) {
+	def := DefaultSandboxConfig()
+	if strings.TrimSpace(s.Runtime) == "" {
+		s.Runtime = def.Runtime
+	}
+	if strings.TrimSpace(s.DefaultImage) == "" {
+		s.DefaultImage = def.DefaultImage
+	}
+	if strings.TrimSpace(s.PullPolicy) == "" {
+		s.PullPolicy = def.PullPolicy
+	}
+	if strings.TrimSpace(s.MemoryLimit) == "" {
+		s.MemoryLimit = def.MemoryLimit
+	}
+	if strings.TrimSpace(s.CPULimit) == "" {
+		s.CPULimit = def.CPULimit
+	}
+	if s.PIDsLimit <= 0 {
+		s.PIDsLimit = def.PIDsLimit
+	}
+	if strings.TrimSpace(s.TmpfsSize) == "" {
+		s.TmpfsSize = def.TmpfsSize
+	}
+	if strings.TrimSpace(s.SELinuxRelabel) == "" {
+		s.SELinuxRelabel = def.SELinuxRelabel
+	}
+	if s.ExecTimeoutSec <= 0 {
+		s.ExecTimeoutSec = def.ExecTimeoutSec
+	}
+	if s.OracleTimeoutSec <= 0 {
+		s.OracleTimeoutSec = def.OracleTimeoutSec
+	}
+}
+
 // Config is the persistent local configuration for cartd and the headless cart CLI.
 type Config struct {
 	mu         sync.RWMutex
 	SocketPath string                    `json:"socket_path"`
 	StateDir   string                    `json:"state_dir"`
 	Remote     RemoteConfig              `json:"remote,omitempty"`
+	Sandbox    SandboxConfig             `json:"sandbox,omitempty"`
 	Harnesses  map[string]*HarnessConfig `json:"harnesses"`
 }
 
@@ -45,25 +164,29 @@ func Default() *Config {
 	return &Config{
 		SocketPath: socketPath,
 		StateDir:   stateDir,
+		Sandbox:    DefaultSandboxConfig(),
 		Harnesses: map[string]*HarnessConfig{
 			"agy": {
-				Name:           "agy",
-				Binary:         "agy",
-				MaxConcurrency: 1,
-				RiskAcked:      false,
+				Name:            "agy",
+				Binary:          "agy",
+				ContainerBinary: "agy",
+				MaxConcurrency:  1,
+				RiskAcked:       false,
 			},
 			"claude": {
-				Name:           "claude",
-				Binary:         "claude",
-				MaxConcurrency: 2,
-				RiskAcked:      false,
+				Name:            "claude",
+				Binary:          "claude",
+				ContainerBinary: "claude",
+				MaxConcurrency:  2,
+				RiskAcked:       false,
 			},
 			"mock": {
-				Name:           "mock",
-				Binary:         "mock",
-				MaxConcurrency: 4,
-				RiskAcked:      true,
-				RiskAckedAt:    "builtin-test-harness",
+				Name:            "mock",
+				Binary:          "mock",
+				ContainerBinary: "mock",
+				MaxConcurrency:  4,
+				RiskAcked:       true,
+				RiskAckedAt:     "builtin-test-harness",
 			},
 		},
 	}
@@ -114,10 +237,22 @@ func Load(path string) (*Config, error) {
 		cfg.Harnesses = map[string]*HarnessConfig{}
 	}
 	for name, def := range Default().Harnesses {
-		if _, ok := cfg.Harnesses[name]; !ok {
+		if existing, ok := cfg.Harnesses[name]; !ok || existing == nil {
 			cfg.Harnesses[name] = def
 		}
 	}
+	for name, h := range cfg.Harnesses {
+		if h == nil {
+			continue
+		}
+		if h.Name == "" {
+			h.Name = name
+		}
+		if strings.TrimSpace(h.ContainerBinary) == "" {
+			h.ContainerBinary = h.Name
+		}
+	}
+	applySandboxDefaults(&cfg.Sandbox)
 	if cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir()
 	}
@@ -214,6 +349,22 @@ func (c *Config) ConcurrencyFor(harness string) int {
 		return 1
 	}
 	return h.MaxConcurrency
+}
+
+// SandboxSnapshot returns a thread-safe value copy of SandboxConfig.
+func (c *Config) SandboxSnapshot() SandboxConfig {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	cp := c.Sandbox
+	if len(c.Sandbox.RepoImages) > 0 {
+		cp.RepoImages = make(map[string]string, len(c.Sandbox.RepoImages))
+		for k, v := range c.Sandbox.RepoImages {
+			cp.RepoImages[k] = v
+		}
+	} else {
+		cp.RepoImages = nil
+	}
+	return cp
 }
 
 // HarnessSnapshot returns a thread-safe value copy of a single HarnessConfig.
