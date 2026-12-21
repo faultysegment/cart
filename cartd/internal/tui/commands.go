@@ -19,7 +19,10 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 )
 
-const rpcTimeout = 15 * time.Second
+const (
+	rpcTimeout       = 15 * time.Second
+	doctorRPCTimeout = 30 * time.Second
+)
 
 func listRunsCmd(client cartv1.CartServiceClient) tea.Cmd {
 	return func() tea.Msg {
@@ -44,13 +47,16 @@ func getRunCmd(client cartv1.CartServiceClient, runID string) tea.Cmd {
 
 func doctorCmd(client cartv1.CartServiceClient) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), doctorRPCTimeout)
 		defer cancel()
 		resp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
 		if err != nil {
 			return doctorLoadedMsg{err: err}
 		}
-		return doctorLoadedMsg{harnesses: resp.GetHarnesses()}
+		return doctorLoadedMsg{
+			harnesses: resp.GetHarnesses(),
+			sandbox:   resp.GetSandbox(),
+		}
 	}
 }
 
@@ -80,6 +86,17 @@ func evalPlanFileCmd(client cartv1.CartServiceClient, repoDir, planPath string) 
 			Source:   src,
 		})
 		return planEvaluatedMsg{planPath: planPath, source: src, resp: resp, err: err}
+	}
+}
+
+func synthesizePlanCmd(client cartv1.CartServiceClient, task *cartv1.SingleTaskSpec) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
+		defer cancel()
+		resp, err := client.SynthesizePlan(ctx, &cartv1.SynthesizePlanRequest{
+			Task: task,
+		})
+		return planSynthesizedMsg{resp: resp, err: err}
 	}
 }
 
@@ -375,7 +392,15 @@ func startADRProposePTYCmd(client cartv1.CartServiceClient, harness, repoDir, pr
 	}
 }
 
-func startLoginPTYCmd(client cartv1.CartServiceClient, harness, repoDir string) tea.Cmd {
+func startIsolatedLoginPTYCmd(client cartv1.CartServiceClient, harness, repoDir string) tea.Cmd {
+	return startLoginPTYCmd(client, harness, repoDir, cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED)
+}
+
+func startUnisolatedLoginPTYCmd(client cartv1.CartServiceClient, harness, repoDir string) tea.Cmd {
+	return startLoginPTYCmd(client, harness, repoDir, cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED)
+}
+
+func startLoginPTYCmd(client cartv1.CartServiceClient, harness, repoDir string, mode cartv1.ExecutionMode) tea.Cmd {
 	return func() tea.Msg {
 		rows, cols := rpc.TerminalSize(os.Stdin)
 		ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
@@ -386,11 +411,12 @@ func startLoginPTYCmd(client cartv1.CartServiceClient, harness, repoDir string) 
 			RepoDir: repoDir,
 			Rows:    rows,
 			Cols:    cols,
+			Mode:    mode,
 		})
 		if err != nil {
-			return loginPTYStartedMsg{harness: harness, err: err}
+			return loginPTYStartedMsg{harness: harness, mode: mode, err: err}
 		}
-		return loginPTYStartedMsg{harness: harness, sessionID: resp.GetSessionId()}
+		return loginPTYStartedMsg{harness: harness, mode: mode, sessionID: resp.GetSessionId()}
 	}
 }
 

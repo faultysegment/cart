@@ -31,9 +31,15 @@ type fakeCartClient struct {
 	runs               []*cartv1.RunSummary
 	runDetails         map[string]*cartv1.GetRunResponse
 	harnesses          []*cartv1.HarnessStatus
+	sandbox            *cartv1.SandboxStatus
+	doctorLastDeadline time.Time
 	blobs              map[string][]byte
 	evalResp           *cartv1.EvalPlanResponse
 	evalErr            error
+	synthesizeResp     *cartv1.SynthesizePlanResponse
+	synthesizeErr      error
+	synthesizeFn       func(*cartv1.SynthesizePlanRequest) (*cartv1.SynthesizePlanResponse, error)
+	synthesizeCalls    []*cartv1.SynthesizePlanRequest
 	preflightResp      *cartv1.PreflightPlanResponse
 	preflightErr       error
 	preflightFn        func(*cartv1.PreflightPlanRequest) (*cartv1.PreflightPlanResponse, error)
@@ -96,10 +102,16 @@ func (f *fakeCartClient) GetRun(_ context.Context, req *cartv1.GetRunRequest, _ 
 	return nil, status.Errorf(codes.NotFound, "run %q not found", req.GetRunId())
 }
 
-func (f *fakeCartClient) Doctor(_ context.Context, _ *cartv1.DoctorRequest, _ ...grpc.CallOption) (*cartv1.DoctorResponse, error) {
+func (f *fakeCartClient) Doctor(ctx context.Context, _ *cartv1.DoctorRequest, _ ...grpc.CallOption) (*cartv1.DoctorResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return &cartv1.DoctorResponse{Harnesses: append([]*cartv1.HarnessStatus(nil), f.harnesses...)}, nil
+	if dl, ok := ctx.Deadline(); ok {
+		f.doctorLastDeadline = dl
+	}
+	return &cartv1.DoctorResponse{
+		Harnesses: append([]*cartv1.HarnessStatus(nil), f.harnesses...),
+		Sandbox:   f.sandbox,
+	}, nil
 }
 
 func (f *fakeCartClient) AckHarnessRisk(_ context.Context, req *cartv1.AckHarnessRiskRequest, _ ...grpc.CallOption) (*cartv1.AckHarnessRiskResponse, error) {
@@ -121,6 +133,30 @@ func (f *fakeCartClient) EvalPlan(_ context.Context, _ *cartv1.EvalPlanRequest, 
 		return nil, f.evalErr
 	}
 	return f.evalResp, nil
+}
+
+func (f *fakeCartClient) SynthesizePlan(_ context.Context, req *cartv1.SynthesizePlanRequest, _ ...grpc.CallOption) (*cartv1.SynthesizePlanResponse, error) {
+	f.mu.Lock()
+	f.synthesizeCalls = append(f.synthesizeCalls, req)
+	fn := f.synthesizeFn
+	resp := f.synthesizeResp
+	err := f.synthesizeErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil {
+		return resp, nil
+	}
+	return &cartv1.SynthesizePlanResponse{
+		Filename: "synthesized-task.star",
+		Source:   []byte("def plan(root):\n    return node(id=\"task\", base=root, goal=\"ok\", executor=\"claude\", oracle=cmd(\"true\"))\n"),
+		Graph:    &cartv1.GraphIR{Digest: "digest-synth", RootId: "root", TargetId: "task", Order: []string{"task"}},
+		Preview:  "Graph Digest: digest-synth\nTarget: task (1 nodes)\n  [node]  task (after: root) mode=isolated executor=claude\n",
+	}, nil
 }
 
 func (f *fakeCartClient) PreflightPlan(_ context.Context, req *cartv1.PreflightPlanRequest, _ ...grpc.CallOption) (*cartv1.PreflightPlanResponse, error) {
@@ -365,6 +401,8 @@ func keyMsg(s string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeySpace}
 	case "ctrl+u":
 		return tea.KeyMsg{Type: tea.KeyCtrlU}
+	case "ctrl+t":
+		return tea.KeyMsg{Type: tea.KeyCtrlT}
 	default:
 		return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 	}
@@ -4140,5 +4178,572 @@ func TestModelPlanReviewReopenPlannerPreservesContextAndPrefillsRepairGoal(t *te
 	if mRemote.modal != ModalPlanReview || !mRemote.statusErr || !strings.Contains(strings.ToLower(mRemote.statusMsg), "remote") {
 		t.Fatalf("expected remote guard for 'e' in ModalPlanReview error state, modal=%v err=%v msg=%q",
 			mRemote.modal, mRemote.statusErr, mRemote.statusMsg)
+	}
+}
+
+func TestModelHeaderOCIBadgeAcrossViewports(t *testing.T) {
+	cases := []struct {
+		name      string
+		sandbox   *cartv1.SandboxStatus
+		wantBadge string
+	}{
+		{
+			name:      "nil sandbox shows oci:off",
+			sandbox:   nil,
+			wantBadge: "oci:off",
+		},
+		{
+			name:      "unavailable runtime shows oci:off",
+			sandbox:   &cartv1.SandboxStatus{Runtime: "podman", Available: false, Detail: "not found"},
+			wantBadge: "oci:off",
+		},
+		{
+			name:      "rootless podman shows oci:podman(rootless)",
+			sandbox:   &cartv1.SandboxStatus{Runtime: "podman", Available: true, Rootless: true, Version: "5.3.0"},
+			wantBadge: "oci:podman(rootless)",
+		},
+		{
+			name:      "rootful docker shows oci:docker",
+			sandbox:   &cartv1.SandboxStatus{Runtime: "docker", Available: true, Rootless: false, Version: "27.0.0"},
+			wantBadge: "oci:docker",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeCartClient()
+			fc.sandbox = tc.sandbox
+			m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+			m.exec = &fakeExecFactory{}
+			drainCmd(m, m.Init())
+
+			for _, sz := range [][2]int{{80, 24}, {140, 40}} {
+				_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+				v := m.View()
+				lines := strings.Split(v, "\n")
+				if len(lines) > sz[1] {
+					t.Fatalf("View() at %dx%d overflowed: %d > %d", sz[0], sz[1], len(lines), sz[1])
+				}
+				if !strings.Contains(lines[0], "cart tui") || !strings.Contains(lines[0], tc.wantBadge) {
+					t.Fatalf("expected header line 0 at %dx%d to contain 'cart tui' and %q, got: %q", sz[0], sz[1], tc.wantBadge, lines[0])
+				}
+			}
+		})
+	}
+}
+
+func TestModelNodesPaneModeBadgesAndResolvedImageDigest(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-iso", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	fc.runDetails["run-iso"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Graph: &cartv1.GraphIR{
+			Digest: "d-iso", RootId: "root", TargetId: "g-gate", Order: []string{"n-iso", "m-host", "j-join", "g-gate", "n-err"},
+			Nodes: []*cartv1.NodeSpec{
+				{Id: "n-iso", Kind: cartv1.NodeKind_NODE_KIND_NODE, BaseId: "root", Executor: "claude", Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED},
+				{Id: "m-host", Kind: cartv1.NodeKind_NODE_KIND_MERGE, BaseId: "root", Executor: "agy", Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED},
+				{Id: "j-join", Kind: cartv1.NodeKind_NODE_KIND_JOIN},
+				{Id: "g-gate", Kind: cartv1.NodeKind_NODE_KIND_GATE, BaseId: "j-join", Prompt: "Check diff carefully"},
+				{Id: "n-err", Kind: cartv1.NodeKind_NODE_KIND_NODE, BaseId: "g-gate", Executor: "claude", Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED},
+			},
+		},
+		Nodes: []*cartv1.NodeState{
+			{
+				Id:                  "n-iso",
+				Kind:                cartv1.NodeKind_NODE_KIND_NODE,
+				Status:              cartv1.NodeStatus_NODE_STATUS_PASSED,
+				Attempt:             1,
+				Executor:            "claude",
+				Mode:                cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				Image:               "cart-sandbox:local",
+				ResolvedImageDigest: "sha256:abcdef0123456789abcdef0123456789",
+				ExportedBranch:      "cart/run-iso/n-iso",
+			},
+			{
+				Id:       "m-host",
+				Kind:     cartv1.NodeKind_NODE_KIND_MERGE,
+				Status:   cartv1.NodeStatus_NODE_STATUS_RUNNING,
+				Attempt:  1,
+				Executor: "agy",
+				Mode:     cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+			},
+			{
+				Id:     "j-join",
+				Kind:   cartv1.NodeKind_NODE_KIND_JOIN,
+				Status: cartv1.NodeStatus_NODE_STATUS_PASSED,
+			},
+			{
+				Id:     "g-gate",
+				Kind:   cartv1.NodeKind_NODE_KIND_GATE,
+				Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN,
+			},
+			{
+				Id:                  "n-err",
+				Kind:                cartv1.NodeKind_NODE_KIND_NODE,
+				Status:              cartv1.NodeStatus_NODE_STATUS_PAUSED_FAILED,
+				Attempt:             1,
+				Executor:            "claude",
+				Mode:                cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				ResolvedImageDigest: "sha256:99999999999999999999",
+				LastError:           "oracle exited 1",
+			},
+		},
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Focus Nodes pane.
+	_, _ = m.Update(keyMsg("tab"))
+
+	for _, sz := range [][2]int{{80, 24}, {140, 40}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		m.nodeCursor = 0 // n-iso selected
+		v := m.View()
+		lines := strings.Split(v, "\n")
+		if len(lines) > sz[1] {
+			t.Fatalf("View() at %dx%d overflowed: %d > %d", sz[0], sz[1], len(lines), sz[1])
+		}
+		if !strings.Contains(v, "[ISO]") || !strings.Contains(v, "[HOST]") {
+			t.Fatalf("expected [ISO] and [HOST] badges at %dx%d, got:\n%s", sz[0], sz[1], v)
+		}
+		if !strings.Contains(v, "sha256:abcdef012345") {
+			t.Fatalf("expected resolved image digest in detail line for n-iso at %dx%d, got:\n%s", sz[0], sz[1], v)
+		}
+
+		// Wide viewport shows join & gate rows too: verify join/gate have no [ISO]/[HOST].
+		if sz[0] >= 140 {
+			for _, ln := range lines {
+				if (strings.Contains(ln, "j-join") || strings.Contains(ln, "g-gate")) && (strings.Contains(ln, "[ISO]") || strings.Contains(ln, "[HOST]")) {
+					t.Fatalf("join/gate row must not display mode badge: %q", ln)
+				}
+			}
+		}
+
+		// Gate prompt takes precedence over image digest.
+		m.nodeCursor = 3 // g-gate
+		vGate := m.View()
+		if !strings.Contains(vGate, "gate prompt: Check diff carefully") {
+			t.Fatalf("expected gate prompt detail at %dx%d, got:\n%s", sz[0], sz[1], vGate)
+		}
+
+		// Error takes precedence over resolved image digest.
+		m.nodeCursor = 4 // n-err
+		vErr := m.View()
+		if !strings.Contains(vErr, "error: oracle exited 1") || strings.Contains(vErr, "sha256:999999999999") {
+			t.Fatalf("expected error detail to take precedence over digest at %dx%d, got:\n%s", sz[0], sz[1], vErr)
+		}
+	}
+}
+
+func TestModelDoctorSandboxStatusAndDualModeLogin(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.sandbox = &cartv1.SandboxStatus{
+		Runtime:            "podman",
+		Binary:             "/usr/bin/podman",
+		Version:            "5.3.0",
+		Available:          true,
+		Rootless:           true,
+		DefaultImage:       "cart-sandbox:local",
+		DefaultImageReady:  true,
+		DefaultImageDigest: "sha256:1234567890abcdef1234567890abcdef",
+		Platform:           "linux/amd64",
+	}
+	fc.harnesses = []*cartv1.HarnessStatus{
+		{
+			Name:               "agy",
+			Binary:             "agy",
+			Installed:          true,
+			Ready:              true,
+			RiskAcked:          true,
+			MaxConcurrency:     1,
+			Detail:             "1.4.12",
+			IsolatedInstalled:  true,
+			IsolatedReady:      true,
+			IsolatedDetail:     "ok in cart-sandbox:local",
+			ProfileInitialized: true,
+		},
+		{
+			Name:               "claude",
+			Binary:             "claude",
+			Installed:          true,
+			Ready:              false,
+			RiskAcked:          false,
+			MaxConcurrency:     2,
+			Detail:             "not logged in",
+			IsolatedInstalled:  true,
+			IsolatedReady:      false,
+			IsolatedDetail:     "run cart login claude",
+			ProfileInitialized: false,
+		},
+	}
+
+	fe := &fakeExecFactory{}
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = fe
+	beforeInit := time.Now()
+	drainCmd(m, m.Init())
+
+	// Verify doctorCmd uses a ~30s RPC timeout (above the 15s default).
+	fc.mu.Lock()
+	dl := fc.doctorLastDeadline
+	fc.mu.Unlock()
+	if dl.Sub(beforeInit) < 25*time.Second {
+		t.Fatalf("expected doctorCmd timeout >= 25s (30s target), got deadline delta %v", dl.Sub(beforeInit))
+	}
+
+	_, cmd := m.Update(keyMsg("d"))
+	drainCmd(m, cmd)
+	if m.modal != ModalDoctor {
+		t.Fatalf("expected ModalDoctor, got %v", m.modal)
+	}
+
+	for _, sz := range [][2]int{{80, 24}, {140, 40}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		v := m.View()
+		lines := strings.Split(v, "\n")
+		if len(lines) > sz[1] {
+			t.Fatalf("ModalDoctor overflowed vertically at %dx%d: %d > %d:\n%s", sz[0], sz[1], len(lines), sz[1], v)
+		}
+		for _, want := range []string{
+			"Sandbox: podman 5.3.0 (rootless)",
+			"cart-sandbox:local",
+			"sha256:1234567890ab",
+			"host=ok",
+			"iso=ok",
+			"prof=yes",
+			"host=off",
+			"iso=off",
+			"prof=no",
+			"l: Login (isolated)",
+			"L: Login (host)",
+		} {
+			if !strings.Contains(v, want) {
+				t.Fatalf("expected ModalDoctor at %dx%d to contain %q, got:\n%s", sz[0], sz[1], want, v)
+			}
+		}
+	}
+
+	// Verify unavailable sandbox state renders cleanly too.
+	fc.sandbox = &cartv1.SandboxStatus{Runtime: "none", Available: false, Detail: "podman/docker not found"}
+	_, cmd = m.Update(keyMsg("r"))
+	drainCmd(m, cmd)
+	vUnavail := m.View()
+	if !strings.Contains(vUnavail, "Sandbox: unavailable") || !strings.Contains(vUnavail, "podman/docker not found") {
+		t.Fatalf("expected unavailable sandbox status in ModalDoctor, got:\n%s", vUnavail)
+	}
+
+	// Select `claude` (index 1), test `l` (isolated) and `L` (unisolated/host).
+	_, _ = m.Update(keyMsg("down"))
+	_, cmd = m.Update(keyMsg("l"))
+	drainCmd(m, cmd)
+	_, cmd = m.Update(keyMsg("L"))
+	drainCmd(m, cmd)
+
+	if len(fc.startPTYCalls) != 2 {
+		t.Fatalf("expected 2 StartPTY login calls (l and L), got %d: %+v", len(fc.startPTYCalls), fc.startPTYCalls)
+	}
+	isoCall := fc.startPTYCalls[0]
+	if isoCall.GetKind() != cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN ||
+		isoCall.GetHarness() != "claude" ||
+		isoCall.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED {
+		t.Fatalf("expected `l` to invoke isolated login PTY for claude, got %+v", isoCall)
+	}
+	hostCall := fc.startPTYCalls[1]
+	if hostCall.GetKind() != cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN ||
+		hostCall.GetHarness() != "claude" ||
+		hostCall.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+		t.Fatalf("expected `L` to invoke unisolated login PTY for claude, got %+v", hostCall)
+	}
+}
+
+func TestModelPlanReviewSandboxErrorsBlockingAndWarnings(t *testing.T) {
+	repo := t.TempDir()
+	planPath := filepath.Join(repo, "plan.star")
+	if err := os.WriteFile(planPath, []byte("def plan(root):\n    return root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeCartClient()
+	fc.evalResp = &cartv1.EvalPlanResponse{
+		Graph:   &cartv1.GraphIR{Digest: "digest-sb", RootId: "root", TargetId: "build", Order: []string{"build"}},
+		Preview: "Graph Digest: digest-sb\nTarget: build (1 nodes)\n  [node]  build (after: root) mode=isolated executor=claude\n",
+	}
+
+	sbErrors := []*cartv1.SandboxIssue{
+		{
+			Kind:   cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_RUNTIME_UNAVAILABLE,
+			Detail: "no OCI runtime found (install podman or docker)",
+		},
+		{
+			NodeId: "build",
+			Kind:   cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_IMAGE_MISSING,
+			Image:  "cart-sandbox:local",
+			Detail: "image cart-sandbox:local not found locally",
+		},
+	}
+	sbWarnings := []*cartv1.SandboxIssue{
+		{
+			Kind:   cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_ROOTLESS_DOCKER_UID_WARNING,
+			Detail: "rootless docker remaps subordinate UIDs",
+		},
+	}
+
+	fc.preflightResp = &cartv1.PreflightPlanResponse{
+		GraphDigest:     "digest-sb",
+		SandboxErrors:   sbErrors,
+		SandboxWarnings: sbWarnings,
+	}
+
+	m := NewModel(fc, Config{RepoDir: repo, PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	_, _ = m.Update(keyMsg("n"))
+	_, cmd := m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+
+	if m.modal != ModalPlanReview {
+		t.Fatalf("expected ModalPlanReview, got %v", m.modal)
+	}
+
+	// Verify blocking sandbox_errors disable Enter and render cleanly on narrow & wide viewports.
+	for _, sz := range [][2]int{{80, 24}, {140, 40}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		v := m.View()
+		lines := strings.Split(v, "\n")
+		if len(lines) > sz[1] {
+			t.Fatalf("ModalPlanReview with sandbox_errors overflowed at %dx%d: %d > %d:\n%s", sz[0], sz[1], len(lines), sz[1], v)
+		}
+		if !strings.Contains(v, "no OCI runtime found") {
+			t.Fatalf("expected sandbox error rendered at %dx%d, got:\n%s", sz[0], sz[1], v)
+		}
+		if strings.Contains(v, "Enter: Approve & Run") {
+			t.Fatalf("expected Enter: Approve & Run omitted while sandbox_errors exist at %dx%d, got:\n%s", sz[0], sz[1], v)
+		}
+	}
+
+	// Pressing Enter while blocked by sandbox_errors must NOT call ApproveAndStartRun.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.approveStartCalls) != 0 {
+		t.Fatalf("expected 0 ApproveAndStartRun calls while sandbox_errors exist, got %d", len(fc.approveStartCalls))
+	}
+	if !m.statusErr || !strings.Contains(strings.ToLower(m.statusMsg), "sandbox") {
+		t.Fatalf("expected sandbox blocking error status, got err=%v msg=%q", m.statusErr, m.statusMsg)
+	}
+
+	// Switch to non-blocking sandbox_warnings only -> re-check (`r`) -> Enter IS enabled and starts run.
+	fc.preflightResp = &cartv1.PreflightPlanResponse{
+		GraphDigest:     "digest-sb",
+		SandboxWarnings: sbWarnings,
+	}
+	_, cmd = m.Update(keyMsg("r"))
+	drainCmd(m, cmd)
+
+	vWarn := m.View()
+	if !strings.Contains(vWarn, "rootless docker remaps") || !strings.Contains(vWarn, "Enter: Approve & Run") {
+		t.Fatalf("expected non-blocking sandbox warning with Enter enabled, got:\n%s", vWarn)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if len(fc.approveStartCalls) != 1 || fc.approveStartCalls[0].GetExpectedDigest() != "digest-sb" {
+		t.Fatalf("expected ApproveAndStartRun called after sandbox_errors resolved, got %+v", fc.approveStartCalls)
+	}
+}
+
+func TestModelQuickRunToggleFieldsSynthesisAndReviewFlow(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.adrs = []*cartv1.ADRInfo{
+		{
+			Id:     "2026-12-19-agent-isolated-run",
+			Path:   "docs/adr/2026-12-19-agent-isolated-run.md",
+			Title:  "Two-Mode Agent Execution",
+			Status: cartv1.ADRStatus_ADR_STATUS_APPROVED,
+			Date:   "2026-12-19",
+		},
+		{
+			Id:     "2026-12-18-git-snapshot-backend",
+			Path:   "docs/adr/2026-12-18-git-snapshot-backend.md",
+			Title:  "Git Snapshot Backend",
+			Status: cartv1.ADRStatus_ADR_STATUS_IMPLEMENTED,
+			Date:   "2026-12-18",
+		},
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Press `n` -> ModalRunPlan; verify tab header and toggle to ModalQuickRun and back.
+	_, _ = m.Update(keyMsg("n"))
+	if m.modal != ModalRunPlan {
+		t.Fatalf("expected ModalRunPlan on 'n', got %v", m.modal)
+	}
+	if v := m.View(); !strings.Contains(v, "Run plan.star") || !strings.Contains(v, "Single-Task Run") {
+		t.Fatalf("expected mode tabs in ModalRunPlan, got:\n%s", v)
+	}
+
+	_, cmd := m.Update(keyMsg("tab"))
+	drainCmd(m, cmd)
+	if m.modal != ModalQuickRun {
+		t.Fatalf("expected Tab in ModalRunPlan to open ModalQuickRun, got %v", m.modal)
+	}
+	// Ctrl+T toggles back to ModalRunPlan and back to ModalQuickRun.
+	_, _ = m.Update(keyMsg("ctrl+t"))
+	if m.modal != ModalRunPlan {
+		t.Fatalf("expected Ctrl+T in ModalQuickRun to return to ModalRunPlan, got %v", m.modal)
+	}
+	_, cmd = m.Update(keyMsg("ctrl+t"))
+	drainCmd(m, cmd)
+	if m.modal != ModalQuickRun {
+		t.Fatalf("expected Ctrl+T in ModalRunPlan to open ModalQuickRun, got %v", m.modal)
+	}
+
+	// Empty submission fails client-side validation with inline error.
+	_, _ = m.Update(keyMsg("enter"))
+	if m.modal != ModalQuickRun || !m.statusErr || len(fc.synthesizeCalls) != 0 {
+		t.Fatalf("expected validation error on empty quick run submit, modal=%v err=%v calls=%d", m.modal, m.statusErr, len(fc.synthesizeCalls))
+	}
+
+	// Field 0: Goal
+	typeString(m, "Fix parser edge case")
+	// Field 1: Inputs (comma-separated)
+	_, _ = m.Update(keyMsg("tab"))
+	typeString(m, "a.go, b.go")
+	// Field 2: AllowWrite (comma-separated)
+	_, _ = m.Update(keyMsg("tab"))
+	typeString(m, "a.go")
+	// Field 3: Executor (agy -> claude)
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("right"))
+	// Field 4: Oracle
+	_, _ = m.Update(keyMsg("tab"))
+	typeString(m, "cd cartd && go test ./...")
+	// Field 5: Mode — verify toggling to unisolated disables oracle_network and image.
+	_, _ = m.Update(keyMsg("tab"))
+	if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED {
+		t.Fatalf("expected default quickMode=ISOLATED, got %v", m.quickMode)
+	}
+	// First enable oracle_network in isolated mode, then switch to unisolated and verify it clears & stays disabled.
+	_, _ = m.Update(keyMsg("tab")) // field 6 (oracle_network)
+	_, _ = m.Update(keyMsg("space"))
+	if !m.quickOracleNetwork {
+		t.Fatalf("expected Space to enable oracle_network in isolated mode")
+	}
+	_, _ = m.Update(keyMsg("shift+tab")) // back to field 5 (mode)
+	_, _ = m.Update(keyMsg("right"))     // switch to unisolated
+	if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED || m.quickOracleNetwork {
+		t.Fatalf("expected unisolated mode to clear oracle_network, mode=%v net=%v", m.quickMode, m.quickOracleNetwork)
+	}
+	_, _ = m.Update(keyMsg("tab")) // field 6 (oracle_network) while unisolated
+	_, _ = m.Update(keyMsg("space"))
+	if m.quickOracleNetwork {
+		t.Fatalf("expected oracle_network disabled when mode == unisolated")
+	}
+	if vUniso := m.View(); !strings.Contains(vUniso, "disabled in unisolated mode") {
+		t.Fatalf("expected disabled hint in unisolated mode, got:\n%s", vUniso)
+	}
+	// Toggle back to isolated mode.
+	_, _ = m.Update(keyMsg("shift+tab")) // field 5 (mode)
+	_, _ = m.Update(keyMsg("left"))      // back to isolated
+	_, _ = m.Update(keyMsg("tab"))       // field 6 (oracle_network)
+	_, _ = m.Update(keyMsg("space"))     // enable oracle_network
+	// Field 7: Image
+	_, _ = m.Update(keyMsg("tab"))
+	typeString(m, "my-go:1.27")
+	// Field 8: Approved ADRs picker
+	_, _ = m.Update(keyMsg("tab"))
+	_, _ = m.Update(keyMsg("space")) // select 2026-12-19-agent-isolated-run
+
+	// Render ModalQuickRun across narrow (80x24) and wide (140x40) viewports and check bounds.
+	for _, sz := range [][2]int{{80, 24}, {140, 40}} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		v := m.View()
+		lines := strings.Split(v, "\n")
+		if len(lines) > sz[1] {
+			t.Fatalf("ModalQuickRun overflowed vertically at %dx%d: %d > %d:\n%s", sz[0], sz[1], len(lines), sz[1], v)
+		}
+		for i, ln := range lines {
+			if w := lipgloss.Width(ln); w > sz[0] {
+				t.Fatalf("ModalQuickRun line %d overflowed width at %dx%d: %d > %d: %q", i, sz[0], sz[1], w, sz[0], ln)
+			}
+		}
+		if !strings.Contains(v, "Single-Task Run") || !strings.Contains(v, "2026-12-19-agent-isolated-run") {
+			t.Fatalf("expected ModalQuickRun content at %dx%d, got:\n%s", sz[0], sz[1], v)
+		}
+	}
+
+	// Submit -> calls SynthesizePlan -> opens ModalPlanReview -> triggers PreflightPlan.
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+
+	if len(fc.synthesizeCalls) != 1 {
+		t.Fatalf("expected 1 SynthesizePlan call, got %d", len(fc.synthesizeCalls))
+	}
+	task := fc.synthesizeCalls[0].GetTask()
+	if task.GetGoal() != "Fix parser edge case" ||
+		strings.Join(task.GetInputs(), ",") != "a.go,b.go" ||
+		strings.Join(task.GetAllowWrite(), ",") != "a.go" ||
+		task.GetExecutor() != "claude" ||
+		strings.Join(task.GetOracles(), ",") != "cd cartd && go test ./..." ||
+		task.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED ||
+		!task.GetOracleNetwork() ||
+		task.GetImage() != "my-go:1.27" ||
+		strings.Join(task.GetAdrs(), ",") != "2026-12-19-agent-isolated-run" {
+		t.Fatalf("unexpected SynthesizePlan task spec: %+v", task)
+	}
+	if m.modal != ModalPlanReview || !m.planReviewSynthesized || m.planReviewPath != "synthesized-task.star" {
+		t.Fatalf("expected ModalPlanReview for synthesized plan, got modal=%v synth=%v path=%q", m.modal, m.planReviewSynthesized, m.planReviewPath)
+	}
+	if len(fc.preflightCalls) != 1 || fc.preflightCalls[0].GetFilename() != "synthesized-task.star" {
+		t.Fatalf("expected PreflightPlan called for synthesized-task.star, got %+v", fc.preflightCalls)
+	}
+
+	// Pressing `e` from synthesized ModalPlanReview returns to ModalQuickRun preserving fields.
+	_, _ = m.Update(keyMsg("e"))
+	if m.modal != ModalQuickRun || m.quickGoalInput.Value() != "Fix parser edge case" {
+		t.Fatalf("expected 'e' on synthesized review to reopen ModalQuickRun with preserved goal, modal=%v goal=%q", m.modal, m.quickGoalInput.Value())
+	}
+
+	// Re-submit and Approve & Run (`enter` -> `enter`).
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalPlanReview {
+		t.Fatalf("expected ModalPlanReview on second synthesize, got %v", m.modal)
+	}
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalNone {
+		t.Fatalf("expected modal closed after ApproveAndStartRun, got %v", m.modal)
+	}
+	if len(fc.approveStartCalls) != 1 ||
+		fc.approveStartCalls[0].GetFilename() != "synthesized-task.star" ||
+		fc.approveStartCalls[0].GetExpectedDigest() != "digest-synth" {
+		t.Fatalf("unexpected ApproveAndStartRun call for synthesized plan: %+v", fc.approveStartCalls)
+	}
+
+	// Verify SynthesizePlan RPC error stays in ModalQuickRun and shows error message.
+	fc.synthesizeErr = status.Error(codes.InvalidArgument, "invalid image ref")
+	_, _ = m.Update(keyMsg("n"))
+	_, cmd = m.Update(keyMsg("tab"))
+	drainCmd(m, cmd)
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	if m.modal != ModalQuickRun || !m.statusErr || !strings.Contains(m.statusMsg, "invalid image ref") {
+		t.Fatalf("expected SynthesizePlan error to keep ModalQuickRun open with error, modal=%v err=%v msg=%q", m.modal, m.statusErr, m.statusMsg)
+	}
+
+	// Verify unisolated submission strips image and oracle_network.
+	fc.synthesizeErr = nil
+	m.quickMode = cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED
+	m.quickOracleNetwork = true // even if somehow set, submit must force false
+	m.quickImageInput.SetValue("should-be-omitted:1")
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+	lastTask := fc.synthesizeCalls[len(fc.synthesizeCalls)-1].GetTask()
+	if lastTask.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED || lastTask.GetOracleNetwork() || lastTask.GetImage() != "" {
+		t.Fatalf("expected unisolated submit to clear oracle_network and image, got %+v", lastTask)
 	}
 }

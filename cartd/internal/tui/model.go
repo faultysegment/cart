@@ -44,6 +44,7 @@ type Model struct {
 	pendingRunID string
 
 	harnesses []*cartv1.HarnessStatus
+	sandbox   *cartv1.SandboxStatus
 
 	events      []*cartv1.RunEvent
 	eventSeqSet map[uint64]bool
@@ -80,16 +81,29 @@ type Model struct {
 	planHarnesses        []string
 	planHarnessIdx       int
 	lastPlanSpecPath     string
-	planReviewPath       string
-	planReviewSource     []byte
-	planEval             *cartv1.EvalPlanResponse
-	planReviewErr        string
-	planIncludeDirty     bool
-	planRevalidate       bool
-	planPreflightSeq     uint64
-	planPreflightLoading bool
-	planPreflight        *cartv1.PreflightPlanResponse
-	planPreflightErr     string
+	planReviewPath        string
+	planReviewSource      []byte
+	planReviewSynthesized bool
+	planEval              *cartv1.EvalPlanResponse
+	planReviewErr         string
+	planIncludeDirty      bool
+	planRevalidate        bool
+	planPreflightSeq      uint64
+	planPreflightLoading  bool
+	planPreflight         *cartv1.PreflightPlanResponse
+	planPreflightErr      string
+
+	// Single-Task Quick Run modal fields
+	quickFocusField      int // 0=goal, 1=inputs, 2=allow_write, 3=executor, 4=oracle, 5=mode, 6=oracle_network, 7=image, 8=adrs
+	quickGoalInput       textinput.Model
+	quickInputsInput     textinput.Model
+	quickAllowWriteInput textinput.Model
+	quickOracleInput     textinput.Model
+	quickImageInput      textinput.Model
+	quickExecutors       []string
+	quickExecutorIdx     int
+	quickMode            cartv1.ExecutionMode
+	quickOracleNetwork   bool
 
 	// Intervention modal fields
 	interventionRunID     string
@@ -158,23 +172,60 @@ func NewModel(client cartv1.CartServiceClient, cfg Config) *Model {
 	ai.Width = 56
 	ai.Placeholder = "docs/adr/YYYY-MM-DD-topic.md"
 
+	qg := textinput.New()
+	qg.Prompt = ""
+	qg.CharLimit = 512
+	qg.Width = 48
+	qg.Placeholder = "Describe the single task goal..."
+
+	qi := textinput.New()
+	qi.Prompt = ""
+	qi.CharLimit = 512
+	qi.Width = 48
+	qi.Placeholder = "comma-separated globs (optional)"
+
+	qw := textinput.New()
+	qw.Prompt = ""
+	qw.CharLimit = 512
+	qw.Width = 48
+	qw.Placeholder = "comma-separated globs (empty = read-only)"
+
+	qo := textinput.New()
+	qo.Prompt = ""
+	qo.CharLimit = 512
+	qo.Width = 48
+	qo.Placeholder = "e.g. cd cartd && go test ./..."
+
+	qimg := textinput.New()
+	qimg.Prompt = ""
+	qimg.CharLimit = 256
+	qimg.Width = 48
+	qimg.Placeholder = "optional OCI image ref (isolated only)"
+
 	vp := viewport.New(76, 10)
 
 	return &Model{
-		ctx:           ctx,
-		client:        client,
-		cfg:           cfg,
-		exec:          &defaultExecFactory{ctx: ctx, client: client},
-		applyFn:       snapshot.ApplyBranch,
-		nowFn:         time.Now,
-		viewport:      vp,
-		eventSeqSet:   make(map[uint64]bool),
-		textInput:     ti,
-		specPathInput: si,
-		planPathInput: pi,
-		adrPathInput:  ai,
-		planHarnesses: []string{"agy", "claude", "mock", "shell"},
-		selectedADRs:  make(map[string]bool),
+		ctx:                  ctx,
+		client:               client,
+		cfg:                  cfg,
+		exec:                 &defaultExecFactory{ctx: ctx, client: client},
+		applyFn:              snapshot.ApplyBranch,
+		nowFn:                time.Now,
+		viewport:             vp,
+		eventSeqSet:          make(map[uint64]bool),
+		textInput:            ti,
+		specPathInput:        si,
+		planPathInput:        pi,
+		adrPathInput:         ai,
+		quickGoalInput:       qg,
+		quickInputsInput:     qi,
+		quickAllowWriteInput: qw,
+		quickOracleInput:     qo,
+		quickImageInput:      qimg,
+		planHarnesses:        []string{"agy", "claude", "mock", "shell"},
+		quickExecutors:       []string{"agy", "claude", "mock"},
+		quickMode:            cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+		selectedADRs:         make(map[string]bool),
 	}
 }
 
@@ -302,6 +353,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.harnesses = msg.harnesses
+		m.sandbox = msg.sandbox
 		m.refreshPlannerHarnessChoices()
 		return m, nil
 
@@ -451,6 +503,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.modal = ModalPlanReview
 		m.planReviewPath = msg.planPath
 		m.planReviewSource = msg.source
+		m.planReviewSynthesized = false
 		if msg.err != nil {
 			m.planEval = nil
 			m.planReviewErr = unwrapRPCError(msg.err)
@@ -462,6 +515,26 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.planEval = msg.resp
 		m.planReviewErr = ""
+		return m, m.startPlanPreflight()
+
+	case planSynthesizedMsg:
+		if msg.err != nil {
+			m.setStatus("SynthesizePlan failed: "+unwrapRPCError(msg.err), true)
+			return m, nil
+		}
+		m.modal = ModalPlanReview
+		m.planReviewSynthesized = true
+		m.planReviewPath = strings.TrimSpace(msg.resp.GetFilename())
+		if m.planReviewPath == "" {
+			m.planReviewPath = "synthesized-task.star"
+		}
+		m.planReviewSource = msg.resp.GetSource()
+		m.planEval = &cartv1.EvalPlanResponse{
+			Graph:   msg.resp.GetGraph(),
+			Preview: msg.resp.GetPreview(),
+		}
+		m.planReviewErr = ""
+		m.setStatus("", false)
 		return m, m.startPlanPreflight()
 
 	case planPreflightMsg:
@@ -582,15 +655,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		harness := msg.harness
+		mode := msg.mode
 		return m, m.exec.AttachPTY(msg.sessionID, func(_ int, err error) tea.Msg {
-			return loginPTYExitedMsg{harness: harness, err: err}
+			return loginPTYExitedMsg{harness: harness, mode: mode, err: err}
 		})
 
 	case loginPTYExitedMsg:
 		if msg.err != nil {
 			m.setStatus("Login PTY error: "+msg.err.Error(), true)
 		} else {
-			m.setStatus("Finished login session for "+msg.harness, false)
+			modeLabel := ""
+			switch msg.mode {
+			case cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED:
+				modeLabel = " (isolated)"
+			case cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED:
+				modeLabel = " (host)"
+			}
+			m.setStatus("Finished login session for "+msg.harness+modeLabel, false)
 		}
 		return m, doctorCmd(m.client)
 
@@ -791,6 +872,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.planPathInput, cmd = m.planPathInput.Update(msg)
 		}
 		return m, cmd
+	case ModalQuickRun:
+		return m, m.updateQuickRunInput(msg)
 	case ModalRunPlan, ModalRetryHint, ModalApply:
 		var cmd tea.Cmd
 		m.textInput, cmd = m.textInput.Update(msg)
@@ -887,11 +970,7 @@ func (m *Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.openPlanModal(m.lastSessionSpecPath)
 
 	case "n":
-		m.setStatus("", false)
-		m.modal = ModalRunPlan
-		m.textInput.Placeholder = "plan.star"
-		m.textInput.SetValue(m.cfg.PlanPath)
-		m.textInput.Focus()
+		m.openRunPlanModal()
 		return m, nil
 
 	case "a":
@@ -1179,6 +1258,8 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "esc":
 			m.modal = ModalNone
 			return m, nil
+		case "tab", "ctrl+t":
+			return m, m.openQuickRunModal()
 		case "enter":
 			planPath := strings.TrimSpace(m.textInput.Value())
 			if planPath == "" {
@@ -1190,6 +1271,119 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.textInput, cmd = m.textInput.Update(msg)
 		return m, cmd
+
+	case ModalQuickRun:
+		switch k {
+		case "esc":
+			m.modal = ModalNone
+			return m, nil
+		case "ctrl+t":
+			m.openRunPlanModal()
+			return m, nil
+		case "tab", "down":
+			m.quickFocusField = (m.quickFocusField + 1) % 9
+			m.syncQuickRunModalFocus()
+			return m, nil
+		case "shift+tab", "up":
+			m.quickFocusField = (m.quickFocusField + 8) % 9
+			m.syncQuickRunModalFocus()
+			return m, nil
+		case "left":
+			switch m.quickFocusField {
+			case 3:
+				if len(m.quickExecutors) > 0 {
+					m.quickExecutorIdx = (m.quickExecutorIdx + len(m.quickExecutors) - 1) % len(m.quickExecutors)
+				}
+				return m, nil
+			case 5:
+				m.toggleQuickRunMode()
+				return m, nil
+			case 6:
+				if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+					m.quickOracleNetwork = !m.quickOracleNetwork
+				}
+				return m, nil
+			case 8:
+				m.moveADRPickerCursor(-1)
+				return m, nil
+			}
+		case "right":
+			switch m.quickFocusField {
+			case 3:
+				if len(m.quickExecutors) > 0 {
+					m.quickExecutorIdx = (m.quickExecutorIdx + 1) % len(m.quickExecutors)
+				}
+				return m, nil
+			case 5:
+				m.toggleQuickRunMode()
+				return m, nil
+			case 6:
+				if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+					m.quickOracleNetwork = !m.quickOracleNetwork
+				}
+				return m, nil
+			case 8:
+				m.moveADRPickerCursor(1)
+				return m, nil
+			}
+		case "enter":
+			goal := strings.TrimSpace(m.quickGoalInput.Value())
+			if goal == "" {
+				m.setStatus("Goal is required for Single-Task Run.", true)
+				return m, nil
+			}
+			oracle := strings.TrimSpace(m.quickOracleInput.Value())
+			if oracle == "" {
+				m.setStatus("Oracle command is required for Single-Task Run.", true)
+				return m, nil
+			}
+			executor := ""
+			if m.quickExecutorIdx >= 0 && m.quickExecutorIdx < len(m.quickExecutors) {
+				executor = strings.TrimSpace(m.quickExecutors[m.quickExecutorIdx])
+			}
+			if executor == "" {
+				m.setStatus("Executor is required for Single-Task Run.", true)
+				return m, nil
+			}
+			mode := m.quickMode
+			if mode == cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
+				mode = cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED
+			}
+			oracleNet := false
+			image := ""
+			if mode == cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED {
+				oracleNet = m.quickOracleNetwork
+				image = strings.TrimSpace(m.quickImageInput.Value())
+			}
+			m.setStatus("", false)
+			return m, synthesizePlanCmd(m.client, &cartv1.SingleTaskSpec{
+				Goal:          goal,
+				Inputs:        parseCommaList(m.quickInputsInput.Value()),
+				AllowWrite:    parseCommaList(m.quickAllowWriteInput.Value()),
+				Executor:      executor,
+				Oracles:       []string{oracle},
+				Adrs:          m.selectedADRList(),
+				Mode:          mode,
+				Image:         image,
+				OracleNetwork: oracleNet,
+			})
+		}
+		if k == " " || msg.Type == tea.KeySpace {
+			switch m.quickFocusField {
+			case 5:
+				m.toggleQuickRunMode()
+				return m, nil
+			case 6:
+				if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+					m.quickOracleNetwork = !m.quickOracleNetwork
+				}
+				return m, nil
+			case 8:
+				m.toggleHighlightedADR()
+				return m, nil
+			}
+		}
+		return m, m.updateQuickRunInput(msg)
 
 	case ModalPlanReview:
 		switch k {
@@ -1235,6 +1429,12 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.openPlanModalWithOptions(m.lastPlanSpecPath, planPath, initialGoal, m.lastPlanSelectedADRs)
 		case "e":
+			if m.planReviewSynthesized {
+				m.modal = ModalQuickRun
+				m.setStatus("", false)
+				m.syncQuickRunModalFocus()
+				return m, nil
+			}
 			if m.cfg.IsRemote {
 				m.setStatus("Remote mode (CART_REMOTE): $EDITOR on remote files is disabled.", true)
 				return m, nil
@@ -1259,6 +1459,10 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			if len(m.planPreflight.GetMissingInputs()) > 0 {
 				m.setStatus("Cannot start run: resolve missing inputs first (commit & press [r] to re-check, or toggle [d] include-dirty).", true)
+				return m, nil
+			}
+			if len(m.planPreflight.GetSandboxErrors()) > 0 {
+				m.setStatus("Cannot start run: resolve sandbox errors first (check OCI runtime & image in Doctor, then press [r] to re-check).", true)
 				return m, nil
 			}
 			return m, approveAndStartRunCmd(
@@ -1411,7 +1615,11 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		case "l":
 			if m.doctorCursor >= 0 && m.doctorCursor < len(m.harnesses) {
-				return m, startLoginPTYCmd(m.client, m.harnesses[m.doctorCursor].GetName(), m.cfg.RepoDir)
+				return m, startIsolatedLoginPTYCmd(m.client, m.harnesses[m.doctorCursor].GetName(), m.cfg.RepoDir)
+			}
+		case "L":
+			if m.doctorCursor >= 0 && m.doctorCursor < len(m.harnesses) {
+				return m, startUnisolatedLoginPTYCmd(m.client, m.harnesses[m.doctorCursor].GetName(), m.cfg.RepoDir)
 			}
 		case "r":
 			return m, doctorCmd(m.client)
@@ -2052,6 +2260,137 @@ func (m *Model) refreshPlannerHarnessChoices() {
 	} else if m.modal != ModalPlan && m.modal != ModalAnalyze && m.modal != ModalADRPropose {
 		m.planHarnessIdx = defaultIdx
 	}
+	m.refreshQuickExecutorChoices()
+}
+
+func (m *Model) refreshQuickExecutorChoices() {
+	var choices []string
+	defaultIdx := -1
+	for _, h := range m.harnesses {
+		choices = append(choices, h.GetName())
+		if defaultIdx == -1 && (h.GetIsolatedReady() || h.GetReady()) && h.GetName() != "mock" {
+			defaultIdx = len(choices) - 1
+		}
+	}
+	if len(choices) == 0 {
+		choices = []string{"agy", "claude", "mock"}
+	}
+	if defaultIdx == -1 {
+		for i, name := range choices {
+			if name != "mock" {
+				defaultIdx = i
+				break
+			}
+		}
+		if defaultIdx == -1 {
+			defaultIdx = 0
+		}
+	}
+	m.quickExecutors = choices
+	if m.quickExecutorIdx < 0 || m.quickExecutorIdx >= len(m.quickExecutors) {
+		m.quickExecutorIdx = defaultIdx
+	} else if m.modal != ModalQuickRun {
+		m.quickExecutorIdx = defaultIdx
+	}
+}
+
+func (m *Model) openRunPlanModal() {
+	m.setStatus("", false)
+	m.modal = ModalRunPlan
+	m.textInput.Placeholder = "plan.star"
+	m.textInput.SetValue(m.cfg.PlanPath)
+	m.textInput.CursorEnd()
+	m.textInput.Focus()
+	m.blurQuickRunInputs()
+}
+
+func (m *Model) openQuickRunModal() tea.Cmd {
+	m.setStatus("", false)
+	m.modal = ModalQuickRun
+	m.quickFocusField = 0
+	if m.quickMode == cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
+		m.quickMode = cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED
+	}
+	m.initADRPickerSelection(nil)
+	m.refreshQuickExecutorChoices()
+	m.syncQuickRunModalFocus()
+	return m.fetchADRsForPicker()
+}
+
+func (m *Model) toggleQuickRunMode() {
+	if m.quickMode == cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+		m.quickMode = cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED
+	} else {
+		m.quickMode = cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED
+		m.quickOracleNetwork = false
+	}
+	m.syncQuickRunModalFocus()
+}
+
+func (m *Model) blurQuickRunInputs() {
+	m.quickGoalInput.Blur()
+	m.quickInputsInput.Blur()
+	m.quickAllowWriteInput.Blur()
+	m.quickOracleInput.Blur()
+	m.quickImageInput.Blur()
+}
+
+func (m *Model) syncQuickRunModalFocus() {
+	m.textInput.Blur()
+	m.specPathInput.Blur()
+	m.planPathInput.Blur()
+	m.adrPathInput.Blur()
+	m.blurQuickRunInputs()
+	switch m.quickFocusField {
+	case 0:
+		m.quickGoalInput.Focus()
+	case 1:
+		m.quickInputsInput.Focus()
+	case 2:
+		m.quickAllowWriteInput.Focus()
+	case 4:
+		m.quickOracleInput.Focus()
+	case 7:
+		if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+			m.quickImageInput.Focus()
+		}
+	}
+}
+
+func (m *Model) updateQuickRunInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch m.quickFocusField {
+	case 0:
+		m.quickGoalInput, cmd = m.quickGoalInput.Update(msg)
+	case 1:
+		m.quickInputsInput, cmd = m.quickInputsInput.Update(msg)
+	case 2:
+		m.quickAllowWriteInput, cmd = m.quickAllowWriteInput.Update(msg)
+	case 4:
+		m.quickOracleInput, cmd = m.quickOracleInput.Update(msg)
+	case 7:
+		if m.quickMode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+			m.quickImageInput, cmd = m.quickImageInput.Update(msg)
+		}
+	}
+	return cmd
+}
+
+func parseCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (m *Model) onRunSelectionChanged() tea.Cmd {
@@ -2195,4 +2534,17 @@ func (m *Model) resizeViewport() {
 	m.specPathInput.Width = inputW
 	m.planPathInput.Width = inputW
 	m.adrPathInput.Width = inputW
+
+	quickW := (lay.modalW - 6) - 16
+	if quickW > 56 {
+		quickW = 56
+	}
+	if quickW < 14 {
+		quickW = 14
+	}
+	m.quickGoalInput.Width = quickW
+	m.quickInputsInput.Width = quickW
+	m.quickAllowWriteInput.Width = quickW
+	m.quickOracleInput.Width = quickW
+	m.quickImageInput.Width = quickW
 }

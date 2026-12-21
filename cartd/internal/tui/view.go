@@ -169,6 +169,9 @@ func (m *Model) renderHeader(w int) string {
 		mode = "remote"
 	}
 	var badges []string
+	if sbBadge := sandboxHeaderBadge(m.sandbox); sbBadge != "" {
+		badges = append(badges, sbBadge)
+	}
 	for _, h := range m.harnesses {
 		if h.GetName() == "mock" {
 			continue
@@ -299,20 +302,54 @@ func (m *Model) renderNodesPane(innerW, outerH int) string {
 			if i == m.nodeCursor {
 				prefix = "▸ "
 			}
-			line := fmt.Sprintf("%s%s %-18s %-6s %-16s att=%d",
+			left := fmt.Sprintf("%s%s %-16s %-5s",
 				prefix,
 				nodeStatusGlyph(n.GetStatus()),
 				n.GetId(),
 				shortNodeKind(n.GetKind()),
+			)
+			right := fmt.Sprintf("%-14s att=%d",
 				shortNodeStatus(n.GetStatus()),
 				n.GetAttempt(),
 			)
 			if n.GetExecutor() != "" {
-				line += " (" + n.GetExecutor() + ")"
+				right += " (" + n.GetExecutor() + ")"
 			}
-			line = truncate(line, contentW)
-			if i == m.nodeCursor {
-				line = styleSelected.Render(line)
+			modeBadge := ""
+			switch effectiveNodeMode(n, m.currentRun.GetGraph()) {
+			case cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED:
+				modeBadge = "[HOST]"
+			case cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED:
+				modeBadge = "[ISO]"
+			}
+			var plainLine string
+			if modeBadge != "" {
+				plainLine = fmt.Sprintf("%s %-6s %s", left, modeBadge, right)
+			} else {
+				plainLine = fmt.Sprintf("%s %s", left, right)
+			}
+			plainLine = truncate(plainLine, contentW)
+
+			var line string
+			if modeBadge == "[HOST]" {
+				if idx := strings.Index(plainLine, "[HOST]"); idx >= 0 {
+					before := plainLine[:idx]
+					after := plainLine[idx+len("[HOST]"):]
+					if i == m.nodeCursor {
+						warnSel := styleStatusWarn.Background(lipgloss.Color("62"))
+						line = styleSelected.Render(before) + warnSel.Render("[HOST]") + styleSelected.Render(after)
+					} else {
+						line = before + styleStatusWarn.Render("[HOST]") + after
+					}
+				} else if i == m.nodeCursor {
+					line = styleSelected.Render(plainLine)
+				} else {
+					line = plainLine
+				}
+			} else if i == m.nodeCursor {
+				line = styleSelected.Render(plainLine)
+			} else {
+				line = plainLine
 			}
 			lines = append(lines, line)
 		}
@@ -324,6 +361,14 @@ func (m *Model) renderNodesPane(innerW, outerH int) string {
 				} else if sel.GetLastError() != "" {
 					errLine := sanitizeSingleLine(sel.GetLastError())
 					lines = append(lines, styleStatusErr.Render(truncate("  error: "+errLine, contentW)))
+				} else if digest := strings.TrimSpace(sel.GetResolvedImageDigest()); digest != "" {
+					detail := "  image: " + shortDigest(digest)
+					if sel.GetExportedBranch() != "" {
+						detail += "  branch: " + sel.GetExportedBranch()
+					} else if img := strings.TrimSpace(sel.GetImage()); img != "" {
+						detail = fmt.Sprintf("  image: %s (%s)", img, shortDigest(digest))
+					}
+					lines = append(lines, styleMuted.Render(truncate(detail, contentW)))
 				} else if sel.GetExportedBranch() != "" {
 					lines = append(lines, styleMuted.Render(truncate("  branch: "+sel.GetExportedBranch(), contentW)))
 				}
@@ -510,10 +555,121 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(styleMuted.Render("Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle ADR  •  Enter: launch planner PTY  •  Esc: cancel"))
 
 	case ModalRunPlan:
-		b.WriteString(styleTitle.Render("Evaluate & Run Existing Plan") + "\n\n")
+		tabs := styleActiveTab.Render("Run plan.star") + " " + styleInactiveTab.Render("Single-Task Run")
+		b.WriteString(lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(tabs) + "\n\n")
 		b.WriteString("Plan file path:\n  " + m.textInput.View() + "\n\n")
 		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("Enter: evaluate plan  •  Esc: cancel"))
+		b.WriteString(styleMuted.Render("Tab/Ctrl+T: Single-Task Run  •  Enter: evaluate plan  •  Esc: cancel"))
+
+	case ModalQuickRun:
+		tabs := styleInactiveTab.Render("Run plan.star") + " " + styleActiveTab.Render("Single-Task Run")
+		tabsLine := lipgloss.NewStyle().MaxWidth(innerW).MaxHeight(1).Render(tabs)
+
+		footer := "Tab/↑/↓: field  •  ←/→: choice  •  Space: toggle  •  Ctrl+T: Run plan.star  •  Enter: synthesize  •  Esc: cancel"
+		wrapW := modalW - 4
+		if wrapW < innerW {
+			wrapW = innerW
+		}
+		footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(footer))
+		hasErr := m.statusMsg != "" && m.statusErr
+		errLines := 0
+		if hasErr {
+			errLines = 1
+		}
+
+		prefixFor := func(idx int) string {
+			if m.quickFocusField == idx {
+				return "▸ "
+			}
+			return "  "
+		}
+		executor := "agy"
+		if m.quickExecutorIdx >= 0 && m.quickExecutorIdx < len(m.quickExecutors) {
+			executor = m.quickExecutors[m.quickExecutorIdx]
+		}
+		isUnisolated := m.quickMode == cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED
+		modeLine := fmt.Sprintf("%sMode:       < isolated >  (←/→)", prefixFor(5))
+		if isUnisolated {
+			modeLine = prefixFor(5) + "Mode:       < " + styleStatusWarn.Render("unisolated [HOST]") + " >  (←/→)"
+		}
+
+		var oracleNetLine string
+		if isUnisolated {
+			oracleNetLine = styleMuted.Render(truncate(prefixFor(6)+"Oracle net: [ ] (disabled in unisolated mode)", innerW))
+		} else {
+			chk := "[ ]"
+			if m.quickOracleNetwork {
+				chk = "[x]"
+			}
+			oracleNetLine = truncate(fmt.Sprintf("%sOracle net: %s allow network (Space)", prefixFor(6), chk), innerW)
+		}
+
+		var imageLine string
+		if isUnisolated {
+			imageLine = styleMuted.Render(truncate(prefixFor(7)+"Image:      (disabled in unisolated mode)", innerW))
+		} else {
+			imageLine = prefixFor(7) + "Image:      " + m.quickImageInput.View()
+		}
+
+		fieldLines := []string{
+			prefixFor(0) + "Goal:       " + m.quickGoalInput.View(),
+			prefixFor(1) + "Inputs:     " + m.quickInputsInput.View(),
+			prefixFor(2) + "AllowWrite: " + m.quickAllowWriteInput.View(),
+			truncate(fmt.Sprintf("%sExecutor:   < %s >  (←/→)", prefixFor(3), executor), innerW),
+			prefixFor(4) + "Oracle:     " + m.quickOracleInput.View(),
+			modeLine,
+			oracleNetLine,
+			imageLine,
+		}
+		adrLines := strings.Split(m.renderADRPickerField(m.quickFocusField == 8, innerW), "\n")
+		bodyLines := append(fieldLines, adrLines...)
+
+		// Focus target line index for tight viewport scrolling.
+		focusLine := m.quickFocusField
+		if m.quickFocusField == 8 {
+			focusLine = len(fieldLines)
+		}
+
+		// Determine airy vs compact spacing strictly within lay.h.
+		// Chrome = 4 (modal border+padding) + 1 (tabs) + errLines + footerLines.
+		airyNeed := 4 + 1 + 1 + len(bodyLines) + 1 + errLines + footerLines
+		if hasErr {
+			airyNeed++ // extra blank after error in airy mode
+		}
+		gap := "\n"
+		if lay.h >= airyNeed {
+			gap = "\n\n"
+		}
+		availBody := lay.h - (4 + 1 + errLines + footerLines)
+		if gap == "\n\n" {
+			availBody -= 2
+			if hasErr {
+				availBody--
+			}
+		}
+		if availBody < 1 {
+			availBody = 1
+		}
+		if len(bodyLines) > availBody {
+			start := 0
+			if focusLine >= availBody {
+				start = focusLine - availBody + 1
+			}
+			if start+availBody > len(bodyLines) {
+				start = len(bodyLines) - availBody
+			}
+			if start < 0 {
+				start = 0
+			}
+			bodyLines = bodyLines[start : start+availBody]
+		}
+
+		b.WriteString(tabsLine + gap)
+		b.WriteString(strings.Join(bodyLines, "\n") + gap)
+		if hasErr {
+			b.WriteString(styleStatusErr.Render("! "+truncate(sanitizeSingleLine(m.statusMsg), innerW-2)) + gap)
+		}
+		b.WriteString(styleMuted.Render(footer))
 
 	case ModalPlanReview:
 		b.WriteString(styleTitle.Render(truncate("Plan Review: "+m.planReviewPath, innerW)) + "\n")
@@ -575,9 +731,27 @@ func (m *Model) renderModal(lay uiLayout) string {
 			}
 			b.WriteString(styleMuted.Render(footer))
 		} else if m.planEval != nil {
-			footer := "Enter: Approve & Run  •  r: Re-check  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
-			if len(m.planPreflight.GetMissingInputs()) > 0 {
-				footer = "r: Re-check  •  d: Toggle include-dirty  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
+			hasMissing := len(m.planPreflight.GetMissingInputs()) > 0
+			hasSandboxErr := len(m.planPreflight.GetSandboxErrors()) > 0
+			var footer string
+			if m.planReviewSynthesized {
+				switch {
+				case hasMissing:
+					footer = "r: Re-check  •  d: Toggle include-dirty  •  e: Edit Task  •  Esc: close"
+				case hasSandboxErr:
+					footer = "r: Re-check  •  e: Edit Task  •  Esc: close"
+				default:
+					footer = "Enter: Approve & Run  •  r: Re-check  •  e: Edit Task  •  Esc: close"
+				}
+			} else {
+				switch {
+				case hasMissing:
+					footer = "r: Re-check  •  d: Toggle include-dirty  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
+				case hasSandboxErr:
+					footer = "r: Re-check  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
+				default:
+					footer = "Enter: Approve & Run  •  r: Re-check  •  e: Edit in $EDITOR  •  p: Re-open Planner  •  Esc: close"
+				}
 			}
 			wrapW := modalW - 4
 			if wrapW < innerW {
@@ -701,27 +875,105 @@ func (m *Model) renderModal(lay uiLayout) string {
 		b.WriteString(styleMuted.Render("y / Enter: confirm clean  •  n / Esc: cancel"))
 
 	case ModalDoctor:
-		b.WriteString(styleTitle.Render("Harness Doctor & Risk Acknowledgment") + "\n\n")
+		b.WriteString(styleTitle.Render(truncate("Harness Doctor & Risk Acknowledgment", innerW)) + "\n")
+		footer := "↑/↓: select  •  l: Login (isolated)  •  L: Login (host)  •  k: Ack risk  •  r: refresh  •  Esc: close"
+		wrapW := modalW - 4
+		if wrapW < innerW {
+			wrapW = innerW
+		}
+		footerLines := lipgloss.Height(lipgloss.NewStyle().Width(wrapW).Render(footer))
+		hasErr := m.statusMsg != "" && m.statusErr
+		errLines := 0
+		if hasErr {
+			errLines = 1
+		}
+		sandboxLines := m.renderDoctorSandboxLines(innerW)
+
+		// Compute airy vs compact spacing within lay.h.
+		// Base lines: 4(chrome) + 1(title) + len(sandboxLines) + errLines + footerLines.
+		tight := lay.h-(4+1+len(sandboxLines)+errLines+footerLines+3) < 2
+		gap := "\n\n"
+		gapOverhead := 3 // after title, after sandbox, after harnesses
+		if hasErr {
+			gapOverhead++
+		}
+		if tight {
+			gap = "\n"
+			gapOverhead = 0
+		}
+
+		availRows := lay.h - (4 + 1 + len(sandboxLines) + errLines + footerLines + gapOverhead)
+		if availRows < 1 {
+			availRows = 1
+		}
+
+		var bodyLines []string
 		if len(m.harnesses) == 0 {
-			b.WriteString(styleMuted.Render("(loading harness status...)") + "\n")
+			bodyLines = append(bodyLines, styleMuted.Render(truncate("(loading harness status...)", innerW)))
 		} else {
-			for i, h := range m.harnesses {
+			maxRows := availRows
+			var selIsoDetail string
+			if m.doctorCursor >= 0 && m.doctorCursor < len(m.harnesses) {
+				selIsoDetail = sanitizeSingleLine(m.harnesses[m.doctorCursor].GetIsolatedDetail())
+			}
+			showIsoDetail := selIsoDetail != "" && maxRows >= len(m.harnesses)+1
+			if showIsoDetail {
+				maxRows--
+			}
+			if maxRows < 1 {
+				maxRows = 1
+			}
+			start := 0
+			if m.doctorCursor >= maxRows {
+				start = m.doctorCursor - maxRows + 1
+			}
+			for i := start; i < len(m.harnesses) && i < start+maxRows; i++ {
+				h := m.harnesses[i]
 				prefix := "  "
 				if i == m.doctorCursor {
 					prefix = "▸ "
 				}
-				line := fmt.Sprintf("%s%-8s installed=%-5v ready=%-5v acked=%-5v conc=%d  (%s)",
-					prefix, h.GetName(), h.GetInstalled(), h.GetReady(), h.GetRiskAcked(), h.GetMaxConcurrency(), h.GetDetail())
+				hostState := "off"
+				if h.GetReady() {
+					hostState = "ok"
+				}
+				isoState := "off"
+				if h.GetIsolatedReady() {
+					isoState = "ok"
+				}
+				profState := "no"
+				if h.GetProfileInitialized() {
+					profState = "yes"
+				}
+				ackState := "no"
+				if h.GetRiskAcked() {
+					ackState = "yes"
+				}
+				line := fmt.Sprintf("%s%-8s host=%-3s iso=%-3s prof=%-3s ack=%-3s c=%d",
+					prefix, h.GetName(), hostState, isoState, profState, ackState, h.GetMaxConcurrency())
+				if detail := sanitizeSingleLine(h.GetDetail()); detail != "" {
+					line += " (" + detail + ")"
+				}
 				line = truncate(line, innerW)
 				if i == m.doctorCursor {
 					line = styleSelected.Render(line)
 				}
-				b.WriteString(line + "\n")
+				bodyLines = append(bodyLines, line)
+			}
+			if showIsoDetail {
+				bodyLines = append(bodyLines, styleMuted.Render(truncate("  iso detail: "+selIsoDetail, innerW)))
 			}
 		}
-		b.WriteString("\n")
-		m.appendModalError(&b, innerW)
-		b.WriteString(styleMuted.Render("↑/↓: select  •  k: Ack legal risk  •  l: Login PTY  •  r: refresh  •  Esc: close"))
+
+		if !tight {
+			b.WriteString("\n")
+		}
+		b.WriteString(strings.Join(sandboxLines, "\n") + gap)
+		b.WriteString(strings.Join(bodyLines, "\n") + gap)
+		if hasErr {
+			b.WriteString(styleStatusErr.Render("! "+truncate(sanitizeSingleLine(m.statusMsg), innerW-2)) + gap)
+		}
+		b.WriteString(styleMuted.Render(footer))
 
 	case ModalADRs:
 		b.WriteString(styleTitle.Render(truncate("Architecture Decision Records (ADRs)", innerW)) + "\n")
@@ -1027,13 +1279,249 @@ func (m *Model) renderPlanPreflightBlock(innerW, maxLines int) string {
 		msg := fmt.Sprintf("Pre-flight check failed: %s (press [r] to retry)", sanitizeSingleLine(m.planPreflightErr))
 		return styleStatusErr.Render(truncate(msg, innerW))
 	}
-	if missing := m.planPreflight.GetMissingInputs(); len(missing) > 0 {
-		return renderInputIssues(missing, "•", 4, maxLines, innerW, styleStatusErr)
+	if maxLines < 1 {
+		maxLines = 1
 	}
-	if dirty := m.planPreflight.GetDirtyInputs(); len(dirty) > 0 {
-		return renderInputIssues(dirty, "!", 3, maxLines, innerW, styleStatusWarn)
+
+	missing := m.planPreflight.GetMissingInputs()
+	sbErrs := m.planPreflight.GetSandboxErrors()
+	dirty := m.planPreflight.GetDirtyInputs()
+	sbWarns := m.planPreflight.GetSandboxWarnings()
+
+	if len(missing) > 0 || len(sbErrs) > 0 {
+		var blocks []string
+		used := 0
+		switch {
+		case len(missing) > 0 && len(sbErrs) == 0:
+			return renderInputIssues(missing, "•", 4, maxLines, innerW, styleStatusErr)
+		case len(missing) == 0 && len(sbErrs) > 0:
+			sbMax := maxLines
+			if len(sbWarns) > 0 && maxLines >= 2 {
+				sbMax = maxLines - 1
+				if sbMax > 4 {
+					sbMax = 4
+				}
+			}
+			errBlock := renderSandboxIssues(sbErrs, "✗", 4, sbMax, innerW, styleStatusErr)
+			if errBlock != "" {
+				blocks = append(blocks, errBlock)
+				used += lipgloss.Height(errBlock)
+			}
+			if rem := maxLines - used; rem > 0 && len(sbWarns) > 0 {
+				warnBlock := renderSandboxIssues(sbWarns, "!", 3, rem, innerW, styleStatusWarn)
+				if warnBlock != "" {
+					blocks = append(blocks, warnBlock)
+				}
+			}
+			return strings.Join(blocks, "\n")
+		default:
+			// Both missing_inputs and sandbox_errors present: split budget cleanly.
+			if maxLines == 1 {
+				iss := missing[0]
+				totalRem := len(missing) + len(sbErrs) - 1
+				text := fmt.Sprintf("• %s: %s (+%d more)", iss.GetNodeId(), sanitizeSingleLine(iss.GetDetail()), totalRem)
+				return styleStatusErr.Render(truncate(text, innerW))
+			}
+			missMax := maxLines / 2
+			if missMax < 1 {
+				missMax = 1
+			}
+			missBlock := renderInputIssues(missing, "•", 4, missMax, innerW, styleStatusErr)
+			if missBlock != "" {
+				blocks = append(blocks, missBlock)
+				used += lipgloss.Height(missBlock)
+			}
+			if rem := maxLines - used; rem > 0 {
+				sbBlock := renderSandboxIssues(sbErrs, "✗", 4, rem, innerW, styleStatusErr)
+				if sbBlock != "" {
+					blocks = append(blocks, sbBlock)
+				}
+			}
+			return strings.Join(blocks, "\n")
+		}
+	}
+
+	if len(dirty) > 0 || len(sbWarns) > 0 {
+		switch {
+		case len(dirty) > 0 && len(sbWarns) == 0:
+			return renderInputIssues(dirty, "!", 3, maxLines, innerW, styleStatusWarn)
+		case len(dirty) == 0 && len(sbWarns) > 0:
+			return renderSandboxIssues(sbWarns, "!", 3, maxLines, innerW, styleStatusWarn)
+		default:
+			if maxLines == 1 {
+				text := fmt.Sprintf("%s (+%d more)", formatSandboxIssue("!", sbWarns[0]), len(sbWarns)+len(dirty)-1)
+				return styleStatusWarn.Render(truncate(text, innerW))
+			}
+			sbMax := maxLines / 2
+			if sbMax < 1 {
+				sbMax = 1
+			}
+			var blocks []string
+			sbBlock := renderSandboxIssues(sbWarns, "!", 3, sbMax, innerW, styleStatusWarn)
+			used := 0
+			if sbBlock != "" {
+				blocks = append(blocks, sbBlock)
+				used += lipgloss.Height(sbBlock)
+			}
+			if rem := maxLines - used; rem > 0 {
+				dirtyBlock := renderInputIssues(dirty, "!", 3, rem, innerW, styleStatusWarn)
+				if dirtyBlock != "" {
+					blocks = append(blocks, dirtyBlock)
+				}
+			}
+			return strings.Join(blocks, "\n")
+		}
 	}
 	return ""
+}
+
+func formatSandboxIssue(bullet string, iss *cartv1.SandboxIssue) string {
+	detail := sanitizeSingleLine(iss.GetDetail())
+	if detail == "" {
+		detail = strings.TrimPrefix(iss.GetKind().String(), "SANDBOX_ISSUE_KIND_")
+	}
+	if nodeID := strings.TrimSpace(iss.GetNodeId()); nodeID != "" {
+		return fmt.Sprintf("%s sandbox [%s]: %s", bullet, nodeID, detail)
+	}
+	return fmt.Sprintf("%s sandbox: %s", bullet, detail)
+}
+
+func renderSandboxIssues(issues []*cartv1.SandboxIssue, bullet string, defaultCap, maxLines, innerW int, style lipgloss.Style) string {
+	if len(issues) == 0 {
+		return ""
+	}
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	capItems := defaultCap
+	if len(issues) > capItems {
+		if maxLines == 1 {
+			capItems = 0
+		} else if capItems+1 > maxLines {
+			capItems = maxLines - 1
+		}
+	} else if len(issues) > maxLines {
+		if maxLines == 1 {
+			capItems = 0
+		} else {
+			capItems = maxLines - 1
+		}
+	}
+	lines := make([]string, 0, capItems+1)
+	for i := 0; i < len(issues) && i < capItems; i++ {
+		lines = append(lines, style.Render(truncate(formatSandboxIssue(bullet, issues[i]), innerW)))
+	}
+	if rem := len(issues) - capItems; rem > 0 {
+		if capItems == 0 {
+			text := fmt.Sprintf("%s (+%d more)", formatSandboxIssue(bullet, issues[0]), len(issues)-1)
+			lines = append(lines, style.Render(truncate(text, innerW)))
+		} else {
+			lines = append(lines, style.Render(truncate(fmt.Sprintf("... (+%d more)", rem), innerW)))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func sandboxHeaderBadge(sb *cartv1.SandboxStatus) string {
+	if sb == nil || !sb.GetAvailable() {
+		return "oci:off"
+	}
+	rt := strings.TrimSpace(sb.GetRuntime())
+	if rt == "" {
+		rt = "oci"
+	}
+	if sb.GetRootless() {
+		return fmt.Sprintf("oci:%s(rootless)", rt)
+	}
+	return fmt.Sprintf("oci:%s", rt)
+}
+
+func effectiveNodeMode(n *cartv1.NodeState, g *cartv1.GraphIR) cartv1.ExecutionMode {
+	if n == nil {
+		return cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED
+	}
+	if n.GetKind() != cartv1.NodeKind_NODE_KIND_NODE && n.GetKind() != cartv1.NodeKind_NODE_KIND_MERGE {
+		return cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED
+	}
+	if mode := n.GetMode(); mode != cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
+		return mode
+	}
+	if spec := findNodeSpec(g, n.GetId()); spec != nil && spec.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
+		return spec.GetMode()
+	}
+	return cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED
+}
+
+func shortDigest(d string) string {
+	d = strings.TrimSpace(d)
+	if strings.HasPrefix(d, "sha256:") {
+		hex := strings.TrimPrefix(d, "sha256:")
+		if len(hex) > 12 {
+			return "sha256:" + hex[:12]
+		}
+		return d
+	}
+	if len(d) > 19 {
+		return d[:19]
+	}
+	return d
+}
+
+func (m *Model) renderDoctorSandboxLines(innerW int) []string {
+	sb := m.sandbox
+	if sb == nil {
+		return []string{styleMuted.Render(truncate("Sandbox: (unavailable / not reported)", innerW))}
+	}
+	if !sb.GetAvailable() {
+		rt := strings.TrimSpace(sb.GetRuntime())
+		if rt == "" {
+			rt = "none"
+		}
+		lines := []string{styleStatusErr.Render(truncate(fmt.Sprintf("Sandbox: unavailable (runtime=%s)", rt), innerW))}
+		if detail := sanitizeSingleLine(sb.GetDetail()); detail != "" {
+			lines = append(lines, styleMuted.Render(truncate("  "+detail, innerW)))
+		}
+		return lines
+	}
+	rt := strings.TrimSpace(sb.GetRuntime())
+	if rt == "" {
+		rt = "oci"
+	}
+	ver := ""
+	if v := strings.TrimSpace(sb.GetVersion()); v != "" {
+		ver = " " + v
+	}
+	rootStr := "rootful"
+	if sb.GetRootless() {
+		rootStr = "rootless"
+	}
+	img := strings.TrimSpace(sb.GetDefaultImage())
+	if img == "" {
+		img = "cart-sandbox:local"
+	}
+	if sb.GetDefaultImageReady() {
+		line1 := fmt.Sprintf("Sandbox: %s%s (%s)", rt, ver, rootStr)
+		line2 := fmt.Sprintf("  image: %s  ready", img)
+		if dig := shortDigest(sb.GetDefaultImageDigest()); dig != "" {
+			line2 += "  " + dig
+		}
+		if plat := strings.TrimSpace(sb.GetPlatform()); plat != "" {
+			line2 += "  (" + plat + ")"
+		}
+		return []string{
+			styleStatusOK.Render(truncate(line1, innerW)),
+			styleStatusOK.Render(truncate(line2, innerW)),
+		}
+	}
+	line1 := fmt.Sprintf("Sandbox: %s%s (%s)", rt, ver, rootStr)
+	line2 := fmt.Sprintf("  image: %s  missing", img)
+	if detail := sanitizeSingleLine(sb.GetDetail()); detail != "" {
+		line2 += " — " + detail
+	}
+	return []string{
+		styleStatusWarn.Render(truncate(line1, innerW)),
+		styleStatusWarn.Render(truncate(line2, innerW)),
+	}
 }
 
 func renderInputIssues(issues []*cartv1.InputIssue, bullet string, defaultCap, maxLines, innerW int, style lipgloss.Style) string {

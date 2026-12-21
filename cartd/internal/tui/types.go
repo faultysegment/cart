@@ -47,6 +47,7 @@ const (
 	ModalSpecReview
 	ModalPlan
 	ModalRunPlan
+	ModalQuickRun
 	ModalPlanReview
 	ModalRetryHint
 	ModalCompleteIntervention
@@ -139,6 +140,7 @@ type runDetailMsg struct {
 
 type doctorLoadedMsg struct {
 	harnesses []*cartv1.HarnessStatus
+	sandbox   *cartv1.SandboxStatus
 	err       error
 }
 
@@ -220,6 +222,11 @@ type planEvaluatedMsg struct {
 	err      error
 }
 
+type planSynthesizedMsg struct {
+	resp *cartv1.SynthesizePlanResponse
+	err  error
+}
+
 type planPreflightMsg struct {
 	seq          uint64
 	planPath     string
@@ -268,12 +275,14 @@ type ackResultMsg struct {
 
 type loginPTYStartedMsg struct {
 	harness   string
+	mode      cartv1.ExecutionMode
 	sessionID string
 	err       error
 }
 
 type loginPTYExitedMsg struct {
 	harness string
+	mode    cartv1.ExecutionMode
 	err     error
 }
 
