@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/faultysegment/cart/cartd/internal/plan"
 )
 
 // BlockedMarker is an optional stdout line prefix allowing an Executor to signal an
@@ -29,6 +31,36 @@ type HarnessAdapter interface {
 	LoginCommand(bin string) []string
 	PlanCommand(bin string, initialPrompt string) []string
 	BuildExecCommand(bin string, prompt string, workDir string) []string
+}
+
+// ModeAwareHarnessAdapter is an optional extension implemented by HarnessAdapters whose
+// execution flags differ between isolated (container) and unisolated (host) modes.
+type ModeAwareHarnessAdapter interface {
+	BuildExecCommandForMode(bin string, prompt string, workDir string, mode plan.ExecutionMode) []string
+}
+
+// LoginPortsProvider is an optional extension implemented by HarnessAdapters that bind
+// fixed localhost OAuth callback ports during interactive isolated container login.
+type LoginPortsProvider interface {
+	DefaultLoginPorts() []uint32
+}
+
+// BuildExecCommandForMode invokes the adapter's mode-aware exec command builder when
+// implemented, falling back to BuildExecCommand for custom adapters.
+func BuildExecCommandForMode(a HarnessAdapter, bin string, prompt string, workDir string, mode plan.ExecutionMode) []string {
+	if ma, ok := a.(ModeAwareHarnessAdapter); ok {
+		return ma.BuildExecCommandForMode(bin, prompt, workDir, mode)
+	}
+	return a.BuildExecCommand(bin, prompt, workDir)
+}
+
+// DefaultLoginPorts returns any fixed localhost callback ports declared by the adapter,
+// or nil when the adapter does not declare fixed login ports.
+func DefaultLoginPorts(a HarnessAdapter) []uint32 {
+	if lp, ok := a.(LoginPortsProvider); ok {
+		return lp.DefaultLoginPorts()
+	}
+	return nil
 }
 
 // Registry maps harness names to their adapters.
@@ -117,12 +149,22 @@ func (agyAdapter) PlanCommand(bin, initialPrompt string) []string {
 	}
 	return []string{bin, "-i", initialPrompt}
 }
-func (agyAdapter) BuildExecCommand(bin, prompt, _ string) []string {
+func (a agyAdapter) BuildExecCommand(bin, prompt, workDir string) []string {
+	return a.BuildExecCommandForMode(bin, prompt, workDir, plan.ModeUnisolated)
+}
+func (agyAdapter) BuildExecCommandForMode(bin, prompt, _ string, mode plan.ExecutionMode) []string {
 	if bin == "" {
 		bin = "agy"
 	}
+	if mode == plan.ModeIsolated {
+		// Omit nested --sandbox inside cart's OCI container (--cap-drop=ALL and
+		// --security-opt=no-new-privileges already provide kernel confinement and
+		// block nested user-namespace creation).
+		return []string{bin, "-p", prompt, "--dangerously-skip-permissions"}
+	}
 	return []string{bin, "-p", prompt, "--sandbox", "--dangerously-skip-permissions"}
 }
+func (agyAdapter) DefaultLoginPorts() []uint32 { return nil }
 
 // claudeAdapter drives the unmodified Anthropic Claude Code CLI (`claude`).
 type claudeAdapter struct{}
@@ -149,12 +191,16 @@ func (claudeAdapter) PlanCommand(bin, initialPrompt string) []string {
 	}
 	return []string{bin, initialPrompt}
 }
-func (claudeAdapter) BuildExecCommand(bin, prompt, _ string) []string {
+func (c claudeAdapter) BuildExecCommand(bin, prompt, workDir string) []string {
+	return c.BuildExecCommandForMode(bin, prompt, workDir, plan.ModeUnisolated)
+}
+func (claudeAdapter) BuildExecCommandForMode(bin, prompt, _ string, _ plan.ExecutionMode) []string {
 	if bin == "" {
 		bin = "claude"
 	}
 	return []string{bin, "-p", prompt, "--permission-mode", "acceptEdits", "--output-format", "stream-json"}
 }
+func (claudeAdapter) DefaultLoginPorts() []uint32 { return nil }
 
 // MockAdapter is a deterministic harness for automated tests and local smoke runs.
 // If bin is an executable path (not "mock"), it invokes `[bin, prompt, workDir]`.
@@ -180,15 +226,23 @@ func (*MockAdapter) PlanCommand(_ string, initialPrompt string) []string {
 	}
 	return []string{"sh", "-c", "printf 'mock planner session\\n'"}
 }
-func (*MockAdapter) BuildExecCommand(bin, prompt, workDir string) []string {
+func (m *MockAdapter) BuildExecCommand(bin, prompt, workDir string) []string {
+	return m.BuildExecCommandForMode(bin, prompt, workDir, plan.ModeUnisolated)
+}
+func (*MockAdapter) BuildExecCommandForMode(bin, prompt, workDir string, mode plan.ExecutionMode) []string {
+	effectiveDir := workDir
+	if mode == plan.ModeIsolated {
+		effectiveDir = "/workspace"
+	}
 	if bin != "" && bin != "mock" {
-		return []string{bin, prompt, workDir}
+		return []string{bin, prompt, effectiveDir}
 	}
 	if script := os.Getenv("CART_MOCK_CMD"); script != "" {
-		return []string{"sh", "-c", script, "cart-mock", prompt, workDir}
+		return []string{"sh", "-c", script, "cart-mock", prompt, effectiveDir}
 	}
 	return []string{"sh", "-c", "true"}
 }
+func (*MockAdapter) DefaultLoginPorts() []uint32 { return nil }
 
 // DetectBlockedReason scans process output for an explicit CART_BLOCKED: line.
 func DetectBlockedReason(output []byte) (string, bool) {

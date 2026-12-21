@@ -8,6 +8,49 @@ import (
 // DefaultSummaryMaxBytes caps retry failure summaries to prevent context bloat.
 const DefaultSummaryMaxBytes = 4096
 
+// ContainerOOMExitCode is the standard Linux SIGKILL (128+9) exit status emitted when
+// the kernel OOM killer terminates a container exceeding its memory limit.
+const ContainerOOMExitCode = 137
+
+// ContainerOOMMessage is the compressed diagnostic surfaced when a container terminates
+// with exit code 137 or OOMKilled=true.
+const ContainerOOMMessage = "container terminated (exit 137; possible OOM — increase sandbox.memory_limit)"
+
+// DetectContainerOOM reports whether an isolated container exit code (or inspected OOMKilled
+// flag) indicates a likely OOM kill, returning ContainerOOMMessage when detected.
+func DetectContainerOOM(exitCode int, oomKilled bool) (string, bool) {
+	if oomKilled || exitCode == ContainerOOMExitCode {
+		return ContainerOOMMessage, true
+	}
+	return "", false
+}
+
+// FormatContainerFailure produces a deterministic fixed-budget failure summary for an isolated
+// container execution, surfacing OOM exit-137 diagnostics clearly when detected.
+func FormatContainerFailure(command string, exitCode int, oomKilled bool, output []byte, humanHint string, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = DefaultSummaryMaxBytes
+	}
+	oomMsg, isOOM := DetectContainerOOM(exitCode, oomKilled)
+	if !isOOM {
+		return FormatOracleFailure(command, exitCode, output, humanHint, maxBytes)
+	}
+	var header strings.Builder
+	fmt.Fprintf(&header, "%s\nCommand: %s\n", oomMsg, command)
+	if strings.TrimSpace(humanHint) != "" {
+		fmt.Fprintf(&header, "Human hint: %s\n", strings.TrimSpace(humanHint))
+	}
+	header.WriteString("Output:\n")
+
+	hdrStr := header.String()
+	if len(hdrStr) >= maxBytes {
+		return hdrStr[:maxBytes]
+	}
+	remain := maxBytes - len(hdrStr)
+	body := capTail(string(output), remain)
+	return hdrStr + body
+}
+
 // FormatBoundaryFailure produces a deterministic fixed-budget summary of allow_write/symlink violations.
 func FormatBoundaryFailure(violations []string, maxBytes int) string {
 	if maxBytes <= 0 {

@@ -67,6 +67,29 @@ func BuildScrubbedEnv(allowlist []string) []string {
 	return env
 }
 
+// SandboxMount describes one host-to-container bind mount.
+type SandboxMount struct {
+	HostPath      string
+	ContainerPath string
+	ReadOnly      bool
+}
+
+// SandboxSpec configures isolated OCI container execution for a ProcessRequest.
+type SandboxSpec struct {
+	Image          string            // Pinned immutable digest (or ref)
+	WorkDir        string            // Default "/workspace"
+	Mounts         []SandboxMount    // /workspace (rw), optional /candidates (ro), optional /home/cart (rw for Executor)
+	EphemeralHome  bool              // True for Oracle containers: mounts empty --tmpfs /home/cart:rw,nosuid,nodev,size=128m
+	NetworkMode    string            // "none" (Oracles/probes) or "default" (Executors)
+	MemoryLimit    string            // e.g. "4g"
+	CPULimit       string            // e.g. "2"
+	PIDsLimit      int               // e.g. 512
+	TmpfsSize      string            // e.g. "512m"
+	SELinuxRelabel string            // "auto", "none", "shared", or "private"
+	ContainerName  string            // Unique deterministic name for guaranteed cleanup
+	Labels         map[string]string // cart.managed=true, cart.run_id, cart.node_id, cart.attempt, cart.role
+}
+
 // ProcessRequest describes a single isolated subprocess invocation.
 type ProcessRequest struct {
 	Command  []string
@@ -74,6 +97,7 @@ type ProcessRequest struct {
 	Env      []string
 	Timeout  time.Duration
 	OnOutput func([]byte)
+	Sandbox  *SandboxSpec
 }
 
 // ProcessResult holds the exit code, captured output, and wall-clock duration of a process run.
@@ -100,6 +124,9 @@ func NewLocalSubprocessRunner() *LocalSubprocessRunner {
 // Run executes req.Command inside req.Dir, streaming combined stdout/stderr to req.OnOutput
 // and cleanly killing the process group on cancellation or timeout.
 func (r *LocalSubprocessRunner) Run(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
+	if req.Sandbox != nil {
+		return nil, errors.New("refusing to run isolated SandboxSpec on LocalSubprocessRunner")
+	}
 	if len(req.Command) == 0 {
 		return nil, fmt.Errorf("empty command")
 	}
