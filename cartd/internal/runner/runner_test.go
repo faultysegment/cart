@@ -2,12 +2,17 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/store"
 )
@@ -215,5 +220,560 @@ func TestScrubbedEnvStripsDaemonSecretsAndHonorsAllowlist(t *testing.T) {
 	}
 	if !strings.Contains(joined, "CUSTOM_ALLOWED_KEY=allowed-value") {
 		t.Fatal("explicitly allowlisted env var missing from scrubbed env")
+	}
+}
+
+type recordingRunner struct {
+	mu       sync.Mutex
+	requests []ProcessRequest
+	runFn    func(ctx context.Context, req ProcessRequest) (*ProcessResult, error)
+}
+
+func (r *recordingRunner) Run(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
+	r.mu.Lock()
+	reqCopy := req
+	reqCopy.Command = append([]string(nil), req.Command...)
+	reqCopy.Env = append([]string(nil), req.Env...)
+	if req.Sandbox != nil {
+		sb := *req.Sandbox
+		sb.Mounts = append([]SandboxMount(nil), req.Sandbox.Mounts...)
+		if req.Sandbox.Labels != nil {
+			sb.Labels = make(map[string]string, len(req.Sandbox.Labels))
+			for k, v := range req.Sandbox.Labels {
+				sb.Labels[k] = v
+			}
+		}
+		reqCopy.Sandbox = &sb
+	}
+	r.requests = append(r.requests, reqCopy)
+	fn := r.runFn
+	r.mu.Unlock()
+
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return &ProcessResult{ExitCode: 0, Output: []byte("ok\n")}, nil
+}
+
+func (r *recordingRunner) Requests() []ProcessRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]ProcessRequest(nil), r.requests...)
+}
+
+func TestOracleIsolatedFailClosedWithoutRunnerOrImageDigest(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	hostRunner := &recordingRunner{}
+	oe := NewOracleExecutor(hostRunner, st)
+	spec := plan.OracleSpec{Kind: plan.OracleCmd, Command: "echo test"}
+
+	t.Run("nil runner fails closed without falling back to host runner", func(t *testing.T) {
+		_, err := oe.EvaluateWithContext(ctx, OracleExecContext{
+			Mode:        plan.ModeIsolated,
+			Runner:      nil,
+			ImageDigest: "sha256:" + strings.Repeat("a", 64),
+			Platform:    "linux/amd64",
+		}, t.TempDir(), "tree-1", spec, false)
+		if err == nil {
+			t.Fatal("expected fail-closed error when isolated Runner is nil")
+		}
+		if len(hostRunner.Requests()) != 0 {
+			t.Fatalf("host runner must never be invoked for isolated oracle, got %d calls", len(hostRunner.Requests()))
+		}
+	})
+
+	t.Run("empty image digest fails closed", func(t *testing.T) {
+		containerRunner := &recordingRunner{}
+		_, err := oe.EvaluateWithContext(ctx, OracleExecContext{
+			Mode:        plan.ModeIsolated,
+			Runner:      containerRunner,
+			ImageDigest: "",
+			Platform:    "linux/amd64",
+		}, t.TempDir(), "tree-1", spec, false)
+		if err == nil {
+			t.Fatal("expected fail-closed error when isolated ImageDigest is empty")
+		}
+		if len(containerRunner.Requests()) != 0 {
+			t.Fatalf("container runner must not be invoked without ImageDigest, got %d calls", len(containerRunner.Requests()))
+		}
+	})
+}
+
+func TestOracleIsolatedNetworkNoneEphemeralHomeAndNoProfileMount(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	t.Setenv("CART_BEARER_TOKEN", "secret-token")
+	t.Setenv("ORACLE_ALLOWED_FLAG", "yes-123")
+
+	hostRunner := &recordingRunner{}
+	containerRunner := &recordingRunner{}
+	oe := NewOracleExecutor(hostRunner, st)
+
+	workDir := t.TempDir()
+	digest := "sha256:" + strings.Repeat("b", 64)
+	sbCfg := config.SandboxConfig{
+		MemoryLimit:      "2g",
+		CPULimit:         "1.5",
+		PIDsLimit:        256,
+		TmpfsSize:        "256m",
+		SELinuxRelabel:   "none",
+		OracleTimeoutSec: 90,
+	}
+	execCtx := OracleExecContext{
+		Mode:        plan.ModeIsolated,
+		Runner:      containerRunner,
+		ImageDigest: digest,
+		Platform:    "linux/amd64",
+		SandboxCfg:  sbCfg,
+		RunID:       "run-20261221-abc",
+		NodeID:      "step-1",
+	}
+	spec := plan.OracleSpec{
+		Kind:    plan.OracleCmd,
+		Command: "go test ./...",
+		EnvVars: []string{"ORACLE_ALLOWED_FLAG"},
+	}
+
+	out, err := oe.EvaluateWithContext(ctx, execCtx, workDir, "tree-iso-1", spec, false)
+	if err != nil || !out.Passed {
+		t.Fatalf("expected isolated oracle pass, got out=%+v err=%v", out, err)
+	}
+	if len(hostRunner.Requests()) != 0 {
+		t.Fatalf("host runner must not run for isolated oracle, got %d calls", len(hostRunner.Requests()))
+	}
+
+	reqs := containerRunner.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("expected 1 container run, got %d", len(reqs))
+	}
+	req := reqs[0]
+	if !reflect.DeepEqual(req.Command, []string{"sh", "-c", "go test ./..."}) {
+		t.Fatalf("unexpected oracle command: %v", req.Command)
+	}
+	if req.Timeout != 90*time.Second {
+		t.Fatalf("expected timeout 90s from SandboxCfg, got %v", req.Timeout)
+	}
+	if req.Sandbox == nil {
+		t.Fatal("expected non-nil SandboxSpec for isolated oracle")
+	}
+	sb := req.Sandbox
+	if sb.Image != digest {
+		t.Fatalf("expected pinned digest %q, got %q", digest, sb.Image)
+	}
+	if sb.WorkDir != "/workspace" {
+		t.Fatalf("expected WorkDir /workspace, got %q", sb.WorkDir)
+	}
+	if !sb.EphemeralHome {
+		t.Fatal("expected EphemeralHome=true on oracle container")
+	}
+	if sb.NetworkMode != "none" {
+		t.Fatalf("expected NetworkMode=none by default, got %q", sb.NetworkMode)
+	}
+	wantMounts := []SandboxMount{{HostPath: workDir, ContainerPath: "/workspace", ReadOnly: false}}
+	if !reflect.DeepEqual(sb.Mounts, wantMounts) {
+		t.Fatalf("unexpected mounts (must ONLY mount workDir->/workspace, never harness profile): got %+v want %+v", sb.Mounts, wantMounts)
+	}
+	if sb.MemoryLimit != "2g" || sb.CPULimit != "1.5" || sb.PIDsLimit != 256 || sb.TmpfsSize != "256m" || sb.SELinuxRelabel != "none" {
+		t.Fatalf("resource limits not propagated from SandboxCfg: %+v", sb)
+	}
+	if sb.ContainerName == "" {
+		t.Fatal("expected unique ContainerName on oracle SandboxSpec")
+	}
+	if sb.Labels["cart.managed"] != "true" || sb.Labels["cart.role"] != "oracle" || sb.Labels["cart.run_id"] != "run-20261221-abc" || sb.Labels["cart.node_id"] != "step-1" {
+		t.Fatalf("unexpected oracle labels: %+v", sb.Labels)
+	}
+
+	envJoined := strings.Join(req.Env, "\n")
+	for _, want := range []string{
+		"HOME=/home/cart",
+		"TMPDIR=/tmp",
+		"XDG_CACHE_HOME=/tmp/.cart-cache",
+		"GOCACHE=/tmp/go-build",
+		"ORACLE_ALLOWED_FLAG=yes-123",
+	} {
+		if !slices.Contains(req.Env, want) {
+			t.Fatalf("expected %q in container env, got:\n%s", want, envJoined)
+		}
+	}
+	if strings.Contains(envJoined, "secret-token") {
+		t.Fatalf("daemon secret leaked into isolated oracle env:\n%s", envJoined)
+	}
+
+	// Verify BuildRunArgs produces --network=none, ephemeral /home/cart tmpfs, and no profile bind mount.
+	oci := NewCLIOciClient()
+	rt := OCIRuntimeInfo{Kind: "podman", Binary: "/usr/bin/podman", Version: "5.2.0", Available: true, Rootless: true}
+	args, err := oci.BuildRunArgs(rt, req)
+	if err != nil {
+		t.Fatalf("BuildRunArgs rejected oracle ProcessRequest: %v", err)
+	}
+	if !slices.Contains(args, "--network=none") {
+		t.Fatalf("expected --network=none in OCI args: %v", args)
+	}
+	if !slices.Contains(args, "/home/cart:rw,nosuid,nodev,size=128m") {
+		t.Fatalf("expected ephemeral /home/cart tmpfs in OCI args: %v", args)
+	}
+	for _, a := range args {
+		if strings.Contains(a, "dst=/home/cart") || strings.Contains(a, "profiles/") {
+			t.Fatalf("oracle container must never mount harness profile at /home/cart: %v", args)
+		}
+	}
+}
+
+func TestOracleIsolatedNetworkOptInAndAllOfPerChildNetwork(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	containerRunner := &recordingRunner{}
+	oe := NewOracleExecutor(NewLocalSubprocessRunner(), st)
+	digest := "sha256:" + strings.Repeat("c", 64)
+	execCtx := OracleExecContext{
+		Mode:        plan.ModeIsolated,
+		Runner:      containerRunner,
+		ImageDigest: digest,
+		Platform:    "linux/amd64",
+		SandboxCfg:  config.DefaultSandboxConfig(),
+		RunID:       "run-net",
+		NodeID:      "node-net",
+	}
+
+	spec := plan.OracleSpec{
+		Kind: plan.OracleAllOf,
+		Children: []plan.OracleSpec{
+			{Kind: plan.OracleCmd, Command: "echo offline", Network: false},
+			{Kind: plan.OracleCmd, Command: "echo online", Network: true},
+		},
+	}
+
+	out, err := oe.EvaluateWithContext(ctx, execCtx, t.TempDir(), "tree-net", spec, false)
+	if err != nil || !out.Passed {
+		t.Fatalf("expected all_of isolated oracle pass, got out=%+v err=%v", out, err)
+	}
+
+	reqs := containerRunner.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 child oracle container executions, got %d", len(reqs))
+	}
+	if reqs[0].Sandbox.NetworkMode != "none" {
+		t.Fatalf("first child without network=True must use NetworkMode=none, got %q", reqs[0].Sandbox.NetworkMode)
+	}
+	if reqs[1].Sandbox.NetworkMode != "default" {
+		t.Fatalf("second child with network=True must use NetworkMode=default, got %q", reqs[1].Sandbox.NetworkMode)
+	}
+	if reqs[0].Sandbox.ContainerName == reqs[1].Sandbox.ContainerName {
+		t.Fatalf("each leaf OracleCmd must get a unique container name, got duplicate %q", reqs[0].Sandbox.ContainerName)
+	}
+
+	// Verify OCI BuildRunArgs omits --network=none when NetworkMode=="default".
+	oci := NewCLIOciClient()
+	rt := OCIRuntimeInfo{Kind: "docker", Binary: "/usr/bin/docker", Version: "27.0.0", Available: true}
+	netArgs, err := oci.BuildRunArgs(rt, reqs[1])
+	if err != nil {
+		t.Fatalf("BuildRunArgs failed for network=True oracle: %v", err)
+	}
+	if slices.Contains(netArgs, "--network=none") {
+		t.Fatalf("network=True oracle must not pass --network=none: %v", netArgs)
+	}
+}
+
+func TestOracleRejectsHermeticWithNetwork(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	containerRunner := &recordingRunner{}
+	hostRunner := &recordingRunner{}
+	oe := NewOracleExecutor(hostRunner, st)
+
+	spec := plan.OracleSpec{
+		Kind:     plan.OracleCmd,
+		Command:  "curl -sf https://example.com",
+		Hermetic: true,
+		Network:  true,
+	}
+
+	t.Run("isolated mode", func(t *testing.T) {
+		_, err := oe.EvaluateWithContext(ctx, OracleExecContext{
+			Mode:        plan.ModeIsolated,
+			Runner:      containerRunner,
+			ImageDigest: "sha256:" + strings.Repeat("d", 64),
+			Platform:    "linux/amd64",
+		}, t.TempDir(), "tree-hn", spec, false)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "hermetic") || !strings.Contains(strings.ToLower(err.Error()), "network") {
+			t.Fatalf("expected defensive hermetic+network rejection error, got %v", err)
+		}
+		if len(containerRunner.Requests()) != 0 {
+			t.Fatalf("runner must not be called for rejected hermetic+network oracle, got %d calls", len(containerRunner.Requests()))
+		}
+	})
+
+	t.Run("unisolated mode", func(t *testing.T) {
+		_, err := oe.Evaluate(ctx, t.TempDir(), "tree-hn", spec, false)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "hermetic") || !strings.Contains(strings.ToLower(err.Error()), "network") {
+			t.Fatalf("expected defensive hermetic+network rejection error in unisolated mode, got %v", err)
+		}
+		if len(hostRunner.Requests()) != 0 {
+			t.Fatalf("host runner must not be called for rejected hermetic+network oracle, got %d calls", len(hostRunner.Requests()))
+		}
+	})
+}
+
+func TestOracleHermeticInvalidatesOnImageDigestAndPlatformChange(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	containerRunner := &recordingRunner{}
+	oe := NewOracleExecutor(NewLocalSubprocessRunner(), st)
+	workDir := t.TempDir()
+
+	spec := plan.OracleSpec{
+		Kind:     plan.OracleCmd,
+		Command:  "go test ./...",
+		Hermetic: true,
+	}
+
+	digestA := "sha256:" + strings.Repeat("1", 64)
+	digestB := "sha256:" + strings.Repeat("2", 64)
+
+	execCtxA := OracleExecContext{
+		Mode:        plan.ModeIsolated,
+		Runner:      containerRunner,
+		ImageDigest: digestA,
+		Platform:    "linux/amd64",
+		SandboxCfg:  config.DefaultSandboxConfig(),
+	}
+
+	o1, err := oe.EvaluateWithContext(ctx, execCtxA, workDir, "tree-digest", spec, false)
+	if err != nil || !o1.Passed || o1.CacheHit {
+		t.Fatalf("first isolated hermetic run should miss cache: out=%+v err=%v", o1, err)
+	}
+	o2, err := oe.EvaluateWithContext(ctx, execCtxA, workDir, "tree-digest", spec, false)
+	if err != nil || !o2.Passed || !o2.CacheHit {
+		t.Fatalf("second identical isolated hermetic run should hit cache: out=%+v err=%v", o2, err)
+	}
+	if o1.EffectKey != o2.EffectKey {
+		t.Fatalf("expected matching effect keys, got %q vs %q", o1.EffectKey, o2.EffectKey)
+	}
+
+	// Changing ImageDigest must invalidate cache.
+	execCtxB := execCtxA
+	execCtxB.ImageDigest = digestB
+	o3, err := oe.EvaluateWithContext(ctx, execCtxB, workDir, "tree-digest", spec, false)
+	if err != nil || !o3.Passed || o3.CacheHit {
+		t.Fatalf("image digest change must invalidate hermetic cache: out=%+v err=%v", o3, err)
+	}
+	if o3.EffectKey == o1.EffectKey {
+		t.Fatalf("effect key must differ across image digests: %q", o3.EffectKey)
+	}
+
+	// Changing Platform must invalidate cache.
+	execCtxArm := execCtxB
+	execCtxArm.Platform = "linux/arm64"
+	o4, err := oe.EvaluateWithContext(ctx, execCtxArm, workDir, "tree-digest", spec, false)
+	if err != nil || !o4.Passed || o4.CacheHit {
+		t.Fatalf("platform change must invalidate hermetic cache: out=%+v err=%v", o4, err)
+	}
+	if o4.EffectKey == o3.EffectKey {
+		t.Fatalf("effect key must differ across platforms: %q", o4.EffectKey)
+	}
+
+	// Unisolated mode must have a distinct key from isolated mode even for identical tree/command.
+	hostRunner := &recordingRunner{}
+	o5, err := oe.EvaluateWithContext(ctx, OracleExecContext{
+		Mode:     plan.ModeUnisolated,
+		Runner:   hostRunner,
+		Platform: "linux/amd64",
+	}, workDir, "tree-digest", spec, false)
+	if err != nil || !o5.Passed || o5.CacheHit {
+		t.Fatalf("unisolated mode must not collide with isolated cache entry: out=%+v err=%v", o5, err)
+	}
+	if o5.EffectKey == o1.EffectKey || o5.EffectKey == o3.EffectKey {
+		t.Fatalf("unisolated effect key collided with isolated key: %q", o5.EffectKey)
+	}
+
+	if got := len(containerRunner.Requests()); got != 3 {
+		t.Fatalf("expected 3 container executions (digestA miss, digestB miss, arm64 miss), got %d", got)
+	}
+}
+
+func TestOracleIsolatedToolchainProbesRunInNetworkNoneContainers(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	hostRunner := &recordingRunner{
+		runFn: func(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
+			t.Errorf("host runner must NEVER be invoked for isolated toolchain probes or oracle: %+v", req)
+			return nil, errors.New("host runner called unexpectedly")
+		},
+	}
+
+	probeVersion := "go1.27.0"
+	containerRunner := &recordingRunner{
+		runFn: func(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
+			if len(req.Command) == 3 && req.Command[0] == "sh" && req.Command[1] == "-c" {
+				switch req.Command[2] {
+				case "a-probe --version":
+					return &ProcessResult{ExitCode: 0, Output: []byte(probeVersion + "\n")}, nil
+				case "z-probe --version":
+					return &ProcessResult{ExitCode: 0, Output: []byte("node v22.0.0\n")}, nil
+				case "go test ./...":
+					return &ProcessResult{ExitCode: 0, Output: []byte("PASS\n")}, nil
+				}
+			}
+			return &ProcessResult{ExitCode: 0, Output: []byte("ok\n")}, nil
+		},
+	}
+
+	oe := NewOracleExecutor(hostRunner, st)
+	digest := "sha256:" + strings.Repeat("e", 64)
+	execCtx := OracleExecContext{
+		Mode:        plan.ModeIsolated,
+		Runner:      containerRunner,
+		ImageDigest: digest,
+		Platform:    "linux/amd64",
+		SandboxCfg:  config.DefaultSandboxConfig(),
+		RunID:       "run-probe",
+		NodeID:      "node-probe",
+	}
+
+	spec := plan.OracleSpec{
+		Kind:      plan.OracleCmd,
+		Command:   "go test ./...",
+		Hermetic:  true,
+		Toolchain: []string{"z-probe --version", "a-probe --version"},
+	}
+
+	workDir := t.TempDir()
+	o1, err := oe.EvaluateWithContext(ctx, execCtx, workDir, "tree-probe", spec, false)
+	if err != nil || !o1.Passed || o1.CacheHit {
+		t.Fatalf("first isolated hermetic run with probes failed: out=%+v err=%v", o1, err)
+	}
+
+	reqs := containerRunner.Requests()
+	if len(reqs) != 3 {
+		t.Fatalf("expected 2 sorted probe containers + 1 oracle container, got %d requests", len(reqs))
+	}
+	// Verify probes ran in sorted order inside --network=none containers of execCtx.ImageDigest with 10s timeout.
+	if !reflect.DeepEqual(reqs[0].Command, []string{"sh", "-c", "a-probe --version"}) {
+		t.Fatalf("expected first probe to be sorted 'a-probe --version', got %v", reqs[0].Command)
+	}
+	if !reflect.DeepEqual(reqs[1].Command, []string{"sh", "-c", "z-probe --version"}) {
+		t.Fatalf("expected second probe to be sorted 'z-probe --version', got %v", reqs[1].Command)
+	}
+	for i, probeReq := range reqs[:2] {
+		if probeReq.Timeout != 10*time.Second {
+			t.Fatalf("probe %d expected 10s timeout, got %v", i, probeReq.Timeout)
+		}
+		if probeReq.Sandbox == nil {
+			t.Fatalf("probe %d must run inside container SandboxSpec", i)
+		}
+		if probeReq.Sandbox.Image != digest {
+			t.Fatalf("probe %d expected digest %q, got %q", i, digest, probeReq.Sandbox.Image)
+		}
+		if probeReq.Sandbox.NetworkMode != "none" {
+			t.Fatalf("probe %d must use --network=none, got %q", i, probeReq.Sandbox.NetworkMode)
+		}
+		if !probeReq.Sandbox.EphemeralHome {
+			t.Fatalf("probe %d must set EphemeralHome=true", i)
+		}
+		for _, m := range probeReq.Sandbox.Mounts {
+			if filepath.Clean(m.ContainerPath) == "/home/cart" {
+				t.Fatalf("probe %d must never mount harness profile at /home/cart", i)
+			}
+		}
+	}
+
+	// Same probe outputs -> cache hit (probes run to compute key, oracle command itself is NOT re-executed).
+	o2, err := oe.EvaluateWithContext(ctx, execCtx, workDir, "tree-probe", spec, false)
+	if err != nil || !o2.Passed || !o2.CacheHit {
+		t.Fatalf("second run with identical container probe output should hit cache: out=%+v err=%v", o2, err)
+	}
+	if len(containerRunner.Requests()) != 5 {
+		t.Fatalf("expected only 2 probe runs on cache hit (total 5), got %d", len(containerRunner.Requests()))
+	}
+
+	// Changed container probe output -> cache miss and oracle re-executes.
+	probeVersion = "go1.27.1"
+	o3, err := oe.EvaluateWithContext(ctx, execCtx, workDir, "tree-probe", spec, false)
+	if err != nil || !o3.Passed || o3.CacheHit {
+		t.Fatalf("changed container probe output must invalidate cache: out=%+v err=%v", o3, err)
+	}
+	if len(containerRunner.Requests()) != 8 {
+		t.Fatalf("expected 2 probes + 1 oracle re-run on probe change (total 8), got %d", len(containerRunner.Requests()))
+	}
+
+	// Probe runner error must attribute the exact failing probe command.
+	errRunner := &recordingRunner{
+		runFn: func(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
+			return nil, errors.New("container start failed")
+		},
+	}
+	errCtx := execCtx
+	errCtx.Runner = errRunner
+	_, err = oe.EvaluateWithContext(ctx, errCtx, workDir, "tree-probe", spec, false)
+	if err == nil || !strings.Contains(err.Error(), `toolchain probe "a-probe --version"`) {
+		t.Fatalf("expected per-probe error attribution, got %v", err)
+	}
+}
+
+func TestOracleIsolatedExit137AnnotatesOOMInFailureSummary(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	containerRunner := &recordingRunner{
+		runFn: func(ctx context.Context, req ProcessRequest) (*ProcessResult, error) {
+			return &ProcessResult{ExitCode: 137, Output: []byte("Killed\n")}, nil
+		},
+	}
+	oe := NewOracleExecutor(NewLocalSubprocessRunner(), st)
+	execCtx := OracleExecContext{
+		Mode:        plan.ModeIsolated,
+		Runner:      containerRunner,
+		ImageDigest: "sha256:" + strings.Repeat("f", 64),
+		Platform:    "linux/amd64",
+		SandboxCfg:  config.DefaultSandboxConfig(),
+	}
+
+	out, err := oe.EvaluateWithContext(ctx, execCtx, t.TempDir(), "tree-oom", plan.OracleSpec{
+		Kind:    plan.OracleCmd,
+		Command: "go test -race ./...",
+	}, false)
+	if err != nil {
+		t.Fatalf("unexpected Go error on exit 137 oracle failure: %v", err)
+	}
+	if out.Passed || out.ExitCode != 137 {
+		t.Fatalf("expected failed exit 137 outcome, got %+v", out)
+	}
+	if !strings.Contains(out.Summary, ContainerOOMMessage) {
+		t.Fatalf("expected exit 137 OOM annotation in summary, got:\n%s", out.Summary)
 	}
 }

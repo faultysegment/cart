@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -12,9 +13,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/faultysegment/cart/cartd/internal/config"
 	"github.com/faultysegment/cart/cartd/internal/plan"
 	"github.com/faultysegment/cart/cartd/internal/store"
 )
+
+// OracleExecContext binds execution mode and resolved OCI image metadata for Oracle evaluation.
+type OracleExecContext struct {
+	Mode        plan.ExecutionMode // ModeIsolated or ModeUnisolated
+	Runner      Runner             // ContainerRunner (isolated) or LocalSubprocessRunner (unisolated)
+	ImageDigest string             // Pinned immutable sha256:... digest when ModeIsolated
+	Platform    string             // Container image os/arch (e.g. "linux/amd64") when ModeIsolated; runtime.GOOS/GOARCH when ModeUnisolated
+	SandboxCfg  config.SandboxConfig
+	RunID       string
+	NodeID      string
+}
 
 // OracleOutcome records the verification result of an external Oracle check.
 type OracleOutcome struct {
@@ -46,9 +59,9 @@ func NewOracleExecutor(r Runner, s *store.Store) *OracleExecutor {
 	}
 }
 
-// Evaluate executes spec in workDir. Bare cmd() specs are non-hermetic by default and
-// NEVER read from or write to CART_EFFECT_CACHE; hermetic() specs memoize using
-// sha256(cmd + snapshotTreeSHA + os/arch + declared env_vars + toolchain probes).
+// Evaluate executes spec in workDir using unisolated host execution. Bare cmd() specs are
+// non-hermetic by default and NEVER read from or write to CART_EFFECT_CACHE; hermetic() specs
+// memoize using sha256(mode + image_digest + cmd + snapshotTreeSHA + platform + declared env_vars + toolchain probes).
 func (o *OracleExecutor) Evaluate(
 	ctx context.Context,
 	workDir string,
@@ -56,12 +69,33 @@ func (o *OracleExecutor) Evaluate(
 	spec plan.OracleSpec,
 	revalidate bool,
 ) (*OracleOutcome, error) {
+	return o.EvaluateWithContext(ctx, OracleExecContext{
+		Mode:     plan.ModeUnisolated,
+		Runner:   o.runner,
+		Platform: runtime.GOOS + "/" + runtime.GOARCH,
+	}, workDir, snapshotTreeSHA, spec, revalidate)
+}
+
+// EvaluateWithContext executes spec in workDir according to execCtx (either inside fresh OCI
+// containers in ModeIsolated or directly on the host in ModeUnisolated).
+func (o *OracleExecutor) EvaluateWithContext(
+	ctx context.Context,
+	execCtx OracleExecContext,
+	workDir string,
+	snapshotTreeSHA string,
+	spec plan.OracleSpec,
+	revalidate bool,
+) (*OracleOutcome, error) {
 	switch spec.Kind {
 	case plan.OracleAllOf:
+		normCtx, err := o.normalizeExecContext(execCtx)
+		if err != nil {
+			return nil, err
+		}
 		var combinedOut strings.Builder
 		allCacheHit := len(spec.Children) > 0
 		for _, child := range spec.Children {
-			res, err := o.Evaluate(ctx, workDir, snapshotTreeSHA, child, revalidate)
+			res, err := o.EvaluateWithContext(ctx, normCtx, workDir, snapshotTreeSHA, child, revalidate)
 			if err != nil {
 				return nil, err
 			}
@@ -90,23 +124,133 @@ func (o *OracleExecutor) Evaluate(
 		}, nil
 
 	case plan.OracleCmd:
-		return o.evalCmd(ctx, workDir, snapshotTreeSHA, spec, revalidate)
+		return o.evalCmd(ctx, execCtx, workDir, snapshotTreeSHA, spec, revalidate)
 
 	default:
 		return nil, fmt.Errorf("unsupported oracle kind %q", spec.Kind)
 	}
 }
 
+func (o *OracleExecutor) normalizeExecContext(execCtx OracleExecContext) (OracleExecContext, error) {
+	mode := execCtx.Mode
+	if mode == "" {
+		mode = plan.ModeUnisolated
+	}
+	norm := execCtx
+	norm.Mode = mode
+
+	switch mode {
+	case plan.ModeIsolated:
+		if norm.Runner == nil {
+			return OracleExecContext{}, errors.New("isolated oracle requires non-nil Runner")
+		}
+		norm.ImageDigest = strings.TrimSpace(norm.ImageDigest)
+		if norm.ImageDigest == "" {
+			return OracleExecContext{}, errors.New("isolated oracle requires non-empty ImageDigest")
+		}
+		norm.Platform = strings.TrimSpace(norm.Platform)
+		return norm, nil
+
+	case plan.ModeUnisolated:
+		if norm.Runner == nil {
+			norm.Runner = o.runner
+		}
+		if norm.Runner == nil {
+			return OracleExecContext{}, errors.New("unisolated oracle requires non-nil Runner")
+		}
+		norm.ImageDigest = ""
+		norm.Platform = strings.TrimSpace(norm.Platform)
+		if norm.Platform == "" {
+			norm.Platform = runtime.GOOS + "/" + runtime.GOARCH
+		}
+		return norm, nil
+
+	default:
+		return OracleExecContext{}, fmt.Errorf("unsupported oracle execution mode %q", mode)
+	}
+}
+
+func buildOracleSandboxSpec(execCtx OracleExecContext, workDir string, readOnlyWorkDir bool, networkMode string, role string) *SandboxSpec {
+	def := config.DefaultSandboxConfig()
+	memLimit := strings.TrimSpace(execCtx.SandboxCfg.MemoryLimit)
+	if memLimit == "" {
+		memLimit = def.MemoryLimit
+	}
+	cpuLimit := strings.TrimSpace(execCtx.SandboxCfg.CPULimit)
+	if cpuLimit == "" {
+		cpuLimit = def.CPULimit
+	}
+	pidsLimit := execCtx.SandboxCfg.PIDsLimit
+	if pidsLimit <= 0 {
+		pidsLimit = def.PIDsLimit
+	}
+	tmpfsSize := strings.TrimSpace(execCtx.SandboxCfg.TmpfsSize)
+	if tmpfsSize == "" {
+		tmpfsSize = def.TmpfsSize
+	}
+	selinuxRelabel := strings.TrimSpace(execCtx.SandboxCfg.SELinuxRelabel)
+	if selinuxRelabel == "" {
+		selinuxRelabel = def.SELinuxRelabel
+	}
+
+	var mounts []SandboxMount
+	if strings.TrimSpace(workDir) != "" {
+		mounts = []SandboxMount{
+			{
+				HostPath:      workDir,
+				ContainerPath: defaultSandboxWorkDir,
+				ReadOnly:      readOnlyWorkDir,
+			},
+		}
+	}
+
+	labels := map[string]string{
+		"cart.managed": "true",
+		"cart.role":    role,
+	}
+	if strings.TrimSpace(execCtx.RunID) != "" {
+		labels["cart.run_id"] = execCtx.RunID
+	}
+	if strings.TrimSpace(execCtx.NodeID) != "" {
+		labels["cart.node_id"] = execCtx.NodeID
+	}
+
+	return &SandboxSpec{
+		Image:          execCtx.ImageDigest,
+		WorkDir:        defaultSandboxWorkDir,
+		Mounts:         mounts,
+		EphemeralHome:  true,
+		NetworkMode:    networkMode,
+		MemoryLimit:    memLimit,
+		CPULimit:       cpuLimit,
+		PIDsLimit:      pidsLimit,
+		TmpfsSize:      tmpfsSize,
+		SELinuxRelabel: selinuxRelabel,
+		ContainerName:  GenerateContainerName(role, execCtx.RunID, execCtx.NodeID, 0),
+		Labels:         labels,
+	}
+}
+
 func (o *OracleExecutor) evalCmd(
 	ctx context.Context,
+	execCtx OracleExecContext,
 	workDir string,
 	snapshotTreeSHA string,
 	spec plan.OracleSpec,
 	revalidate bool,
 ) (*OracleOutcome, error) {
+	if spec.Hermetic && spec.Network {
+		return nil, fmt.Errorf("hermetic oracle %q cannot enable network access", spec.Command)
+	}
+
+	normCtx, err := o.normalizeExecContext(execCtx)
+	if err != nil {
+		return nil, err
+	}
+
 	var effectKey string
 	if spec.Hermetic {
-		key, err := o.computeEffectKey(ctx, workDir, snapshotTreeSHA, spec)
+		key, err := o.computeEffectKey(ctx, normCtx, workDir, snapshotTreeSHA, spec)
 		if err != nil {
 			return nil, fmt.Errorf("compute hermetic effect key: %w", err)
 		}
@@ -122,17 +266,40 @@ func (o *OracleExecutor) evalCmd(
 		}
 	}
 
-	res, err := o.runner.Run(ctx, ProcessRequest{
-		Command: []string{"sh", "-c", spec.Command},
-		Dir:     workDir,
-		Env:     BuildScrubbedEnv(spec.EnvVars),
-		Timeout: o.timeout,
-	})
+	var req ProcessRequest
+	if normCtx.Mode == plan.ModeIsolated {
+		networkMode := "none"
+		if spec.Network {
+			networkMode = "default"
+		}
+		timeout := o.timeout
+		if normCtx.SandboxCfg.OracleTimeoutSec > 0 {
+			timeout = time.Duration(normCtx.SandboxCfg.OracleTimeoutSec) * time.Second
+		}
+		req = ProcessRequest{
+			Command: []string{"sh", "-c", spec.Command},
+			Env:     BuildContainerEnv(spec.EnvVars, true),
+			Timeout: timeout,
+			Sandbox: buildOracleSandboxSpec(normCtx, workDir, false, networkMode, "oracle"),
+		}
+	} else {
+		req = ProcessRequest{
+			Command: []string{"sh", "-c", spec.Command},
+			Dir:     workDir,
+			Env:     BuildScrubbedEnv(spec.EnvVars),
+			Timeout: o.timeout,
+		}
+	}
+
+	res, err := normCtx.Runner.Run(ctx, req)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("run oracle %q: %w", spec.Command, err)
+	}
+	if res == nil {
+		return nil, fmt.Errorf("run oracle %q: empty process result", spec.Command)
 	}
 	passed := res.ExitCode == 0
 
@@ -155,7 +322,11 @@ func (o *OracleExecutor) evalCmd(
 		Hermetic:   spec.Hermetic,
 	}
 	if !passed {
-		outcome.Summary = FormatOracleFailure(spec.Command, res.ExitCode, res.Output, "", o.summaryMaxByte)
+		if normCtx.Mode == plan.ModeIsolated {
+			outcome.Summary = FormatContainerFailure(spec.Command, res.ExitCode, false, res.Output, "", o.summaryMaxByte)
+		} else {
+			outcome.Summary = FormatOracleFailure(spec.Command, res.ExitCode, res.Output, "", o.summaryMaxByte)
+		}
 	}
 
 	// Only write to CART_EFFECT_CACHE when explicitly opted into hermetic() and not canceled/errored.
@@ -167,25 +338,58 @@ func (o *OracleExecutor) evalCmd(
 	return outcome, nil
 }
 
-func (o *OracleExecutor) computeEffectKey(ctx context.Context, workDir, snapshotTreeSHA string, spec plan.OracleSpec) (string, error) {
+func envSliceToMap(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, entry := range env {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			m[entry[:idx]] = entry[idx+1:]
+		}
+	}
+	return m
+}
+
+func (o *OracleExecutor) computeEffectKey(
+	ctx context.Context,
+	execCtx OracleExecContext,
+	workDir string,
+	snapshotTreeSHA string,
+	spec plan.OracleSpec,
+) (string, error) {
 	type keyInput struct {
-		Command         string            `json:"command"`
-		SnapshotTreeSHA string            `json:"snapshot_tree_sha"`
-		Platform        string            `json:"platform"`
-		Env             map[string]string `json:"env,omitempty"`
-		Toolchain       map[string]string `json:"toolchain,omitempty"`
+		Mode            plan.ExecutionMode `json:"mode"`
+		ImageDigest     string             `json:"image_digest,omitempty"`
+		Command         string             `json:"command"`
+		SnapshotTreeSHA string             `json:"snapshot_tree_sha"`
+		Platform        string             `json:"platform"`
+		Env             map[string]string  `json:"env,omitempty"`
+		Toolchain       map[string]string  `json:"toolchain,omitempty"`
 	}
 	ki := keyInput{
+		Mode:            execCtx.Mode,
+		ImageDigest:     execCtx.ImageDigest,
 		Command:         spec.Command,
 		SnapshotTreeSHA: snapshotTreeSHA,
-		Platform:        runtime.GOOS + "/" + runtime.GOARCH,
+		Platform:        execCtx.Platform,
 	}
+
+	var containerEnv []string
+	if execCtx.Mode == plan.ModeIsolated {
+		containerEnv = BuildContainerEnv(spec.EnvVars, true)
+	}
+
 	if len(spec.EnvVars) > 0 {
 		ki.Env = make(map[string]string, len(spec.EnvVars))
 		vars := append([]string(nil), spec.EnvVars...)
 		sort.Strings(vars)
-		for _, k := range vars {
-			ki.Env[k] = os.Getenv(k)
+		if execCtx.Mode == plan.ModeIsolated {
+			envMap := envSliceToMap(containerEnv)
+			for _, k := range vars {
+				ki.Env[k] = envMap[k]
+			}
+		} else {
+			for _, k := range vars {
+				ki.Env[k] = os.Getenv(k)
+			}
 		}
 	}
 	if len(spec.Toolchain) > 0 {
@@ -193,14 +397,31 @@ func (o *OracleExecutor) computeEffectKey(ctx context.Context, workDir, snapshot
 		probes := append([]string(nil), spec.Toolchain...)
 		sort.Strings(probes)
 		for _, probe := range probes {
-			res, err := o.runner.Run(ctx, ProcessRequest{
-				Command: []string{"sh", "-c", probe},
-				Dir:     workDir,
-				Env:     BuildScrubbedEnv(spec.EnvVars),
-				Timeout: 10 * time.Second,
-			})
+			var probeReq ProcessRequest
+			if execCtx.Mode == plan.ModeIsolated {
+				probeReq = ProcessRequest{
+					Command: []string{"sh", "-c", probe},
+					Env:     containerEnv,
+					Timeout: 10 * time.Second,
+					Sandbox: buildOracleSandboxSpec(execCtx, workDir, true, "none", "oracle-probe"),
+				}
+			} else {
+				probeReq = ProcessRequest{
+					Command: []string{"sh", "-c", probe},
+					Dir:     workDir,
+					Env:     BuildScrubbedEnv(spec.EnvVars),
+					Timeout: 10 * time.Second,
+				}
+			}
+			res, err := execCtx.Runner.Run(ctx, probeReq)
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			if err != nil {
 				return "", fmt.Errorf("toolchain probe %q: %w", probe, err)
+			}
+			if res == nil {
+				return "", fmt.Errorf("toolchain probe %q: empty process result", probe)
 			}
 			ki.Toolchain[probe] = strings.TrimSpace(string(res.Output))
 		}
