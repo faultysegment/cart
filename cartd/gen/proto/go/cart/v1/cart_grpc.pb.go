@@ -36,6 +36,7 @@ const (
 	CartService_GetADR_FullMethodName             = "/cart.v1.CartService/GetADR"
 	CartService_TransitionADR_FullMethodName      = "/cart.v1.CartService/TransitionADR"
 	CartService_ValidateADRs_FullMethodName       = "/cart.v1.CartService/ValidateADRs"
+	CartService_SynthesizePlan_FullMethodName     = "/cart.v1.CartService/SynthesizePlan"
 )
 
 // CartServiceClient is the client API for CartService service.
@@ -59,6 +60,7 @@ type CartServiceClient interface {
 	GetADR(ctx context.Context, in *GetADRRequest, opts ...grpc.CallOption) (*GetADRResponse, error)
 	TransitionADR(ctx context.Context, in *TransitionADRRequest, opts ...grpc.CallOption) (*TransitionADRResponse, error)
 	ValidateADRs(ctx context.Context, in *ValidateADRsRequest, opts ...grpc.CallOption) (*ValidateADRsResponse, error)
+	SynthesizePlan(ctx context.Context, in *SynthesizePlanRequest, opts ...grpc.CallOption) (*SynthesizePlanResponse, error)
 }
 
 type cartServiceClient struct {
@@ -251,6 +253,16 @@ func (c *cartServiceClient) ValidateADRs(ctx context.Context, in *ValidateADRsRe
 	return out, nil
 }
 
+func (c *cartServiceClient) SynthesizePlan(ctx context.Context, in *SynthesizePlanRequest, opts ...grpc.CallOption) (*SynthesizePlanResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SynthesizePlanResponse)
+	err := c.cc.Invoke(ctx, CartService_SynthesizePlan_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CartServiceServer is the server API for CartService service.
 // All implementations must embed UnimplementedCartServiceServer
 // for forward compatibility.
@@ -272,6 +284,7 @@ type CartServiceServer interface {
 	GetADR(context.Context, *GetADRRequest) (*GetADRResponse, error)
 	TransitionADR(context.Context, *TransitionADRRequest) (*TransitionADRResponse, error)
 	ValidateADRs(context.Context, *ValidateADRsRequest) (*ValidateADRsResponse, error)
+	SynthesizePlan(context.Context, *SynthesizePlanRequest) (*SynthesizePlanResponse, error)
 	mustEmbedUnimplementedCartServiceServer()
 }
 
@@ -332,6 +345,9 @@ func (UnimplementedCartServiceServer) TransitionADR(context.Context, *Transition
 }
 func (UnimplementedCartServiceServer) ValidateADRs(context.Context, *ValidateADRsRequest) (*ValidateADRsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ValidateADRs not implemented")
+}
+func (UnimplementedCartServiceServer) SynthesizePlan(context.Context, *SynthesizePlanRequest) (*SynthesizePlanResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SynthesizePlan not implemented")
 }
 func (UnimplementedCartServiceServer) mustEmbedUnimplementedCartServiceServer() {}
 func (UnimplementedCartServiceServer) testEmbeddedByValue()                     {}
@@ -642,6 +658,24 @@ func _CartService_ValidateADRs_Handler(srv interface{}, ctx context.Context, dec
 	return interceptor(ctx, in, info, handler)
 }
 
+func _CartService_SynthesizePlan_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SynthesizePlanRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CartServiceServer).SynthesizePlan(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: CartService_SynthesizePlan_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CartServiceServer).SynthesizePlan(ctx, req.(*SynthesizePlanRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // CartService_ServiceDesc is the grpc.ServiceDesc for CartService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -708,6 +742,10 @@ var CartService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ValidateADRs",
 			Handler:    _CartService_ValidateADRs_Handler,
+		},
+		{
+			MethodName: "SynthesizePlan",
+			Handler:    _CartService_SynthesizePlan_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

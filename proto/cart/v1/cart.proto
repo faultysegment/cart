@@ -22,6 +22,7 @@ service CartService {
   rpc GetADR(GetADRRequest) returns (GetADRResponse);
   rpc TransitionADR(TransitionADRRequest) returns (TransitionADRResponse);
   rpc ValidateADRs(ValidateADRsRequest) returns (ValidateADRsResponse);
+  rpc SynthesizePlan(SynthesizePlanRequest) returns (SynthesizePlanResponse);
 }
 
 enum NodeKind {
@@ -89,6 +90,23 @@ enum ADRStatus {
   ADR_STATUS_IMPLEMENTED = 3;
 }
 
+enum ExecutionMode {
+  EXECUTION_MODE_UNSPECIFIED = 0;
+  EXECUTION_MODE_ISOLATED = 1;
+  EXECUTION_MODE_UNISOLATED = 2;
+}
+
+enum SandboxIssueKind {
+  SANDBOX_ISSUE_KIND_UNSPECIFIED = 0;
+  SANDBOX_ISSUE_KIND_RUNTIME_UNAVAILABLE = 1;
+  SANDBOX_ISSUE_KIND_IMAGE_MISSING = 2;
+  SANDBOX_ISSUE_KIND_IMAGE_INVALID = 3;
+  SANDBOX_ISSUE_KIND_HARNESS_MISSING_IN_IMAGE = 4;
+  SANDBOX_ISSUE_KIND_HARNESS_UNACKED = 5;
+  SANDBOX_ISSUE_KIND_PROFILE_UNINITIALIZED = 6;
+  SANDBOX_ISSUE_KIND_ROOTLESS_DOCKER_UID_WARNING = 7;
+}
+
 message OracleSpec {
   string kind = 1;
   string command = 2;
@@ -96,6 +114,7 @@ message OracleSpec {
   repeated string env_vars = 4;
   repeated string toolchain = 5;
   repeated OracleSpec children = 6;
+  bool network = 7;
 }
 
 message NodeSpec {
@@ -113,6 +132,8 @@ message NodeSpec {
   OracleSpec oracle = 12;
   int32 retries = 13;
   repeated string adrs = 14;
+  ExecutionMode mode = 15;
+  string image = 16;
 }
 
 message GraphIR {
@@ -158,6 +179,9 @@ message NodeState {
   string last_error = 8;
   string last_log_blob = 9;
   string executor = 10;
+  ExecutionMode mode = 11;
+  string image = 12;
+  string resolved_image_digest = 13;
 }
 
 message RunSummary {
@@ -216,10 +240,16 @@ message HarnessStatus {
   bool risk_acked = 5;
   int32 max_concurrency = 6;
   string detail = 7;
+  bool isolated_installed = 8;
+  bool isolated_ready = 9;
+  string isolated_detail = 10;
+  string profile_dir = 11;
+  bool profile_initialized = 12;
 }
 
 message DoctorResponse {
   repeated HarnessStatus harnesses = 1;
+  SandboxStatus sandbox = 2;
 }
 
 message AckHarnessRiskRequest {
@@ -264,6 +294,9 @@ message StartPTYRequest {
   // Optional target ADR file path for PTY_KIND_ADR_PROPOSE (auto-generated
   // under docs/adr/YYYY-MM-DD-<slug>.md if omitted).
   string adr_path = 12;
+  ExecutionMode mode = 13;
+  string image = 14;
+  repeated uint32 forward_ports = 15;
 }
 
 message StartPTYResponse {
@@ -311,6 +344,8 @@ message PreflightPlanResponse {
   string graph_digest = 1;
   repeated InputIssue missing_inputs = 2;
   repeated InputIssue dirty_inputs = 3;
+  repeated SandboxIssue sandbox_errors = 4;
+  repeated SandboxIssue sandbox_warnings = 5;
 }
 
 message ADRInfo {
@@ -370,4 +405,49 @@ message ValidateADRsResponse {
   bool valid = 1;
   repeated ADRInfo adrs = 2;
   repeated ADRValidationError errors = 3;
+}
+
+message SandboxStatus {
+  string runtime = 1;               // "podman", "docker", or ""
+  string binary = 2;                // Resolved host path to runtime binary
+  string version = 3;               // Runtime version string
+  bool available = 4;               // True when runtime CLI responds cleanly to `info`
+  bool rootless = 5;                // True when running rootless
+  string default_image = 6;         // Configured default sandbox image reference
+  bool default_image_ready = 7;     // True when default_image resolves locally
+  string default_image_digest = 8;  // Resolved immutable sha256:... digest when ready
+  string detail = 9;                // Human-readable summary or remediation message
+  string platform = 10;             // Container image os/arch (e.g. "linux/amd64") when ready
+}
+
+message SandboxIssue {
+  string node_id = 1;               // Empty for graph-wide issues (e.g. missing runtime)
+  SandboxIssueKind kind = 2;
+  string image = 3;                 // Relevant image ref, if any
+  string harness = 4;               // Relevant harness name, if any
+  string detail = 5;                // Actionable remediation message
+}
+
+message SingleTaskSpec {
+  string goal = 1;
+  repeated string inputs = 2;
+  repeated string allow_write = 3;
+  string executor = 4;
+  repeated string oracles = 5;
+  repeated string adrs = 6;
+  int32 retries = 7;
+  ExecutionMode mode = 8;           // UNSPECIFIED defaults to ISOLATED
+  string image = 9;                 // Optional; valid only when mode is ISOLATED
+  bool oracle_network = 10;         // Optional; sets network=True on synthesized cmd(...) oracles
+}
+
+message SynthesizePlanRequest {
+  SingleTaskSpec task = 1;
+}
+
+message SynthesizePlanResponse {
+  string filename = 1;              // Canonical "synthesized-task.star"
+  bytes source = 2;                 // Deterministic canonical Starlark source
+  GraphIR graph = 3;                // Evaluated frozen-ready GraphIR
+  string preview = 4;               // Human-readable GraphIR.Preview()
 }
