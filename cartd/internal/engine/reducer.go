@@ -6,12 +6,17 @@ import "github.com/faultysegment/cart/cartd/internal/plan"
 func NewRunState(runID, repoDir string, graph *plan.GraphIR, rootCommitSHA, rootTreeSHA string) RunState {
 	nodes := make(map[string]NodeRuntimeState, len(graph.Nodes))
 	for id, n := range graph.Nodes {
+		var mode plan.ExecutionMode
+		if n.Kind == plan.KindNode || n.Kind == plan.KindMerge {
+			mode = n.Mode
+		}
 		nodes[id] = NodeRuntimeState{
 			ID:          id,
 			Kind:        n.Kind,
 			Status:      StatusPending,
 			RetriesLeft: n.Retries,
 			Executor:    n.Executor,
+			Mode:        mode,
 		}
 	}
 	return RunState{
@@ -25,12 +30,25 @@ func NewRunState(runID, repoDir string, graph *plan.GraphIR, rootCommitSHA, root
 	}
 }
 
+func cloneStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]string, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
 func cloneRunState(s RunState) RunState {
 	cp := s
 	cp.Nodes = make(map[string]NodeRuntimeState, len(s.Nodes))
 	for k, v := range s.Nodes {
 		cp.Nodes[k] = v
 	}
+	cp.ResolvedImages = cloneStringMap(s.ResolvedImages)
+	cp.ResolvedPlatforms = cloneStringMap(s.ResolvedPlatforms)
 	return cp
 }
 
@@ -47,6 +65,27 @@ func Reduce(state RunState, ev Event) (RunState, []Command) {
 			next.Revalidate = ev.Revalidate
 			if !ev.Timestamp.IsZero() {
 				next.CreatedAt = ev.Timestamp.UTC().Format("2006-01-02T15:04:05Z07:00")
+			}
+		}
+		next.SandboxRuntime = ev.SandboxRuntime
+		next.DefaultImage = ev.DefaultImage
+		next.ResolvedImages = cloneStringMap(ev.ResolvedImages)
+		next.ResolvedPlatforms = cloneStringMap(ev.ResolvedPlatforms)
+		if next.Graph != nil {
+			for id, n := range next.Graph.Nodes {
+				ns, ok := next.Nodes[id]
+				if !ok {
+					continue
+				}
+				if n.Kind == plan.KindNode || n.Kind == plan.KindMerge {
+					ns.Mode = n.Mode
+				} else {
+					ns.Mode = ""
+				}
+				effectiveRef, digest, _ := next.ResolvedImageFor(n)
+				ns.Image = effectiveRef
+				ns.ResolvedImageDigest = digest
+				next.Nodes[id] = ns
 			}
 		}
 		next.Status = RunRunning
