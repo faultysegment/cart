@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"google.golang.org/grpc"
@@ -256,10 +257,16 @@ type fakeCartClient struct {
 
 	evalResp      *cartv1.EvalPlanResponse
 	evalErr       error
+	synthResp     *cartv1.SynthesizePlanResponse
+	synthErr      error
 	preflightResp *cartv1.PreflightPlanResponse
 	preflightErr  error
 	startResp     *cartv1.ApproveAndStartRunResponse
 	startErr      error
+	getRunResp    *cartv1.GetRunResponse
+	getRunErr     error
+	listRunsResp  *cartv1.ListRunsResponse
+	listRunsErr   error
 
 	doctorResp        *cartv1.DoctorResponse
 	doctorErr         error
@@ -275,8 +282,13 @@ type fakeCartClient struct {
 	validateADRsErr   error
 
 	evalReqs          []*cartv1.EvalPlanRequest
+	synthReqs         []*cartv1.SynthesizePlanRequest
 	preflightReqs     []*cartv1.PreflightPlanRequest
+	preflightCtxs     []context.Context
 	startReqs         []*cartv1.ApproveAndStartRunRequest
+	startCtxs         []context.Context
+	getRunReqs        []*cartv1.GetRunRequest
+	listRunsReqs      []*cartv1.ListRunsRequest
 	doctorReqs        []*cartv1.DoctorRequest
 	startPTYReqs      []*cartv1.StartPTYRequest
 	listADRsReqs      []*cartv1.ListADRsRequest
@@ -293,7 +305,16 @@ func (f *fakeCartClient) EvalPlan(_ context.Context, req *cartv1.EvalPlanRequest
 	return f.evalResp, nil
 }
 
-func (f *fakeCartClient) PreflightPlan(_ context.Context, req *cartv1.PreflightPlanRequest, _ ...grpc.CallOption) (*cartv1.PreflightPlanResponse, error) {
+func (f *fakeCartClient) SynthesizePlan(_ context.Context, req *cartv1.SynthesizePlanRequest, _ ...grpc.CallOption) (*cartv1.SynthesizePlanResponse, error) {
+	f.synthReqs = append(f.synthReqs, req)
+	if f.synthErr != nil {
+		return nil, f.synthErr
+	}
+	return f.synthResp, nil
+}
+
+func (f *fakeCartClient) PreflightPlan(ctx context.Context, req *cartv1.PreflightPlanRequest, _ ...grpc.CallOption) (*cartv1.PreflightPlanResponse, error) {
+	f.preflightCtxs = append(f.preflightCtxs, ctx)
 	f.preflightReqs = append(f.preflightReqs, req)
 	if f.preflightErr != nil {
 		return nil, f.preflightErr
@@ -301,12 +322,29 @@ func (f *fakeCartClient) PreflightPlan(_ context.Context, req *cartv1.PreflightP
 	return f.preflightResp, nil
 }
 
-func (f *fakeCartClient) ApproveAndStartRun(_ context.Context, req *cartv1.ApproveAndStartRunRequest, _ ...grpc.CallOption) (*cartv1.ApproveAndStartRunResponse, error) {
+func (f *fakeCartClient) ApproveAndStartRun(ctx context.Context, req *cartv1.ApproveAndStartRunRequest, _ ...grpc.CallOption) (*cartv1.ApproveAndStartRunResponse, error) {
+	f.startCtxs = append(f.startCtxs, ctx)
 	f.startReqs = append(f.startReqs, req)
 	if f.startErr != nil {
 		return nil, f.startErr
 	}
 	return f.startResp, nil
+}
+
+func (f *fakeCartClient) GetRun(_ context.Context, req *cartv1.GetRunRequest, _ ...grpc.CallOption) (*cartv1.GetRunResponse, error) {
+	f.getRunReqs = append(f.getRunReqs, req)
+	if f.getRunErr != nil {
+		return nil, f.getRunErr
+	}
+	return f.getRunResp, nil
+}
+
+func (f *fakeCartClient) ListRuns(_ context.Context, req *cartv1.ListRunsRequest, _ ...grpc.CallOption) (*cartv1.ListRunsResponse, error) {
+	f.listRunsReqs = append(f.listRunsReqs, req)
+	if f.listRunsErr != nil {
+		return nil, f.listRunsErr
+	}
+	return f.listRunsResp, nil
 }
 
 func (f *fakeCartClient) Doctor(_ context.Context, req *cartv1.DoctorRequest, _ ...grpc.CallOption) (*cartv1.DoctorResponse, error) {
@@ -1501,4 +1539,841 @@ func TestPostPlanEvalCheck_SkipsWhenCartRemoteSet(t *testing.T) {
 	if len(client.evalReqs) != 0 {
 		t.Errorf("expected 0 EvalPlan calls when CART_REMOTE is set, got %d", len(client.evalReqs))
 	}
+}
+
+func TestUsageDocumentsTwoModeAndSingleTaskCommands(t *testing.T) {
+	var buf bytes.Buffer
+	writeUsage(&buf)
+	out := buf.String()
+	for _, want := range []string{
+		"cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>",
+		"cart run --goal <text> --executor <harness> --oracle <cmd>...",
+		"--oracle-network",
+		"--mode <isolated|unisolated>",
+		"--image <ref>",
+		"cart login [--isolated|--unisolated] [--image <ref>] [--port <port>...] <harness>",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("usage() missing %q\ngot:\n%s", want, out)
+		}
+	}
+}
+
+func TestRunCmdRun_MutualExclusivityAndValidation(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	planPath, _ := writeTempPlanFile(t)
+
+	const wantMutualExcl = "error: <plan.star> cannot be combined with single-task flags (--goal, --input, --allow-write, --executor, --oracle, --oracle-network, --adr, --retries, --mode, --image); edit plan.star to change node modes or images"
+
+	mixCases := []struct {
+		name string
+		args []string
+	}{
+		{"goal", []string{"--goal", "fix bug", planPath}},
+		{"input", []string{"--input", "README.md", planPath}},
+		{"allow-write", []string{"--allow-write", "README.md", planPath}},
+		{"executor", []string{"--executor", "mock", planPath}},
+		{"oracle", []string{"--oracle", "true", planPath}},
+		{"oracle-network true", []string{"--oracle-network", planPath}},
+		{"oracle-network explicit false", []string{"--oracle-network=false", planPath}},
+		{"adr", []string{"--adr", "2026-12-19-agent-isolated-run", planPath}},
+		{"retries zero explicitly passed", []string{"--retries", "0", planPath}},
+		{"mode", []string{"--mode", "unisolated", planPath}},
+		{"image", []string{"--image", "cart-sandbox:local", planPath}},
+	}
+	for _, tc := range mixCases {
+		t.Run("mix plan.star with "+tc.name, func(t *testing.T) {
+			client := &fakeCartClient{}
+			var stdout, stderr bytes.Buffer
+			code := runCmdRun(context.Background(), client, tc.args, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2; stderr=%q", code, stderr.String())
+			}
+			if strings.TrimSpace(stderr.String()) != wantMutualExcl {
+				t.Errorf("stderr = %q, want %q", strings.TrimSpace(stderr.String()), wantMutualExcl)
+			}
+			if len(client.evalReqs) != 0 || len(client.synthReqs) != 0 || len(client.preflightReqs) != 0 || len(client.startReqs) != 0 {
+				t.Errorf("expected 0 RPC calls on mutual exclusivity violation")
+			}
+		})
+	}
+
+	t.Run("too many positional args", func(t *testing.T) {
+		client := &fakeCartClient{}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{planPath, planPath}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "at most one <plan.star>") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("no plan and no single-task flags", func(t *testing.T) {
+		client := &fakeCartClient{}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{"--approve"}, &stdout, &stderr)
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "<plan.star>") || !strings.Contains(stderr.String(), "--goal <text>") {
+			t.Errorf("expected usage for both forms on stderr, got: %q", stderr.String())
+		}
+	})
+
+	validationCases := []struct {
+		name     string
+		args     []string
+		wantText []string
+	}{
+		{
+			name:     "missing goal",
+			args:     []string{"--executor", "claude", "--oracle", "go test ./..."},
+			wantText: []string{"--goal"},
+		},
+		{
+			name:     "missing executor",
+			args:     []string{"--goal", "fix bug", "--oracle", "go test ./..."},
+			wantText: []string{"--executor"},
+		},
+		{
+			name:     "missing oracle",
+			args:     []string{"--goal", "fix bug", "--executor", "claude"},
+			wantText: []string{"--oracle"},
+		},
+		{
+			name:     "missing all required flags via mode only",
+			args:     []string{"--mode", "isolated"},
+			wantText: []string{"--goal", "--executor", "--oracle"},
+		},
+		{
+			name:     "negative retries",
+			args:     []string{"--goal", "fix", "--executor", "mock", "--oracle", "true", "--retries", "-1"},
+			wantText: []string{"--retries"},
+		},
+		{
+			name:     "invalid mode",
+			args:     []string{"--goal", "fix", "--executor", "mock", "--oracle", "true", "--mode", "host"},
+			wantText: []string{"invalid --mode"},
+		},
+		{
+			name:     "image with unisolated",
+			args:     []string{"--goal", "fix", "--executor", "mock", "--oracle", "true", "--mode", "unisolated", "--image", "custom:v1"},
+			wantText: []string{"--image", "--mode unisolated"},
+		},
+		{
+			name:     "oracle-network with unisolated",
+			args:     []string{"--goal", "fix", "--executor", "mock", "--oracle", "true", "--mode", "unisolated", "--oracle-network"},
+			wantText: []string{"--oracle-network", "--mode unisolated"},
+		},
+	}
+	for _, tc := range validationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeCartClient{}
+			var stdout, stderr bytes.Buffer
+			code := runCmdRun(context.Background(), client, tc.args, &stdout, &stderr)
+			if code != 2 {
+				t.Fatalf("exit code = %d, want 2; stderr=%q", code, stderr.String())
+			}
+			for _, w := range tc.wantText {
+				if !strings.Contains(stderr.String(), w) {
+					t.Errorf("stderr missing %q; got: %q", w, stderr.String())
+				}
+			}
+			if len(client.synthReqs) != 0 {
+				t.Errorf("expected 0 SynthesizePlan calls, got %d", len(client.synthReqs))
+			}
+		})
+	}
+}
+
+func TestRunCmdRun_PlanModeSandboxWarningsAndErrors(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	planPath, _ := writeTempPlanFile(t)
+	repoDir := t.TempDir()
+
+	t.Run("sandbox warnings are non-blocking in plan mode", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph:   &cartv1.GraphIR{Digest: "sha256:plan1"},
+				Preview: "Graph Preview\n",
+			},
+			preflightResp: &cartv1.PreflightPlanResponse{
+				GraphDigest: "sha256:plan1",
+				SandboxWarnings: []*cartv1.SandboxIssue{
+					{
+						NodeId:  "build",
+						Kind:    cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_PROFILE_UNINITIALIZED,
+						Harness: "claude",
+						Detail:  "run 'cart login claude' to authenticate inside the sandbox profile",
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{"--repo", repoDir, planPath}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "warning: sandbox pre-flight reported 1 warning(s):") ||
+			!strings.Contains(stderr.String(), "[build] profile_uninitialized:") {
+			t.Errorf("expected sandbox warning on stderr, got: %q", stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "Plan evaluated. Re-run with --approve to freeze and execute.") {
+			t.Errorf("expected preview hint on stdout, got: %q", stdout.String())
+		}
+	})
+
+	t.Run("sandbox errors fail non-zero and block approve in plan mode", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph:   &cartv1.GraphIR{Digest: "sha256:plan2"},
+				Preview: "Graph Preview\n",
+			},
+			preflightResp: &cartv1.PreflightPlanResponse{
+				GraphDigest: "sha256:plan2",
+				SandboxErrors: []*cartv1.SandboxIssue{
+					{
+						Kind:   cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_RUNTIME_UNAVAILABLE,
+						Detail: "no OCI runtime (podman or docker) available",
+					},
+					{
+						NodeId: "build",
+						Kind:   cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_IMAGE_MISSING,
+						Image:  "cart-sandbox:local",
+						Detail: "image cart-sandbox:local not found locally",
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{"--approve", "--repo", repoDir, planPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if len(client.startReqs) != 0 {
+			t.Fatalf("expected 0 ApproveAndStartRun calls on sandbox_errors, got %d", len(client.startReqs))
+		}
+		for _, want := range []string{
+			"error: sandbox pre-flight validation failed (2 error(s)):",
+			"[sandbox] runtime_unavailable: no OCI runtime (podman or docker) available",
+			"[build] image_missing: image cart-sandbox:local not found locally",
+		} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got:\n%s", want, stderr.String())
+			}
+		}
+	})
+}
+
+func TestRunCmdRun_SingleTaskFlowAndTimeout(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	repoDir := t.TempDir()
+	synthSrc := []byte("def plan(root):\n    return node(id=\"task\", base=root, goal=\"fix\", executor=\"claude\", oracle=cmd(\"go test ./...\"))\n")
+
+	t.Run("preview synthesizes, prints preview, runs preflight, renders sandbox warnings", func(t *testing.T) {
+		client := &fakeCartClient{
+			synthResp: &cartv1.SynthesizePlanResponse{
+				Filename: "synthesized-task.star",
+				Source:   synthSrc,
+				Graph:    &cartv1.GraphIR{Digest: "sha256:synth123"},
+				Preview:  "  [node]  task (after: root) mode=isolated executor=claude\n",
+			},
+			preflightResp: &cartv1.PreflightPlanResponse{
+				GraphDigest: "sha256:synth123",
+				SandboxWarnings: []*cartv1.SandboxIssue{
+					{
+						Kind:   cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_ROOTLESS_DOCKER_UID_WARNING,
+						Detail: "prefer rootless Podman",
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{
+			"--goal", "Fix parser edge case",
+			"--executor", "claude",
+			"--oracle", "go test ./internal/plan/...",
+			"--oracle", "go vet ./...",
+			"--oracle-network",
+			"--input", "cartd/internal/plan/*.go",
+			"--input", "README.md",
+			"--allow-write", "cartd/internal/plan/glob.go",
+			"--adr", "2026-12-19-agent-isolated-run",
+			"--retries", "2",
+			"--mode", "isolated",
+			"--image", "my-go:1.27",
+			"--include-dirty",
+			"--repo", repoDir,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if len(client.synthReqs) != 1 {
+			t.Fatalf("expected 1 SynthesizePlan call, got %d", len(client.synthReqs))
+		}
+		task := client.synthReqs[0].GetTask()
+		if task.GetGoal() != "Fix parser edge case" ||
+			task.GetExecutor() != "claude" ||
+			!reflect.DeepEqual(task.GetOracles(), []string{"go test ./internal/plan/...", "go vet ./..."}) ||
+			!task.GetOracleNetwork() ||
+			!reflect.DeepEqual(task.GetInputs(), []string{"cartd/internal/plan/*.go", "README.md"}) ||
+			!reflect.DeepEqual(task.GetAllowWrite(), []string{"cartd/internal/plan/glob.go"}) ||
+			!reflect.DeepEqual(task.GetAdrs(), []string{"2026-12-19-agent-isolated-run"}) ||
+			task.GetRetries() != 2 ||
+			task.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED ||
+			task.GetImage() != "my-go:1.27" {
+			t.Errorf("unexpected SingleTaskSpec: %+v", task)
+		}
+		if len(client.preflightReqs) != 1 {
+			t.Fatalf("expected 1 PreflightPlan call, got %d", len(client.preflightReqs))
+		}
+		pf := client.preflightReqs[0]
+		if pf.GetRepoDir() != repoDir || pf.GetFilename() != "synthesized-task.star" || !bytes.Equal(pf.GetSource(), synthSrc) || !pf.GetIncludeDirty() {
+			t.Errorf("unexpected PreflightPlanRequest: %+v", pf)
+		}
+		if len(client.startReqs) != 0 {
+			t.Fatalf("expected 0 ApproveAndStartRun calls without --approve, got %d", len(client.startReqs))
+		}
+		if !strings.Contains(stdout.String(), "[node]  task (after: root) mode=isolated executor=claude") ||
+			!strings.Contains(stdout.String(), "Plan evaluated. Re-run with --approve to freeze and execute.") {
+			t.Errorf("unexpected stdout:\n%s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "[sandbox] rootless_docker_uid_warning: prefer rootless Podman") {
+			t.Errorf("unexpected stderr:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("approve starts run with 5-minute RPC timeout and default isolated mode", func(t *testing.T) {
+		client := &fakeCartClient{
+			synthResp: &cartv1.SynthesizePlanResponse{
+				Filename: "synthesized-task.star",
+				Source:   synthSrc,
+				Graph:    &cartv1.GraphIR{Digest: "sha256:synthapprove"},
+				Preview:  "Synthesized Preview\n",
+			},
+			preflightResp: &cartv1.PreflightPlanResponse{
+				GraphDigest: "sha256:synthapprove",
+			},
+			startResp: &cartv1.ApproveAndStartRunResponse{
+				RunId:       "run-single-1",
+				GraphDigest: "sha256:synthapprove",
+			},
+		}
+		before := time.Now()
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{
+			"--goal", "Read-only audit",
+			"--executor", "mock",
+			"--oracle", "true",
+			"--approve",
+			"--revalidate",
+			"--repo", repoDir,
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if len(client.synthReqs) != 1 || client.synthReqs[0].GetTask().GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED {
+			t.Fatalf("expected default isolated mode, got %+v", client.synthReqs)
+		}
+		if len(client.synthReqs[0].GetTask().GetAllowWrite()) != 0 {
+			t.Errorf("expected empty allow_write when omitted, got %v", client.synthReqs[0].GetTask().GetAllowWrite())
+		}
+		if len(client.startReqs) != 1 {
+			t.Fatalf("expected 1 ApproveAndStartRun call, got %d", len(client.startReqs))
+		}
+		sr := client.startReqs[0]
+		if sr.GetRepoDir() != repoDir ||
+			sr.GetFilename() != "synthesized-task.star" ||
+			!bytes.Equal(sr.GetSource(), synthSrc) ||
+			sr.GetExpectedDigest() != "sha256:synthapprove" ||
+			!sr.GetRevalidate() {
+			t.Errorf("unexpected ApproveAndStartRunRequest: %+v", sr)
+		}
+		deadline, ok := client.startCtxs[0].Deadline()
+		if !ok {
+			t.Fatalf("expected deadline on ApproveAndStartRun context")
+		}
+		remaining := deadline.Sub(before)
+		if remaining < 4*time.Minute+50*time.Second || remaining > 5*time.Minute+10*time.Second {
+			t.Errorf("ApproveAndStartRun timeout = %v, want ~5m", remaining)
+		}
+		if !strings.Contains(stdout.String(), "run_id=run-single-1\ndigest=sha256:synthapprove\n") {
+			t.Errorf("unexpected stdout:\n%s", stdout.String())
+		}
+	})
+
+	t.Run("single-task blocks on missing_inputs or sandbox_errors", func(t *testing.T) {
+		client := &fakeCartClient{
+			synthResp: &cartv1.SynthesizePlanResponse{
+				Filename: "synthesized-task.star",
+				Source:   synthSrc,
+				Graph:    &cartv1.GraphIR{Digest: "sha256:synthfail"},
+				Preview:  "Synthesized Preview\n",
+			},
+			preflightResp: &cartv1.PreflightPlanResponse{
+				GraphDigest: "sha256:synthfail",
+				MissingInputs: []*cartv1.InputIssue{
+					{NodeId: "task", Pattern: "missing.go", Detail: "not found in HEAD"},
+				},
+				SandboxErrors: []*cartv1.SandboxIssue{
+					{NodeId: "task", Kind: cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_HARNESS_UNACKED, Harness: "claude", Detail: "run 'cart ack claude'"},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{
+			"--goal", "Fix bug",
+			"--executor", "claude",
+			"--oracle", "go test ./...",
+			"--approve",
+			"--repo", repoDir,
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if len(client.startReqs) != 0 {
+			t.Fatalf("expected 0 ApproveAndStartRun calls, got %d", len(client.startReqs))
+		}
+		if !strings.Contains(stderr.String(), "[task] missing.go: not found in HEAD") ||
+			!strings.Contains(stderr.String(), "[task] harness_unacked: run 'cart ack claude'") {
+			t.Errorf("expected both missing_inputs and sandbox_errors on stderr, got:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("single-task synthesize RPC error unwraps cleanly", func(t *testing.T) {
+		client := &fakeCartClient{
+			synthErr: status.Error(codes.InvalidArgument, `node "task": invalid image reference "-bad"`),
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{
+			"--goal", "Fix bug",
+			"--executor", "claude",
+			"--oracle", "go test ./...",
+			"--image", "-bad",
+			"--repo", repoDir,
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), `error: synthesize plan: node "task": invalid image reference "-bad"`) {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+		if strings.Contains(stderr.String(), "rpc error: code =") {
+			t.Errorf("expected unwrapped gRPC error, got: %q", stderr.String())
+		}
+		if len(client.preflightReqs) != 0 {
+			t.Errorf("expected 0 PreflightPlan calls after synthesize failure")
+		}
+	})
+}
+
+func TestRunCmdDoctor_SandboxHeaderAndHarnessTable(t *testing.T) {
+	t.Run("ready sandbox and mixed harnesses", func(t *testing.T) {
+		fullDigest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		client := &fakeCartClient{
+			doctorResp: &cartv1.DoctorResponse{
+				Sandbox: &cartv1.SandboxStatus{
+					Runtime:            "podman",
+					Binary:             "/usr/bin/podman",
+					Version:            "5.2.0",
+					Available:          true,
+					Rootless:           true,
+					DefaultImage:       "cart-sandbox:local",
+					DefaultImageReady:  true,
+					DefaultImageDigest: fullDigest,
+					Platform:           "linux/amd64",
+					Detail:             "rootless podman ready",
+				},
+				Harnesses: []*cartv1.HarnessStatus{
+					{
+						Name:               "agy",
+						Installed:          true,
+						Ready:              true,
+						RiskAcked:          true,
+						MaxConcurrency:     1,
+						Detail:             "agy 1.2.3",
+						IsolatedInstalled:  true,
+						IsolatedReady:      true,
+						IsolatedDetail:     "agy 1.2.3 (container)",
+						ProfileDir:         "/state/profiles/agy",
+						ProfileInitialized: true,
+					},
+					{
+						Name:               "claude",
+						Installed:          false,
+						Ready:              false,
+						RiskAcked:          false,
+						MaxConcurrency:     2,
+						Detail:             "not found in PATH",
+						IsolatedInstalled:  true,
+						IsolatedReady:      false,
+						IsolatedDetail:     "needs login",
+						ProfileDir:         "/state/profiles/claude",
+						ProfileInitialized: false,
+					},
+				},
+			},
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runCmdDoctor(context.Background(), client, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected empty stderr, got %q", stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"Sandbox:",
+			"runtime:       podman (available=true, rootless=true, version=5.2.0, binary=/usr/bin/podman)",
+			"default_image: cart-sandbox:local (ready=true, digest=sha256:0123456789ab, platform=linux/amd64)",
+			"detail:        rootless podman ready",
+			"HARNESS",
+			"HOST",
+			"ISOLATED",
+			"PROFILE",
+			"RISK_ACKED",
+			"MAX_CONC",
+			"DETAIL",
+			"agy",
+			"initialized",
+			"host: agy 1.2.3; isolated: agy 1.2.3 (container)",
+			"claude",
+			"missing",
+			"installed",
+			"empty",
+			"host: not found in PATH; isolated: needs login",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q\ngot:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, fullDigest) {
+			t.Errorf("expected shortened digest, not full 64-hex digest:\n%s", out)
+		}
+	})
+
+	t.Run("unavailable sandbox marks isolated unavailable", func(t *testing.T) {
+		client := &fakeCartClient{
+			doctorResp: &cartv1.DoctorResponse{
+				Sandbox: &cartv1.SandboxStatus{
+					Available:    false,
+					DefaultImage: "cart-sandbox:local",
+					Detail:       "podman/docker not found",
+				},
+				Harnesses: []*cartv1.HarnessStatus{
+					{
+						Name:           "mock",
+						Installed:      true,
+						Ready:          true,
+						RiskAcked:      true,
+						MaxConcurrency: 4,
+						Detail:         "built-in mock",
+						IsolatedDetail: "sandbox unavailable: podman/docker not found",
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdDoctor(context.Background(), client, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"runtime:       none (available=false, rootless=false)",
+			"default_image: cart-sandbox:local (ready=false)",
+			"detail:        podman/docker not found",
+			"unavailable",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("doctor output missing %q\ngot:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("doctor RPC error returns 1", func(t *testing.T) {
+		client := &fakeCartClient{
+			doctorErr: status.Error(codes.Unavailable, "daemon down"),
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdDoctor(context.Background(), client, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "error: doctor: daemon down") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+}
+
+func TestParseLoginArgs_ModesPortsAndValidation(t *testing.T) {
+	t.Run("defaults to isolated", func(t *testing.T) {
+		var stderr bytes.Buffer
+		opts, code, ok := parseLoginArgs([]string{"claude"}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parseLoginArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		if opts.harness != "claude" || opts.mode != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED || opts.image != "" || len(opts.ports) != 0 {
+			t.Errorf("unexpected loginOptions: %+v", opts)
+		}
+	})
+
+	t.Run("explicit isolated with image and repeatable ports", func(t *testing.T) {
+		var stderr bytes.Buffer
+		opts, code, ok := parseLoginArgs([]string{"--isolated", "--image", "custom:v2", "--port", "8080", "--port", "9090", "agy"}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parseLoginArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		if opts.harness != "agy" ||
+			opts.mode != cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED ||
+			opts.image != "custom:v2" ||
+			!reflect.DeepEqual(opts.ports, []uint32{8080, 9090}) {
+			t.Errorf("unexpected loginOptions: %+v", opts)
+		}
+	})
+
+	t.Run("explicit unisolated", func(t *testing.T) {
+		var stderr bytes.Buffer
+		opts, code, ok := parseLoginArgs([]string{"--unisolated", "claude"}, &stderr)
+		if !ok || code != 0 {
+			t.Fatalf("parseLoginArgs failed: ok=%v code=%d stderr=%q", ok, code, stderr.String())
+		}
+		if opts.harness != "claude" || opts.mode != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+			t.Errorf("unexpected loginOptions: %+v", opts)
+		}
+	})
+
+	invalidCases := []struct {
+		name     string
+		args     []string
+		wantText string
+	}{
+		{"both isolated and unisolated", []string{"--isolated", "--unisolated", "claude"}, "mutually exclusive"},
+		{"image with unisolated", []string{"--unisolated", "--image", "my:img", "claude"}, "--image cannot be combined with --unisolated"},
+		{"port with unisolated", []string{"--unisolated", "--port", "8080", "claude"}, "--port cannot be combined with --unisolated"},
+		{"port too low", []string{"--port", "80", "claude"}, "1024 and 65535"},
+		{"port too high", []string{"--port", "65536", "claude"}, "1024 and 65535"},
+		{"port non-numeric", []string{"--port", "http", "claude"}, "invalid port"},
+		{"missing harness", []string{"--isolated"}, "usage: cart login"},
+		{"extra positional arg", []string{"claude", "extra"}, "usage: cart login"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			_, code, ok := parseLoginArgs(tc.args, &stderr)
+			if ok || code != 2 {
+				t.Fatalf("expected ok=false code=2, got ok=%v code=%d stderr=%q", ok, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantText) {
+				t.Errorf("stderr missing %q; got: %q", tc.wantText, stderr.String())
+			}
+		})
+	}
+
+	t.Run("help exits cleanly", func(t *testing.T) {
+		var stderr bytes.Buffer
+		_, code, ok := parseLoginArgs([]string{"--help"}, &stderr)
+		if ok || code != 0 {
+			t.Fatalf("expected ok=false code=0 for --help, got ok=%v code=%d", ok, code)
+		}
+	})
+}
+
+func TestStartLoginPTY_WiringAndPlatformCallbackNote(t *testing.T) {
+	cases := []struct {
+		name     string
+		opts     loginOptions
+		goos     string
+		wantNote bool
+	}{
+		{
+			name:     "darwin isolated without port prints callback note",
+			opts:     loginOptions{harness: "claude", mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED},
+			goos:     "darwin",
+			wantNote: true,
+		},
+		{
+			name:     "windows isolated without port prints callback note",
+			opts:     loginOptions{harness: "agy", mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED},
+			goos:     "windows",
+			wantNote: true,
+		},
+		{
+			name:     "darwin isolated with explicit port omits callback note",
+			opts:     loginOptions{harness: "claude", mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED, image: "img:1", ports: []uint32{8080}},
+			goos:     "darwin",
+			wantNote: false,
+		},
+		{
+			name:     "darwin unisolated omits callback note",
+			opts:     loginOptions{harness: "claude", mode: cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED},
+			goos:     "darwin",
+			wantNote: false,
+		},
+		{
+			name:     "linux isolated without port omits callback note",
+			opts:     loginOptions{harness: "claude", mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED},
+			goos:     "linux",
+			wantNote: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeCartClient{
+				startPTYResp: &cartv1.StartPTYResponse{SessionId: "login-sess-1"},
+			}
+			var stderr bytes.Buffer
+			sessID, err := startLoginPTY(context.Background(), client, tc.opts, "/repo", 30, 100, tc.goos, &stderr)
+			if err != nil {
+				t.Fatalf("startLoginPTY error: %v", err)
+			}
+			if sessID != "login-sess-1" {
+				t.Fatalf("sessionID = %q, want %q", sessID, "login-sess-1")
+			}
+			if len(client.startPTYReqs) != 1 {
+				t.Fatalf("expected 1 StartPTY call, got %d", len(client.startPTYReqs))
+			}
+			req := client.startPTYReqs[0]
+			if req.GetKind() != cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN ||
+				req.GetHarness() != tc.opts.harness ||
+				req.GetMode() != tc.opts.mode ||
+				req.GetImage() != tc.opts.image ||
+				!reflect.DeepEqual(req.GetForwardPorts(), tc.opts.ports) ||
+				req.GetRepoDir() != "/repo" ||
+				req.GetRows() != 30 ||
+				req.GetCols() != 100 {
+				t.Errorf("unexpected StartPTYRequest: %+v", req)
+			}
+			hasNote := strings.Contains(stderr.String(), "device-code") && strings.Contains(stderr.String(), "--port")
+			if hasNote != tc.wantNote {
+				t.Errorf("hasNote = %v, want %v; stderr=%q", hasNote, tc.wantNote, stderr.String())
+			}
+		})
+	}
+
+	t.Run("StartPTY RPC error suppresses callback note", func(t *testing.T) {
+		client := &fakeCartClient{
+			startPTYErr: status.Error(codes.FailedPrecondition, "OCI runtime unavailable"),
+		}
+		var stderr bytes.Buffer
+		_, err := startLoginPTY(context.Background(), client, loginOptions{
+			harness: "claude",
+			mode:    cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+		}, "/repo", 24, 80, "darwin", &stderr)
+		if err == nil || !strings.Contains(err.Error(), "OCI runtime unavailable") {
+			t.Fatalf("expected OCI runtime unavailable error, got %v", err)
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected no callback note on error, got %q", stderr.String())
+		}
+	})
+}
+
+func TestRunCmdStatus_ExecutionModesAndListRuns(t *testing.T) {
+	t.Run("run detail shows isolated, unisolated[HOST], and host-only join/gate modes", func(t *testing.T) {
+		client := &fakeCartClient{
+			getRunResp: &cartv1.GetRunResponse{
+				Summary: &cartv1.RunSummary{
+					RunId:       "run-abc",
+					Status:      cartv1.RunStatus_RUN_STATUS_COMPLETED,
+					GraphDigest: "sha256:digest123",
+					FinalBranch: "cart/run-abc/merge",
+				},
+				Nodes: []*cartv1.NodeState{
+					{
+						Id:             "build-iso",
+						Kind:           cartv1.NodeKind_NODE_KIND_NODE,
+						Status:         cartv1.NodeStatus_NODE_STATUS_PASSED,
+						Mode:           cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+						Attempt:        1,
+						RetriesLeft:    1,
+						ExportedBranch: "cart/run-abc/build-iso",
+					},
+					{
+						Id:             "quick-host",
+						Kind:           cartv1.NodeKind_NODE_KIND_NODE,
+						Status:         cartv1.NodeStatus_NODE_STATUS_PASSED,
+						Mode:           cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+						Attempt:        1,
+						RetriesLeft:    0,
+						ExportedBranch: "cart/run-abc/quick-host",
+						LastError:      "line1\nline2",
+					},
+					{
+						Id:     "review-gate",
+						Kind:   cartv1.NodeKind_NODE_KIND_GATE,
+						Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN,
+						Mode:   cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdStatus(context.Background(), client, []string{"run-abc"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("expected empty stderr, got %q", stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			"Run: run-abc  Status: RUN_STATUS_COMPLETED  Digest: sha256:digest123  FinalBranch: cart/run-abc/merge",
+			"build-iso",
+			"mode=isolated",
+			"quick-host",
+			"mode=unisolated[HOST]",
+			"last_error: line1 | line2",
+			"review-gate",
+			"mode=-",
+			"next: cart approve run-abc review-gate",
+			"Apply result with: cart apply run-abc <new-branch>",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("status output missing %q\ngot:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("list runs without args", func(t *testing.T) {
+		client := &fakeCartClient{
+			listRunsResp: &cartv1.ListRunsResponse{
+				Runs: []*cartv1.RunSummary{
+					{
+						RunId:       "run-1",
+						Status:      cartv1.RunStatus_RUN_STATUS_RUNNING,
+						FinalBranch: "",
+						RepoDir:     "/tmp/repo",
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdStatus(context.Background(), client, nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "run-1\tRUN_STATUS_RUNNING\t\t/tmp/repo\n") {
+			t.Errorf("unexpected ListRuns stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("GetRun RPC error returns 1", func(t *testing.T) {
+		client := &fakeCartClient{
+			getRunErr: status.Error(codes.NotFound, "run not found"),
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdStatus(context.Background(), client, []string{"run-missing"}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if !strings.Contains(stderr.String(), "error: get run: run not found") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
 }

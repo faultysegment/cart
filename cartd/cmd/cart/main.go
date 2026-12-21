@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -70,7 +72,7 @@ func main() {
 	case "eval":
 		cmdEval(ctx, client, args)
 	case "run":
-		cmdRun(ctx, client, args)
+		cmdRun(client, args)
 	case "status":
 		cmdStatus(ctx, client, args)
 	case "logs":
@@ -123,12 +125,13 @@ Usage:
   cart adr validate [--repo <dir>]
   cart eval <plan.star>
   cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
+  cart run --goal <text> --executor <harness> --oracle <cmd>... [--oracle-network] [--input <glob>...] [--allow-write <glob>...] [--adr <id>...] [--retries <n>] [--mode <isolated|unisolated>] [--image <ref>] [--approve] [--revalidate] [--include-dirty] [--repo <dir>]
   cart status [run-id]
   cart logs [--jsonl] [--follow] <run-id>
   cart blob <sha256>
   cart doctor
   cart ack <harness>
-  cart login <harness>
+  cart login [--isolated|--unisolated] [--image <ref>] [--port <port>...] <harness>
   cart approve <run-id> <gate-id>
   cart retry [--hint <text>] <run-id> <node-id>
   cart intervene <run-id> <node-id>
@@ -285,6 +288,35 @@ func (s *stringSliceFlag) Set(val string) error {
 		return fmt.Errorf("value must not be empty")
 	}
 	*s = append(*s, v)
+	return nil
+}
+
+type portSliceFlag []uint32
+
+func (p *portSliceFlag) String() string {
+	if p == nil || len(*p) == 0 {
+		return ""
+	}
+	parts := make([]string, len(*p))
+	for i, v := range *p {
+		parts[i] = strconv.FormatUint(uint64(v), 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (p *portSliceFlag) Set(val string) error {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return fmt.Errorf("port must not be empty")
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid port %q: must be an integer between 1024 and 65535", val)
+	}
+	if n < 1024 || n > 65535 {
+		return fmt.Errorf("invalid port %d: must be between 1024 and 65535", n)
+	}
+	*p = append(*p, uint32(n))
 	return nil
 }
 
@@ -964,7 +996,44 @@ func runCmdEval(ctx context.Context, client cartv1.CartServiceClient, args []str
 	return 0
 }
 
-func cmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+const runRPCTimeout = 5 * time.Minute
+
+var singleTaskRunFlags = map[string]bool{
+	"goal":           true,
+	"input":          true,
+	"allow-write":    true,
+	"executor":       true,
+	"oracle":         true,
+	"oracle-network": true,
+	"adr":            true,
+	"retries":        true,
+	"mode":           true,
+	"image":          true,
+}
+
+func writeRunUsage(w io.Writer) {
+	fmt.Fprintln(w, `Usage:
+  cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>
+  cart run --goal <text> --executor <harness> --oracle <cmd>... [--oracle-network]
+           [--input <glob>...] [--allow-write <glob>...] [--adr <id>...]
+           [--retries <n>] [--mode <isolated|unisolated>] [--image <ref>]
+           [--approve] [--revalidate] [--include-dirty] [--repo <dir>]`)
+}
+
+func parseRunExecutionMode(raw string) (cartv1.ExecutionMode, error) {
+	switch strings.TrimSpace(raw) {
+	case "", "isolated":
+		return cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED, nil
+	case "unisolated":
+		return cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED, nil
+	default:
+		return cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED, fmt.Errorf("invalid --mode %q (expected \"isolated\" or \"unisolated\")", raw)
+	}
+}
+
+func cmdRun(client cartv1.CartServiceClient, args []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), runRPCTimeout)
+	defer cancel()
 	if code := runCmdRun(ctx, client, args, os.Stdout, os.Stderr); code != 0 {
 		os.Exit(code)
 	}
@@ -973,10 +1042,34 @@ func cmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string)
 func runCmdRun(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		writeRunUsage(fs.Output())
+		fmt.Fprintln(fs.Output(), "\nFlags:")
+		fs.PrintDefaults()
+	}
+
+	// Shared flags.
 	approve := fs.Bool("approve", false, "approve and freeze the evaluated plan immediately")
 	revalidate := fs.Bool("revalidate", false, "bypass prefix replay and hermetic cache")
 	includeDirty := fs.Bool("include-dirty", false, "include uncommitted working tree edits in root snapshot")
 	repoDir := fs.String("repo", "", "target repository directory (default: current directory)")
+
+	// Single-task flags.
+	goal := fs.String("goal", "", "single-task objective (mutually exclusive with <plan.star>)")
+	executor := fs.String("executor", "", "single-task executor harness name (mutually exclusive with <plan.star>)")
+	var oracles stringSliceFlag
+	fs.Var(&oracles, "oracle", "single-task verification command (repeatable; mutually exclusive with <plan.star>)")
+	oracleNetwork := fs.Bool("oracle-network", false, "enable network access for isolated single-task oracles")
+	var inputs stringSliceFlag
+	fs.Var(&inputs, "input", "single-task focus input file/glob pattern (repeatable)")
+	var allowWrite stringSliceFlag
+	fs.Var(&allowWrite, "allow-write", "single-task repository-relative write boundary glob (repeatable)")
+	var adrIDs stringSliceFlag
+	fs.Var(&adrIDs, "adr", "single-task approved ADR ID or path (repeatable)")
+	retries := fs.Int("retries", 0, "single-task bounded retry budget (>= 0)")
+	modeFlag := fs.String("mode", "", "single-task execution mode: isolated (default) or unisolated")
+	imageFlag := fs.String("image", "", "single-task OCI image reference override (valid only with --mode=isolated)")
+
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -984,41 +1077,139 @@ func runCmdRun(ctx context.Context, client cartv1.CartServiceClient, args []stri
 		return 2
 	}
 
-	if fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "error: usage: cart run [--approve] [--revalidate] [--include-dirty] [--repo <dir>] <plan.star>")
-		return 1
-	}
-	planPath := fs.Arg(0)
-	src, err := os.ReadFile(planPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: read plan: %v\n", err)
-		return 1
-	}
-	evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
-		Filename: filepath.Base(planPath),
-		Source:   src,
+	hasSingleTaskFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		if singleTaskRunFlags[f.Name] {
+			hasSingleTaskFlag = true
+		}
 	})
-	if err != nil {
-		fmt.Fprintf(stderr, "error: eval failed: %v\n", err)
-		return 1
+
+	if fs.NArg() > 0 && hasSingleTaskFlag {
+		fmt.Fprintln(stderr, "error: <plan.star> cannot be combined with single-task flags (--goal, --input, --allow-write, --executor, --oracle, --oracle-network, --adr, --retries, --mode, --image); edit plan.star to change node modes or images")
+		return 2
 	}
-	fmt.Fprint(stdout, evalResp.GetPreview())
+	if fs.NArg() > 1 {
+		fmt.Fprintf(stderr, "error: expected at most one <plan.star> positional argument (got %d)\n", fs.NArg())
+		return 2
+	}
+	if fs.NArg() == 0 && !hasSingleTaskFlag {
+		writeRunUsage(stderr)
+		return 2
+	}
+
+	var (
+		filename string
+		src      []byte
+		digest   string
+		preview  string
+	)
+
+	if hasSingleTaskFlag {
+		var missing []string
+		if strings.TrimSpace(*goal) == "" {
+			missing = append(missing, "--goal")
+		}
+		if strings.TrimSpace(*executor) == "" {
+			missing = append(missing, "--executor")
+		}
+		if len(oracles) == 0 {
+			missing = append(missing, "--oracle")
+		}
+		if len(missing) > 0 {
+			fmt.Fprintf(stderr, "error: single-task mode requires %s\n", strings.Join(missing, ", "))
+			return 2
+		}
+		if *retries < 0 {
+			fmt.Fprintf(stderr, "error: --retries must be >= 0 (got %d)\n", *retries)
+			return 2
+		}
+		modeProto, err := parseRunExecutionMode(*modeFlag)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 2
+		}
+		if modeProto == cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+			if *imageFlag != "" {
+				fmt.Fprintln(stderr, "error: --image cannot be combined with --mode unisolated")
+				return 2
+			}
+			if *oracleNetwork {
+				fmt.Fprintln(stderr, "error: --oracle-network cannot be combined with --mode unisolated")
+				return 2
+			}
+		}
+
+		synthResp, err := client.SynthesizePlan(ctx, &cartv1.SynthesizePlanRequest{
+			Task: &cartv1.SingleTaskSpec{
+				Goal:          strings.TrimSpace(*goal),
+				Inputs:        []string(inputs),
+				AllowWrite:    []string(allowWrite),
+				Executor:      strings.TrimSpace(*executor),
+				Oracles:       []string(oracles),
+				Adrs:          []string(adrIDs),
+				Retries:       int32(*retries),
+				Mode:          modeProto,
+				Image:         *imageFlag,
+				OracleNetwork: *oracleNetwork,
+			},
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: synthesize plan: %s\n", unwrapRPCError(err))
+			return 1
+		}
+		filename = synthResp.GetFilename()
+		src = synthResp.GetSource()
+		digest = synthResp.GetGraph().GetDigest()
+		preview = synthResp.GetPreview()
+	} else {
+		planPath := fs.Arg(0)
+		var err error
+		src, err = os.ReadFile(planPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: read plan: %v\n", err)
+			return 1
+		}
+		filename = filepath.Base(planPath)
+		evalResp, err := client.EvalPlan(ctx, &cartv1.EvalPlanRequest{
+			Filename: filename,
+			Source:   src,
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "error: eval failed: %s\n", unwrapRPCError(err))
+			return 1
+		}
+		digest = evalResp.GetGraph().GetDigest()
+		preview = evalResp.GetPreview()
+	}
+
+	fmt.Fprint(stdout, preview)
 
 	targetRepo := resolveRepoDir(*repoDir)
-	preflightResp, err := client.PreflightPlan(ctx, &cartv1.PreflightPlanRequest{
+	preflightCtx, preflightCancel := context.WithTimeout(ctx, runRPCTimeout)
+	defer preflightCancel()
+	preflightResp, err := client.PreflightPlan(preflightCtx, &cartv1.PreflightPlanRequest{
 		RepoDir:      targetRepo,
-		Filename:     filepath.Base(planPath),
+		Filename:     filename,
 		Source:       src,
 		IncludeDirty: *includeDirty,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "error: pre-flight failed: %v\n", err)
+		fmt.Fprintf(stderr, "error: pre-flight failed: %s\n", unwrapRPCError(err))
 		return 1
 	}
 
 	printPreflightWarnings(stderr, preflightResp.GetDirtyInputs())
-	if missing := preflightResp.GetMissingInputs(); len(missing) > 0 {
+	printPreflightSandboxWarnings(stderr, preflightResp.GetSandboxWarnings())
+
+	missing := preflightResp.GetMissingInputs()
+	sandboxErrs := preflightResp.GetSandboxErrors()
+	if len(missing) > 0 {
 		printPreflightMissing(stderr, missing)
+	}
+	if len(sandboxErrs) > 0 {
+		printPreflightSandboxErrors(stderr, sandboxErrs)
+	}
+	if len(missing) > 0 || len(sandboxErrs) > 0 {
 		return 1
 	}
 
@@ -1026,16 +1217,19 @@ func runCmdRun(ctx context.Context, client cartv1.CartServiceClient, args []stri
 		fmt.Fprintln(stdout, "Plan evaluated. Re-run with --approve to freeze and execute.")
 		return 0
 	}
-	resp, err := client.ApproveAndStartRun(ctx, &cartv1.ApproveAndStartRunRequest{
+
+	startCtx, startCancel := context.WithTimeout(ctx, runRPCTimeout)
+	defer startCancel()
+	resp, err := client.ApproveAndStartRun(startCtx, &cartv1.ApproveAndStartRunRequest{
 		RepoDir:        targetRepo,
-		Filename:       filepath.Base(planPath),
+		Filename:       filename,
 		Source:         src,
-		ExpectedDigest: evalResp.GetGraph().GetDigest(),
+		ExpectedDigest: digest,
 		IncludeDirty:   *includeDirty,
 		Revalidate:     *revalidate,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "error: start run: %v\n", err)
+		fmt.Fprintf(stderr, "error: start run: %s\n", unwrapRPCError(err))
 		return 1
 	}
 	fmt.Fprintf(stdout, "run_id=%s\ndigest=%s\n", resp.GetRunId(), resp.GetGraphDigest())
@@ -1068,6 +1262,58 @@ func printPreflightMissing(w io.Writer, missing []*cartv1.InputIssue) {
 			fmt.Fprintf(w, "  - [%s] %s\n", iss.GetNodeId(), iss.GetPattern())
 		}
 	}
+}
+
+func formatSandboxIssueKind(k cartv1.SandboxIssueKind) string {
+	switch k {
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_RUNTIME_UNAVAILABLE:
+		return "runtime_unavailable"
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_IMAGE_MISSING:
+		return "image_missing"
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_IMAGE_INVALID:
+		return "image_invalid"
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_HARNESS_MISSING_IN_IMAGE:
+		return "harness_missing_in_image"
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_HARNESS_UNACKED:
+		return "harness_unacked"
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_PROFILE_UNINITIALIZED:
+		return "profile_uninitialized"
+	case cartv1.SandboxIssueKind_SANDBOX_ISSUE_KIND_ROOTLESS_DOCKER_UID_WARNING:
+		return "rootless_docker_uid_warning"
+	default:
+		return "sandbox_issue"
+	}
+}
+
+func printSandboxIssues(w io.Writer, bullet string, issues []*cartv1.SandboxIssue) {
+	for _, iss := range issues {
+		scope := strings.TrimSpace(iss.GetNodeId())
+		if scope == "" {
+			scope = "sandbox"
+		}
+		kind := formatSandboxIssueKind(iss.GetKind())
+		if detail := strings.TrimSpace(iss.GetDetail()); detail != "" {
+			fmt.Fprintf(w, "  %s [%s] %s: %s\n", bullet, scope, kind, detail)
+		} else {
+			fmt.Fprintf(w, "  %s [%s] %s\n", bullet, scope, kind)
+		}
+	}
+}
+
+func printPreflightSandboxWarnings(w io.Writer, warnings []*cartv1.SandboxIssue) {
+	if len(warnings) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "warning: sandbox pre-flight reported %d warning(s):\n", len(warnings))
+	printSandboxIssues(w, "!", warnings)
+}
+
+func printPreflightSandboxErrors(w io.Writer, errs []*cartv1.SandboxIssue) {
+	if len(errs) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "error: sandbox pre-flight validation failed (%d error(s)):\n", len(errs))
+	printSandboxIssues(w, "-", errs)
 }
 
 func postAnalyzeSpecCheck(targetRepo, targetSpec string, stderr io.Writer) {
@@ -1229,36 +1475,56 @@ func shellQuoteIfNeeded(s string) string {
 }
 
 func cmdStatus(ctx context.Context, client cartv1.CartServiceClient, args []string) {
+	if code := runCmdStatus(ctx, client, args, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func formatNodeExecutionMode(n *cartv1.NodeState) string {
+	switch n.GetMode() {
+	case cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED:
+		return "isolated"
+	case cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED:
+		return "unisolated[HOST]"
+	default:
+		return "-"
+	}
+}
+
+func runCmdStatus(ctx context.Context, client cartv1.CartServiceClient, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		resp, err := client.ListRuns(ctx, &cartv1.ListRunsRequest{})
 		if err != nil {
-			fatalf("list runs: %v", err)
+			fmt.Fprintf(stderr, "error: list runs: %s\n", unwrapRPCError(err))
+			return 1
 		}
 		for _, r := range resp.GetRuns() {
-			fmt.Printf("%s\t%s\t%s\t%s\n", r.GetRunId(), r.GetStatus().String(), r.GetFinalBranch(), r.GetRepoDir())
+			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", r.GetRunId(), r.GetStatus().String(), r.GetFinalBranch(), r.GetRepoDir())
 		}
-		return
+		return 0
 	}
 	resp, err := client.GetRun(ctx, &cartv1.GetRunRequest{RunId: args[0]})
 	if err != nil {
-		fatalf("get run: %v", err)
+		fmt.Fprintf(stderr, "error: get run: %s\n", unwrapRPCError(err))
+		return 1
 	}
 	s := resp.GetSummary()
-	fmt.Printf("Run: %s  Status: %s  Digest: %s  FinalBranch: %s\n",
+	fmt.Fprintf(stdout, "Run: %s  Status: %s  Digest: %s  FinalBranch: %s\n",
 		s.GetRunId(), s.GetStatus().String(), s.GetGraphDigest(), s.GetFinalBranch())
 	for _, n := range resp.GetNodes() {
-		fmt.Printf("  %-20s %-10s %-26s attempt=%d retries_left=%d branch=%s\n",
-			n.GetId(), n.GetKind().String(), n.GetStatus().String(), n.GetAttempt(), n.GetRetriesLeft(), n.GetExportedBranch())
+		fmt.Fprintf(stdout, "  %-20s %-15s %-26s mode=%-16s attempt=%d retries_left=%d branch=%s\n",
+			n.GetId(), n.GetKind().String(), n.GetStatus().String(), formatNodeExecutionMode(n), n.GetAttempt(), n.GetRetriesLeft(), n.GetExportedBranch())
 		if n.GetLastError() != "" {
-			fmt.Printf("    last_error: %s\n", strings.ReplaceAll(n.GetLastError(), "\n", " | "))
+			fmt.Fprintf(stdout, "    last_error: %s\n", strings.ReplaceAll(n.GetLastError(), "\n", " | "))
 		}
 		if n.GetStatus() == cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN {
-			fmt.Printf("    next: cart approve %s %s\n", s.GetRunId(), n.GetId())
+			fmt.Fprintf(stdout, "    next: cart approve %s %s\n", s.GetRunId(), n.GetId())
 		}
 	}
 	if s.GetStatus() == cartv1.RunStatus_RUN_STATUS_COMPLETED && s.GetFinalBranch() != "" {
-		fmt.Printf("Apply result with: cart apply %s <new-branch>  (or: cart apply --ff-only %s <existing-branch>)\n", s.GetRunId(), s.GetRunId())
+		fmt.Fprintf(stdout, "Apply result with: cart apply %s <new-branch>  (or: cart apply --ff-only %s <existing-branch>)\n", s.GetRunId(), s.GetRunId())
 	}
+	return 0
 }
 
 func cmdLogs(client cartv1.CartServiceClient, args []string) {
@@ -1360,15 +1626,115 @@ func cmdBlob(ctx context.Context, client cartv1.CartServiceClient, args []string
 	_, _ = os.Stdout.Write(resp.GetData())
 }
 
+func shortDigest(d string) string {
+	d = strings.TrimSpace(d)
+	if d == "" {
+		return ""
+	}
+	if strings.HasPrefix(d, "sha256:") && len(d) > len("sha256:")+12 {
+		return d[:len("sha256:")+12]
+	}
+	if len(d) > 19 {
+		return d[:19]
+	}
+	return d
+}
+
+func formatHarnessReadiness(installed, ready, backendAvailable bool) string {
+	switch {
+	case ready:
+		return "ready"
+	case installed:
+		return "installed"
+	case !backendAvailable:
+		return "unavailable"
+	default:
+		return "missing"
+	}
+}
+
+func formatDoctorHarnessDetail(hostDetail, isoDetail string) string {
+	hd := strings.TrimSpace(hostDetail)
+	id := strings.TrimSpace(isoDetail)
+	switch {
+	case hd != "" && id != "":
+		return fmt.Sprintf("host: %s; isolated: %s", hd, id)
+	case hd != "":
+		return fmt.Sprintf("host: %s", hd)
+	case id != "":
+		return fmt.Sprintf("isolated: %s", id)
+	default:
+		return "-"
+	}
+}
+
 func cmdDoctor(ctx context.Context, client cartv1.CartServiceClient) {
+	if code := runCmdDoctor(ctx, client, os.Stdout, os.Stderr); code != 0 {
+		os.Exit(code)
+	}
+}
+
+func runCmdDoctor(ctx context.Context, client cartv1.CartServiceClient, stdout, stderr io.Writer) int {
 	resp, err := client.Doctor(ctx, &cartv1.DoctorRequest{})
 	if err != nil {
-		fatalf("doctor: %v", err)
+		fmt.Fprintf(stderr, "error: doctor: %s\n", unwrapRPCError(err))
+		return 1
 	}
+
+	sb := resp.GetSandbox()
+	rtName := strings.TrimSpace(sb.GetRuntime())
+	if rtName == "" {
+		rtName = "none"
+	}
+	rtParts := []string{
+		fmt.Sprintf("available=%v", sb.GetAvailable()),
+		fmt.Sprintf("rootless=%v", sb.GetRootless()),
+	}
+	if v := strings.TrimSpace(sb.GetVersion()); v != "" {
+		rtParts = append(rtParts, fmt.Sprintf("version=%s", v))
+	}
+	if b := strings.TrimSpace(sb.GetBinary()); b != "" {
+		rtParts = append(rtParts, fmt.Sprintf("binary=%s", b))
+	}
+
+	defaultImg := strings.TrimSpace(sb.GetDefaultImage())
+	if defaultImg == "" {
+		defaultImg = "-"
+	}
+	imgParts := []string{
+		fmt.Sprintf("ready=%v", sb.GetDefaultImageReady()),
+	}
+	if d := shortDigest(sb.GetDefaultImageDigest()); d != "" {
+		imgParts = append(imgParts, fmt.Sprintf("digest=%s", d))
+	}
+	if p := strings.TrimSpace(sb.GetPlatform()); p != "" {
+		imgParts = append(imgParts, fmt.Sprintf("platform=%s", p))
+	}
+
+	fmt.Fprintln(stdout, "Sandbox:")
+	fmt.Fprintf(stdout, "  runtime:       %s (%s)\n", rtName, strings.Join(rtParts, ", "))
+	fmt.Fprintf(stdout, "  default_image: %s (%s)\n", defaultImg, strings.Join(imgParts, ", "))
+	if detail := strings.TrimSpace(sb.GetDetail()); detail != "" {
+		fmt.Fprintf(stdout, "  detail:        %s\n", detail)
+	}
+	fmt.Fprintln(stdout)
+
+	sandboxReady := sb != nil && sb.GetAvailable() && sb.GetDefaultImageReady()
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "HARNESS\tHOST\tISOLATED\tPROFILE\tRISK_ACKED\tMAX_CONC\tDETAIL")
 	for _, h := range resp.GetHarnesses() {
-		fmt.Printf("%-10s installed=%-5v ready=%-5v risk_acked=%-5v max_concurrency=%d  (%s)\n",
-			h.GetName(), h.GetInstalled(), h.GetReady(), h.GetRiskAcked(), h.GetMaxConcurrency(), h.GetDetail())
+		hostState := formatHarnessReadiness(h.GetInstalled(), h.GetReady(), true)
+		isoState := formatHarnessReadiness(h.GetIsolatedInstalled(), h.GetIsolatedReady(), sandboxReady)
+		profileState := "empty"
+		if h.GetProfileInitialized() {
+			profileState = "initialized"
+		}
+		detail := formatDoctorHarnessDetail(h.GetDetail(), h.GetIsolatedDetail())
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%v\t%d\t%s\n",
+			h.GetName(), hostState, isoState, profileState, h.GetRiskAcked(), h.GetMaxConcurrency(), detail)
 	}
+	_ = tw.Flush()
+	return 0
 }
 
 func cmdAck(ctx context.Context, client cartv1.CartServiceClient, args []string) {
@@ -1382,24 +1748,118 @@ func cmdAck(ctx context.Context, client cartv1.CartServiceClient, args []string)
 	fmt.Printf("Acknowledged legal/ToS risk responsibility for harness %q at %s\n", resp.GetHarness(), resp.GetAckedAt())
 }
 
+type loginOptions struct {
+	harness string
+	mode    cartv1.ExecutionMode
+	image   string
+	ports   []uint32
+}
+
+func parseLoginArgs(args []string, stderr io.Writer) (loginOptions, int, bool) {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: cart login [--isolated|--unisolated] [--image <ref>] [--port <port>...] <harness>\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
+	isolated := fs.Bool("isolated", false, "run vendor login inside isolated sandbox container (default)")
+	unisolated := fs.Bool("unisolated", false, "run vendor login directly on the host")
+	imageFlag := fs.String("image", "", "OCI image reference override for isolated login")
+	var ports portSliceFlag
+	fs.Var(&ports, "port", "localhost callback port to forward into isolated login container (1024..65535, repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return loginOptions{}, 0, false
+		}
+		return loginOptions{}, 2, false
+	}
+
+	var sawIsolated, sawUnisolated, sawImage, sawPort bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "isolated":
+			sawIsolated = true
+		case "unisolated":
+			sawUnisolated = true
+		case "image":
+			sawImage = true
+		case "port":
+			sawPort = true
+		}
+	})
+
+	if sawIsolated && sawUnisolated {
+		fmt.Fprintln(stderr, "error: --isolated and --unisolated are mutually exclusive")
+		return loginOptions{}, 2, false
+	}
+
+	mode := cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED
+	if *unisolated || (sawIsolated && !*isolated) {
+		mode = cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED
+	}
+
+	if mode == cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED {
+		if sawImage || *imageFlag != "" {
+			fmt.Fprintln(stderr, "error: --image cannot be combined with --unisolated")
+			return loginOptions{}, 2, false
+		}
+		if sawPort || len(ports) > 0 {
+			fmt.Fprintln(stderr, "error: --port cannot be combined with --unisolated")
+			return loginOptions{}, 2, false
+		}
+	}
+
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		fmt.Fprintln(stderr, "error: usage: cart login [--isolated|--unisolated] [--image <ref>] [--port <port>...] <harness>")
+		return loginOptions{}, 2, false
+	}
+
+	return loginOptions{
+		harness: strings.TrimSpace(fs.Arg(0)),
+		mode:    mode,
+		image:   *imageFlag,
+		ports:   []uint32(ports),
+	}, 0, true
+}
+
+func startLoginPTY(ctx context.Context, client cartv1.CartServiceClient, opts loginOptions, repoDir string, rows, cols uint32, goos string, stderr io.Writer) (string, error) {
+	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
+		Kind:         cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
+		Harness:      opts.harness,
+		RepoDir:      repoDir,
+		Rows:         rows,
+		Cols:         cols,
+		Mode:         opts.mode,
+		Image:        opts.image,
+		ForwardPorts: opts.ports,
+	})
+	if err != nil {
+		return "", fmt.Errorf("start login PTY: %s", unwrapRPCError(err))
+	}
+	if opts.mode == cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED && len(opts.ports) == 0 && (goos == "darwin" || goos == "windows") && stderr != nil {
+		fmt.Fprintf(stderr, "note: running isolated login inside a container VM on %s without --port; if the vendor CLI uses a random localhost callback port, choose its device-code / copy-paste auth flow or re-run with --port <port>.\n", goos)
+	}
+	return startResp.GetSessionId(), nil
+}
+
 func cmdLogin(client cartv1.CartServiceClient, args []string) {
-	if len(args) < 1 {
-		fatalf("usage: cart login <harness>")
+	opts, code, ok := parseLoginArgs(args, os.Stderr)
+	if !ok {
+		if code != 0 {
+			os.Exit(code)
+		}
+		return
 	}
 	rows, cols := rpc.TerminalSize(os.Stdin)
 	wd, _ := os.Getwd()
-	ctx := context.Background()
-	startResp, err := client.StartPTY(ctx, &cartv1.StartPTYRequest{
-		Kind:    cartv1.PTYKind_PTY_KIND_VENDOR_LOGIN,
-		Harness: args[0],
-		RepoDir: wd,
-		Rows:    rows,
-		Cols:    cols,
-	})
+	startCtx, cancel := context.WithTimeout(context.Background(), runRPCTimeout)
+	defer cancel()
+	sessionID, err := startLoginPTY(startCtx, client, opts, wd, rows, cols, runtime.GOOS, os.Stderr)
 	if err != nil {
-		fatalf("start login PTY: %v", err)
+		fatalf("%v", err)
 	}
-	attachSession(ctx, client, startResp.GetSessionId())
+	attachSession(context.Background(), client, sessionID)
 }
 
 func cmdApprove(ctx context.Context, client cartv1.CartServiceClient, args []string) {
