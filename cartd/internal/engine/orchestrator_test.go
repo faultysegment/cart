@@ -5,10 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,7 +89,7 @@ func TestOrchestratorUnackedHarnessFailsFast(t *testing.T) {
 	orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
 	g, err := plan.Eval("unacked.star", []byte(`
 def plan(root):
-    return node(id="n1", base=root, goal="x", inputs=[], allow_write=["a/**"], executor="agy", oracle=cmd("true"), retries=0)
+    return node(id="n1", base=root, goal="x", inputs=[], allow_write=["a/**"], executor="agy", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -158,9 +161,9 @@ func TestOrchestratorPerHarnessConcurrencyLimit(t *testing.T) {
 
 	g, err := plan.Eval("conc.star", []byte(`
 def plan(root):
-    n1 = node(id="n1", base=root, goal="a/file.txt", inputs=[], allow_write=["a/**"], executor="h1", oracle=cmd("true"), retries=0)
-    n2 = node(id="n2", base=root, goal="b/file.txt", inputs=[], allow_write=["b/**"], executor="h1", oracle=cmd("true"), retries=0)
-    n3 = node(id="n3", base=root, goal="c/file.txt", inputs=[], allow_write=["c/**"], executor="h2", oracle=cmd("true"), retries=0)
+    n1 = node(id="n1", base=root, goal="a/file.txt", inputs=[], allow_write=["a/**"], executor="h1", oracle=cmd("true"), retries=0, mode="unisolated")
+    n2 = node(id="n2", base=root, goal="b/file.txt", inputs=[], allow_write=["b/**"], executor="h1", oracle=cmd("true"), retries=0, mode="unisolated")
+    n3 = node(id="n3", base=root, goal="c/file.txt", inputs=[], allow_write=["c/**"], executor="h2", oracle=cmd("true"), retries=0, mode="unisolated")
     return join(n1, n2, n3)
 `), plan.DefaultEvalOptions())
 	if err != nil {
@@ -225,8 +228,8 @@ func TestOrchestratorPrefixReplayAndRevalidate(t *testing.T) {
 	repo := initRepoForEngine(t)
 	g1, err := plan.Eval("p1.star", []byte(`
 def plan(root):
-    s1 = node(id="s1", base=root, goal="step1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return node(id="s2", base=s1, goal="step2-v1", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    s1 = node(id="s1", base=root, goal="step1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return node(id="s2", base=s1, goal="step2-v1", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -243,8 +246,8 @@ def plan(root):
 	// Revised plan: s1 unchanged, s2 changed -> s1 MUST replay with 0 new executions!
 	g2, err := plan.Eval("p2.star", []byte(`
 def plan(root):
-    s1 = node(id="s1", base=root, goal="step1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return node(id="s2", base=s1, goal="step2-v2", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    s1 = node(id="s1", base=root, goal="step1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return node(id="s2", base=s1, goal="step2-v2", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -288,7 +291,7 @@ func TestOrchestratorCrashRecoveryAndGateFinishByHand(t *testing.T) {
 
 	g, err := plan.Eval("rec.star", []byte(`
 def plan(root):
-    s1 = node(id="s1", base=root, goal="do-s1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0)
+    s1 = node(id="s1", base=root, goal="do-s1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0, mode="unisolated")
     return gate(id="g1", base=s1, prompt="check s1")
 `), plan.DefaultEvalOptions())
 	if err != nil {
@@ -383,7 +386,7 @@ func TestOrchestratorDuplicateEventNoDoubleFoldAndVerifyingRecovery(t *testing.T
 
 	g, err := plan.Eval("dup.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="do-s1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=1)
+    return node(id="s1", base=root, goal="do-s1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=1, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +474,7 @@ func TestCompletePausedNodeByHandPreservesWorktreeOnFailure(t *testing.T) {
 
 	g, err := plan.Eval("hand.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="make ok", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0)
+    return node(id="s1", base=root, goal="make ok", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -551,9 +554,9 @@ func TestOrchestratorMergeReplayKeyTracksCandidates(t *testing.T) {
 	makePlan := func(aGoal string) *plan.GraphIR {
 		g, err := plan.Eval("m.star", []byte(`
 def plan(root):
-    ca = node(id="ca", base=root, goal="`+aGoal+`", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
-    cb = node(id="cb", base=root, goal="candB", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return merge(id="m1", base=root, candidates=[ca, cb], goal="pick best", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    ca = node(id="ca", base=root, goal="`+aGoal+`", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    cb = node(id="cb", base=root, goal="candB", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return merge(id="m1", base=root, candidates=[ca, cb], goal="pick best", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 		if err != nil {
 			t.Fatal(err)
@@ -878,7 +881,7 @@ func TestOrchestratorStartRunPreflightRejectsMissingInputsFailFast(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			g, err := plan.Eval(tc.name+".star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="x", inputs=["`+tc.input+`"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="x", inputs=["`+tc.input+`"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 			if err != nil {
 				t.Fatal(err)
@@ -912,7 +915,7 @@ def plan(root):
 	// Now verify include_dirty=true SUCCEEDS for both staged and untracked inputs!
 	gDirtyOK, err := plan.Eval("dirty_ok.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="x", inputs=["docs/cart/staged-spec.md", "docs/cart/untracked-spec.md"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="x", inputs=["docs/cart/staged-spec.md", "docs/cart/untracked-spec.md"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -980,8 +983,8 @@ func TestOrchestratorStartRunAllowsUpstreamAndGateAndPreDispatchBlocksWithoutExe
 	// and s2 MUST transition to StatusPausedBlocked with EventAttemptBlocked and ZERO executor calls.
 	g1, err := plan.Eval("upstream.star", []byte(`
 def plan(root):
-    s1 = node(id="s1", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["gen/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return node(id="s2", base=s1, goal="s2-needs-output", inputs=["gen/output.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    s1 = node(id="s1", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["gen/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return node(id="s2", base=s1, goal="s2-needs-output", inputs=["gen/output.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1023,7 +1026,7 @@ def plan(root):
 	g2, err := plan.Eval("gate.star", []byte(`
 def plan(root):
     g = gate(id="g1", base=root, prompt="maybe add file")
-    return node(id="n1", base=g, goal="after-gate-needs-file", inputs=["human/spec.md"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="n1", base=g, goal="after-gate-needs-file", inputs=["human/spec.md"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1051,8 +1054,8 @@ def plan(root):
 	// Pre-dispatch summary must include directory hint.
 	g3, err := plan.Eval("dirhint.star", []byte(`
 def plan(root):
-    s1 = node(id="s1", base=root, goal="make-subdir", inputs=[], allow_write=["gen/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return node(id="s2", base=s1, goal="dir-consumer", inputs=["gen/sub"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    s1 = node(id="s1", base=root, goal="make-subdir", inputs=[], allow_write=["gen/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return node(id="s2", base=s1, goal="dir-consumer", inputs=["gen/sub"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1080,9 +1083,9 @@ def plan(root):
 	// follows BaseID (NOT CandidateIDs) so an input only covered by a candidate fails StartRun.
 	gMergeBad, err := plan.Eval("merge_bad.star", []byte(`
 def plan(root):
-    ca = node(id="ca", base=root, goal="ca", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
-    cb = node(id="cb", base=root, goal="cb", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return merge(id="m1", base=root, candidates=[ca, cb], goal="m1", inputs=["cand/only.txt"], allow_write=["merged/**"], executor="mock", oracle=cmd("true"), retries=0)
+    ca = node(id="ca", base=root, goal="ca", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    cb = node(id="cb", base=root, goal="cb", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return merge(id="m1", base=root, candidates=[ca, cb], goal="m1", inputs=["cand/only.txt"], allow_write=["merged/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1093,10 +1096,10 @@ def plan(root):
 
 	gMergeOK, err := plan.Eval("merge_ok.star", []byte(`
 def plan(root):
-    ca = node(id="ca", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
-    cb = node(id="cb", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0)
-    m1 = merge(id="m1", base=root, candidates=[ca, cb], goal="s1-skip-creating-output", inputs=[], allow_write=["merged/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return node(id="after-m1", base=m1, goal="s2-needs-output", inputs=["merged/out.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    ca = node(id="ca", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    cb = node(id="cb", base=root, goal="s1-skip-creating-output", inputs=[], allow_write=["cand/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    m1 = merge(id="m1", base=root, candidates=[ca, cb], goal="s1-skip-creating-output", inputs=[], allow_write=["merged/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return node(id="after-m1", base=m1, goal="s2-needs-output", inputs=["merged/out.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1132,7 +1135,7 @@ func TestOrchestratorPreflightPlanDirtyWarningsAndZeroMutation(t *testing.T) {
 
 	g, err := plan.Eval("dirty_warn.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="read a", inputs=["a/file.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="read a", inputs=["a/file.txt"], allow_write=["b/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1413,6 +1416,7 @@ def plan(root):
         executor="mock",
         oracle=cmd('`+oracleCmd+`'),
         retries=0,
+        mode="unisolated",
     )
 `), plan.DefaultEvalOptions())
 	if err != nil {
@@ -1537,7 +1541,7 @@ func TestOrchestratorADRHiddenPathCollisionRejection(t *testing.T) {
 			oracleRan.Store(false)
 			g, err := plan.Eval(tc.name+".star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="`+tc.hiddenPath+`", inputs=[], allow_write=["docs/adr/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="`+tc.hiddenPath+`", inputs=[], allow_write=["docs/adr/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 			if err != nil {
 				t.Fatal(err)
@@ -1674,6 +1678,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("true"),
         retries=0,
+        mode="unisolated",
     )
 `), plan.DefaultEvalOptions())
 			if err != nil {
@@ -1771,7 +1776,7 @@ func TestOrchestratorADRStartRunFailFast(t *testing.T) {
 	// 1. Node referencing a proposed ADR must fail fast.
 	gProposed, err := plan.Eval("proposed.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-proposed-draft"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-proposed-draft"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1783,7 +1788,7 @@ def plan(root):
 	// 2. Node referencing an unknown ADR must fail fast.
 	gUnknown, err := plan.Eval("unknown.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-does-not-exist"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-does-not-exist"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1795,9 +1800,9 @@ def plan(root):
 	// 3. Merge node referencing a proposed ADR must also fail fast.
 	gMergeProposed, err := plan.Eval("merge_prop.star", []byte(`
 def plan(root):
-    ca = node(id="ca", base=root, goal="ca", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
-    cb = node(id="cb", base=root, goal="cb", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
-    return merge(id="m1", base=root, candidates=[ca, cb], goal="m", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-proposed-draft"], executor="mock", oracle=cmd("true"), retries=0)
+    ca = node(id="ca", base=root, goal="ca", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    cb = node(id="cb", base=root, goal="cb", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
+    return merge(id="m1", base=root, candidates=[ca, cb], goal="m", inputs=[], allow_write=["a/**"], adrs=["2026-12-17-proposed-draft"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1814,7 +1819,7 @@ def plan(root):
 
 	gSimple, err := plan.Eval("simple.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="x", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -1900,8 +1905,8 @@ func TestOrchestratorADRMidRunProposedPropagation(t *testing.T) {
 
 	g, err := plan.Eval("midrun.star", []byte(`
 def plan(root):
-    n1 = node(id="n1", base=root, goal="propose-adr", inputs=[], allow_write=["docs/adr/**"], executor="mock", oracle=cmd("test -f docs/adr/2026-12-18-midrun-prop.md"), retries=0)
-    return node(id="n2", base=n1, goal="downstream-work", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("test -f docs/adr/2026-12-18-midrun-prop.md && grep -q downstream-ok b/file.txt"), retries=0)
+    n1 = node(id="n1", base=root, goal="propose-adr", inputs=[], allow_write=["docs/adr/**"], executor="mock", oracle=cmd("test -f docs/adr/2026-12-18-midrun-prop.md"), retries=0, mode="unisolated")
+    return node(id="n2", base=n1, goal="downstream-work", inputs=[], allow_write=["b/**"], executor="mock", oracle=cmd("test -f docs/adr/2026-12-18-midrun-prop.md && grep -q downstream-ok b/file.txt"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 	if err != nil {
 		t.Fatal(err)
@@ -2000,7 +2005,7 @@ func TestOrchestratorADRReplayKeySensitivity(t *testing.T) {
 	evalWithADR := func(adrID string) *plan.GraphIR {
 		g, err := plan.Eval("replay.star", []byte(`
 def plan(root):
-    return node(id="s1", base=root, goal="do-work", inputs=[], allow_write=["a/**"], adrs=["`+adrID+`"], executor="mock", oracle=cmd("true"), retries=0)
+    return node(id="s1", base=root, goal="do-work", inputs=[], allow_write=["a/**"], adrs=["`+adrID+`"], executor="mock", oracle=cmd("true"), retries=0, mode="unisolated")
 `), plan.DefaultEvalOptions())
 		if err != nil {
 			t.Fatal(err)
@@ -2108,6 +2113,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("test -f a/ok.txt && test -f docs/adr/2026-12-17-proposed-draft.md && test -f docs/adr/2026-12-17-approved-unselected.md"),
         retries=0,
+        mode="unisolated",
     )
     g1 = gate(id="g1", base=s1, prompt="review and update ADRs")
     return node(
@@ -2119,6 +2125,7 @@ def plan(root):
         executor="mock",
         oracle=cmd("grep -q after-gate-done b/file.txt"),
         retries=0,
+        mode="unisolated",
     )
 `), plan.DefaultEvalOptions())
 	if err != nil {
@@ -2290,6 +2297,7 @@ func TestOrchestratorJoinFailurePausesRunWithError(t *testing.T) {
 				Executor:   "agy",
 				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
 				Retries:    0,
+				Mode:       plan.ModeUnisolated,
 			},
 			"n2": {
 				ID:         "n2",
@@ -2301,6 +2309,7 @@ func TestOrchestratorJoinFailurePausesRunWithError(t *testing.T) {
 				Executor:   "agy",
 				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
 				Retries:    0,
+				Mode:       plan.ModeUnisolated,
 			},
 			"j1": {
 				ID:        "j1",
@@ -2345,5 +2354,1221 @@ func TestOrchestratorJoinFailurePausesRunWithError(t *testing.T) {
 	}
 	if !strings.Contains(rs.Nodes["j1"].LastError, "join conflict") {
 		t.Fatalf("expected j1.LastError to contain 'join conflict', got %q", rs.Nodes["j1"].LastError)
+	}
+}
+
+type fakeOCIClient struct {
+	mu             sync.Mutex
+	rt             runner.OCIRuntimeInfo
+	images         map[string]*runner.ImageInfo
+	imageErrs      map[string]error
+	probeResults   map[string]map[string]runner.ReadinessStatus // imageRef -> harness -> status
+	detectCalls    int
+	inspectCalls   []string
+	probeCalls     []string
+	probeSpecsSeen map[string][]runner.HarnessProbeSpec
+	cleanupFilters []map[string]string
+}
+
+func newHealthyFakeOCI(defaultDigest string) *fakeOCIClient {
+	return &fakeOCIClient{
+		rt: runner.OCIRuntimeInfo{
+			Kind:      "podman",
+			Binary:    "/usr/bin/podman",
+			Version:   "5.1.0",
+			Available: true,
+			Rootless:  true,
+			Detail:    "podman 5.1.0 (rootless)",
+		},
+		images: map[string]*runner.ImageInfo{
+			config.DefaultSandboxImage: {
+				Ref:      config.DefaultSandboxImage,
+				Digest:   defaultDigest,
+				Platform: "linux/amd64",
+				User:     "1000:1000",
+			},
+		},
+		imageErrs:      make(map[string]error),
+		probeResults:   make(map[string]map[string]runner.ReadinessStatus),
+		probeSpecsSeen: make(map[string][]runner.HarnessProbeSpec),
+	}
+}
+
+func (f *fakeOCIClient) DetectRuntime(_ context.Context, _ string) runner.OCIRuntimeInfo {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detectCalls++
+	return f.rt
+}
+
+func (f *fakeOCIClient) InspectImage(_ context.Context, _ runner.OCIRuntimeInfo, ref string, _ string) (*runner.ImageInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.inspectCalls = append(f.inspectCalls, ref)
+	if err, ok := f.imageErrs[ref]; ok {
+		return nil, err
+	}
+	if img, ok := f.images[ref]; ok {
+		cp := *img
+		return &cp, nil
+	}
+	return nil, fmt.Errorf("sandbox image %q not found locally (pull_policy=never)", ref)
+}
+
+func (f *fakeOCIClient) ProbeHarnessesInImage(_ context.Context, _ runner.OCIRuntimeInfo, img *runner.ImageInfo, specs []runner.HarnessProbeSpec) map[string]runner.ReadinessStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ref := ""
+	if img != nil {
+		ref = img.Ref
+	}
+	f.probeCalls = append(f.probeCalls, ref)
+	f.probeSpecsSeen[ref] = append([]runner.HarnessProbeSpec(nil), specs...)
+
+	out := make(map[string]runner.ReadinessStatus, len(specs))
+	custom := f.probeResults[ref]
+	for _, s := range specs {
+		if st, ok := custom[s.Name]; ok {
+			out[s.Name] = st
+			continue
+		}
+		out[s.Name] = runner.ReadinessStatus{
+			Name:      s.Name,
+			Binary:    s.ContainerBinary,
+			Installed: true,
+			Ready:     true,
+			Detail:    "ok",
+		}
+	}
+	return out
+}
+
+func (f *fakeOCIClient) BuildRunArgs(_ runner.OCIRuntimeInfo, _ runner.ProcessRequest) ([]string, error) {
+	return []string{"run"}, nil
+}
+
+func (f *fakeOCIClient) ForceRemove(_ context.Context, _ runner.OCIRuntimeInfo, _ string) error {
+	return nil
+}
+
+func (f *fakeOCIClient) CleanupStaleContainers(_ context.Context, _ runner.OCIRuntimeInfo, labelFilters map[string]string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make(map[string]string, len(labelFilters))
+	for k, v := range labelFilters {
+		cp[k] = v
+	}
+	f.cleanupFilters = append(f.cleanupFilters, cp)
+	return []string{"cart-stale-1"}, nil
+}
+
+type modeAwareMockAdapter struct {
+	name      string
+	mu        sync.Mutex
+	workDirs  []string
+	modesSeen []plan.ExecutionMode
+}
+
+func (m *modeAwareMockAdapter) Name() string { return m.name }
+func (m *modeAwareMockAdapter) CheckReady(_ context.Context, bin string) runner.ReadinessStatus {
+	return runner.ReadinessStatus{Name: m.name, Binary: bin, Installed: true, Ready: true}
+}
+func (m *modeAwareMockAdapter) LoginCommand(_ string) []string   { return []string{"true"} }
+func (m *modeAwareMockAdapter) PlanCommand(_, _ string) []string { return []string{"true"} }
+func (m *modeAwareMockAdapter) BuildExecCommand(bin, prompt, workDir string) []string {
+	return m.BuildExecCommandForMode(bin, prompt, workDir, plan.ModeUnisolated)
+}
+func (m *modeAwareMockAdapter) BuildExecCommandForMode(_, prompt, workDir string, mode plan.ExecutionMode) []string {
+	m.mu.Lock()
+	m.workDirs = append(m.workDirs, workDir)
+	m.modesSeen = append(m.modesSeen, mode)
+	m.mu.Unlock()
+	goal := prompt
+	for _, line := range strings.Split(prompt, "\n") {
+		if strings.HasPrefix(line, "Goal: ") {
+			goal = strings.TrimPrefix(line, "Goal: ")
+			break
+		}
+	}
+	return []string{"mock-iso", m.name, goal, prompt}
+}
+
+func findMount(mounts []runner.SandboxMount, ctrPath string) (runner.SandboxMount, bool) {
+	for _, m := range mounts {
+		if m.ContainerPath == ctrPath {
+			return m, true
+		}
+	}
+	return runner.SandboxMount{}, false
+}
+
+func TestOrchestratorSandboxPreflightAndStartRunFailClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+
+	evalIsolated := func(t *testing.T, src string) *plan.GraphIR {
+		t.Helper()
+		g, err := plan.Eval("iso.star", []byte(src), plan.DefaultEvalOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+
+	gSingle := evalIsolated(t, `
+def plan(root):
+    return node(id="s1", base=root, goal="x", inputs=["a/file.txt"], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`)
+
+	assertNoEventsOrSnapshots := func(t *testing.T, cfg *config.Config, st *store.Store) {
+		t.Helper()
+		metas, err := st.ListRunMeta(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(metas) != 0 {
+			t.Fatalf("expected 0 persisted runs on fail-closed StartRun, got %d", len(metas))
+		}
+		if entries, err := os.ReadDir(filepath.Join(cfg.StateDir, "repos")); err == nil && len(entries) > 0 {
+			t.Fatalf("expected 0 bare repos / snapshots captured on fail-closed StartRun, found %d", len(entries))
+		}
+	}
+
+	t.Run("missing_runtime_nil_backend", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.StateDir = t.TempDir()
+		st, err := store.Open(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+
+		pf, err := orch.PreflightPlan(ctx, repo, gSingle, false)
+		if err != nil {
+			t.Fatalf("PreflightPlan: %v", err)
+		}
+		if len(pf.SandboxErrors) != 1 || pf.SandboxErrors[0].Kind != SandboxIssueRuntimeUnavailable {
+			t.Fatalf("expected SandboxIssueRuntimeUnavailable, got %+v", pf.SandboxErrors)
+		}
+		_, err = orch.StartRun(ctx, repo, gSingle, StartOptions{})
+		if !errors.Is(err, ErrSandboxUnavailable) {
+			t.Fatalf("expected ErrSandboxUnavailable from StartRun, got %v", err)
+		}
+		var sbErr *SandboxPreflightError
+		if !errors.As(err, &sbErr) || len(sbErr.Issues) != 1 || sbErr.Issues[0].Kind != SandboxIssueRuntimeUnavailable {
+			t.Fatalf("expected typed SandboxPreflightError, got %v", err)
+		}
+		assertNoEventsOrSnapshots(t, cfg, st)
+	})
+
+	t.Run("missing_runtime_unavailable_client", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.StateDir = t.TempDir()
+		st, err := store.Open(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+		fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("1", 64))
+		fakeOCI.rt = runner.OCIRuntimeInfo{Available: false, Detail: "podman: not found; docker: daemon stopped"}
+		orch.SetContainerBackend(fakeOCI, &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+			t.Fatal("container runner must not run")
+			return nil, nil
+		}})
+
+		pf, err := orch.PreflightPlan(ctx, repo, gSingle, false)
+		if err != nil {
+			t.Fatalf("PreflightPlan: %v", err)
+		}
+		if len(pf.SandboxErrors) != 1 || pf.SandboxErrors[0].Kind != SandboxIssueRuntimeUnavailable {
+			t.Fatalf("expected SandboxIssueRuntimeUnavailable, got %+v", pf.SandboxErrors)
+		}
+		if _, err := orch.StartRun(ctx, repo, gSingle, StartOptions{}); !errors.Is(err, ErrSandboxUnavailable) {
+			t.Fatalf("expected ErrSandboxUnavailable, got %v", err)
+		}
+		assertNoEventsOrSnapshots(t, cfg, st)
+	})
+
+	t.Run("missing_image", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.StateDir = t.TempDir()
+		st, err := store.Open(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+		fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("1", 64))
+		delete(fakeOCI.images, config.DefaultSandboxImage)
+		orch.SetContainerBackend(fakeOCI, &funcRunner{})
+
+		pf, err := orch.PreflightPlan(ctx, repo, gSingle, false)
+		if err != nil {
+			t.Fatalf("PreflightPlan: %v", err)
+		}
+		if len(pf.SandboxErrors) != 1 || pf.SandboxErrors[0].Kind != SandboxIssueImageMissing || pf.SandboxErrors[0].NodeID != "s1" {
+			t.Fatalf("expected SandboxIssueImageMissing for s1, got %+v", pf.SandboxErrors)
+		}
+		if _, err := orch.StartRun(ctx, repo, gSingle, StartOptions{}); !errors.Is(err, ErrSandboxUnavailable) {
+			t.Fatalf("expected ErrSandboxUnavailable, got %v", err)
+		}
+		assertNoEventsOrSnapshots(t, cfg, st)
+	})
+
+	t.Run("root_image_user_rejected", func(t *testing.T) {
+		for _, badUser := range []string{"", "0", "root", "0:0", "root:root"} {
+			cfg := config.Default()
+			cfg.StateDir = t.TempDir()
+			st, err := store.Open(cfg.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+			fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("a", 64))
+			fakeOCI.images[config.DefaultSandboxImage].User = badUser
+			orch.SetContainerBackend(fakeOCI, &funcRunner{})
+
+			pf, err := orch.PreflightPlan(ctx, repo, gSingle, false)
+			if err != nil {
+				st.Close()
+				t.Fatalf("PreflightPlan(user=%q): %v", badUser, err)
+			}
+			if len(pf.SandboxErrors) != 1 || pf.SandboxErrors[0].Kind != SandboxIssueImageInvalid {
+				st.Close()
+				t.Fatalf("expected SandboxIssueImageInvalid for root user %q, got %+v", badUser, pf.SandboxErrors)
+			}
+			if _, err := orch.StartRun(ctx, repo, gSingle, StartOptions{}); !errors.Is(err, ErrSandboxUnavailable) {
+				st.Close()
+				t.Fatalf("expected ErrSandboxUnavailable for root user %q, got %v", badUser, err)
+			}
+			assertNoEventsOrSnapshots(t, cfg, st)
+			st.Close()
+		}
+	})
+
+	t.Run("batched_probe_missing_harness_unacked_and_warnings", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.StateDir = t.TempDir()
+		cfg.Harnesses["claude"].RiskAcked = true
+		// Leave agy unacked to verify SandboxIssueHarnessUnacked in PreflightPlan.
+		st, err := store.Open(cfg.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+		fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("b", 64))
+		fakeOCI.rt = runner.OCIRuntimeInfo{
+			Kind:      "docker",
+			Binary:    "/usr/bin/docker",
+			Version:   "27.0.0",
+			Available: true,
+			Rootless:  true,
+		}
+		fakeOCI.probeResults[config.DefaultSandboxImage] = map[string]runner.ReadinessStatus{
+			"mock":   {Name: "mock", Binary: "/bin/sh", Installed: true, Ready: true},
+			"claude": {Name: "claude", Binary: "claude", Installed: false, Ready: false, Detail: "binary not found in image PATH"},
+			"agy":    {Name: "agy", Binary: "/usr/local/bin/agy", Installed: true, Ready: true},
+		}
+		orch.SetContainerBackend(fakeOCI, &funcRunner{})
+
+		gMulti := evalIsolated(t, `
+def plan(root):
+    n1 = node(id="n1", base=root, goal="g1", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+    n2 = node(id="n2", base=root, goal="g2", inputs=[], allow_write=["b/**"], executor="claude", oracle=cmd("true"), retries=0)
+    n3 = node(id="n3", base=root, goal="g3", inputs=[], allow_write=["c/**"], executor="agy", oracle=cmd("true"), retries=0)
+    return join(n1, n2, n3)
+`)
+		pf, err := orch.PreflightPlan(ctx, repo, gMulti, false)
+		if err != nil {
+			t.Fatalf("PreflightPlan: %v", err)
+		}
+
+		// InspectImage and ProbeHarnessesInImage must each be called ONCE (batched!) for the single shared image.
+		if len(fakeOCI.inspectCalls) != 1 {
+			t.Fatalf("expected 1 InspectImage call for shared default image, got %d (%v)", len(fakeOCI.inspectCalls), fakeOCI.inspectCalls)
+		}
+		if len(fakeOCI.probeCalls) != 1 {
+			t.Fatalf("expected 1 batched ProbeHarnessesInImage call, got %d", len(fakeOCI.probeCalls))
+		}
+		if len(fakeOCI.probeSpecsSeen[config.DefaultSandboxImage]) != 3 {
+			t.Fatalf("expected 3 harness specs in single batched probe, got %+v", fakeOCI.probeSpecsSeen[config.DefaultSandboxImage])
+		}
+
+		// Blocking errors: n2 missing claude in image + n3 agy unacked.
+		var sawMissingClaude, sawUnackedAgy bool
+		for _, iss := range pf.SandboxErrors {
+			if iss.NodeID == "n2" && iss.Kind == SandboxIssueHarnessMissingInImage && iss.Harness == "claude" {
+				sawMissingClaude = true
+			}
+			if iss.NodeID == "n3" && iss.Kind == SandboxIssueHarnessUnacked && iss.Harness == "agy" {
+				sawUnackedAgy = true
+			}
+		}
+		if !sawMissingClaude || !sawUnackedAgy {
+			t.Fatalf("expected missing claude + unacked agy errors, got %+v", pf.SandboxErrors)
+		}
+
+		// Non-blocking warnings: uninitialized profile for claude & agy (NOT mock), plus rootless Docker on Linux.
+		var sawClaudeProfile, sawAgyProfile, sawMockProfile, sawRootlessDocker bool
+		for _, w := range pf.SandboxWarnings {
+			switch w.Kind {
+			case SandboxIssueProfileUninitialized:
+				switch w.Harness {
+				case "claude":
+					sawClaudeProfile = true
+				case "agy":
+					sawAgyProfile = true
+				case "mock":
+					sawMockProfile = true
+				}
+			case SandboxIssueRootlessDockerUIDWarning:
+				sawRootlessDocker = true
+			}
+		}
+		if !sawClaudeProfile || !sawAgyProfile || sawMockProfile {
+			t.Fatalf("unexpected profile warnings (claude=%v agy=%v mock=%v): %+v", sawClaudeProfile, sawAgyProfile, sawMockProfile, pf.SandboxWarnings)
+		}
+		if runtime.GOOS == "linux" && !sawRootlessDocker {
+			t.Fatalf("expected SandboxIssueRootlessDockerUIDWarning on Linux rootless Docker, got %+v", pf.SandboxWarnings)
+		}
+
+		// Initializing claude profile clears claude's profile warning.
+		claudeProf := filepath.Join(cfg.StateDir, "profiles", "claude")
+		if err := os.MkdirAll(claudeProf, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(claudeProf, ".initialized"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pf2, err := orch.PreflightPlan(ctx, repo, gMulti, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range pf2.SandboxWarnings {
+			if w.Kind == SandboxIssueProfileUninitialized && w.Harness == "claude" {
+				t.Fatalf("expected claude profile warning to clear after profile init, got %+v", pf2.SandboxWarnings)
+			}
+		}
+	})
+}
+
+func TestOrchestratorUnisolatedPassesWithoutOCIRuntime(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&customMockAdapter{name: "mock"})
+	realRunner := runner.NewLocalSubprocessRunner()
+	r := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if req.Sandbox != nil {
+			t.Fatalf("unisolated run must never pass SandboxSpec")
+		}
+		if len(req.Command) > 0 && req.Command[0] == "mock-exec" {
+			_ = os.WriteFile(filepath.Join(req.Dir, "a", "file.txt"), []byte("host-ok\n"), 0o644)
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return realRunner.Run(ctx, req)
+	}}
+	orch := NewOrchestrator(cfg, st, r, reg)
+	fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("9", 64))
+	fakeOCI.rt = runner.OCIRuntimeInfo{Available: false, Detail: "no oci runtime"}
+	orch.SetContainerBackend(fakeOCI, &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		t.Fatal("container runner must never be invoked for unisolated plan")
+		return nil, nil
+	}})
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("uniso.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="host edit", inputs=["a/file.txt"], allow_write=["a/**"], executor="mock", oracle=cmd("grep -q host-ok a/file.txt"), retries=0, mode="unisolated")
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pf, err := orch.PreflightPlan(ctx, repo, g, false)
+	if err != nil {
+		t.Fatalf("PreflightPlan: %v", err)
+	}
+	if len(pf.SandboxErrors) != 0 || len(pf.SandboxWarnings) != 0 {
+		t.Fatalf("expected zero sandbox issues for unisolated plan, got err=%+v warn=%+v", pf.SandboxErrors, pf.SandboxWarnings)
+	}
+	if fakeOCI.detectCalls != 0 {
+		t.Fatalf("expected 0 OCI DetectRuntime calls for unisolated plan, got %d", fakeOCI.detectCalls)
+	}
+
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun unisolated without runtime: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Status == RunCompleted
+	}, "unisolated run completes without OCI runtime")
+	if fakeOCI.detectCalls != 0 {
+		t.Fatalf("expected 0 OCI DetectRuntime calls throughout unisolated run, got %d", fakeOCI.detectCalls)
+	}
+}
+
+func TestOrchestratorIsolatedNodeMergeMaterializeGitTamperingAndContainerOracle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo, _ := initADRRepoForEngine(t)
+	absRepo, err := filepath.Abs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoImg := "repo-default:v1"
+	repoDigest := "sha256:" + strings.Repeat("a", 64)
+	mergeImg := "custom-merge:v1"
+	mergeDigest := "sha256:" + strings.Repeat("b", 64)
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	cfg.Sandbox.RepoImages = map[string]string{absRepo: repoImg}
+
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	adapter := &modeAwareMockAdapter{name: "mock"}
+	reg.Register(adapter)
+
+	fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("0", 64))
+	fakeOCI.images[repoImg] = &runner.ImageInfo{Ref: repoImg, Digest: repoDigest, Platform: "linux/amd64", User: "1000:1000"}
+	fakeOCI.images[mergeImg] = &runner.ImageInfo{Ref: mergeImg, Digest: mergeDigest, Platform: "linux/arm64", User: "1000:1000"}
+
+	var (
+		mu              sync.Mutex
+		execChecksErr   string
+		oracleChecksErr string
+		execCount       int
+		oracleCount     int
+		mergePromptSeen string
+	)
+	recordExecErr := func(msg string) {
+		mu.Lock()
+		if execChecksErr == "" {
+			execChecksErr = msg
+		}
+		mu.Unlock()
+	}
+	recordOracleErr := func(msg string) {
+		mu.Lock()
+		if oracleChecksErr == "" {
+			oracleChecksErr = msg
+		}
+		mu.Unlock()
+	}
+
+	hostRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		return nil, errors.New("host runner must NEVER be invoked for isolated nodes or oracles")
+	}}
+
+	containerRunner := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if req.Sandbox == nil {
+			return nil, errors.New("expected non-nil SandboxSpec on container runner")
+		}
+		role := req.Sandbox.Labels["cart.role"]
+		nodeID := req.Sandbox.Labels["cart.node_id"]
+		wsMount, hasWS := findMount(req.Sandbox.Mounts, "/workspace")
+		if !hasWS {
+			return nil, errors.New("missing /workspace mount")
+		}
+
+		if role == "exec" {
+			mu.Lock()
+			execCount++
+			mu.Unlock()
+
+			// Verify zero .git in materialized workspace.
+			if _, statErr := os.Lstat(filepath.Join(wsMount.HostPath, ".git")); !os.IsNotExist(statErr) {
+				recordExecErr("materialized isolated workspace unexpectedly contains .git")
+			}
+			// Verify hidden ADRs are stripped from materialized workspace.
+			if _, statErr := os.Lstat(filepath.Join(wsMount.HostPath, "docs/adr/2026-12-17-proposed-draft.md")); !os.IsNotExist(statErr) {
+				recordExecErr("hidden proposed ADR leaked into isolated workspace")
+			}
+			// Verify harness profile mount exists at /home/cart with 0700 perms.
+			profMount, hasProf := findMount(req.Sandbox.Mounts, "/home/cart")
+			if !hasProf || profMount.ReadOnly {
+				recordExecErr("missing rw /home/cart profile mount on Executor container")
+			} else if info, statErr := os.Stat(profMount.HostPath); statErr != nil || info.Mode().Perm() != 0o700 {
+				recordExecErr(fmt.Sprintf("unexpected profile dir mode: err=%v info=%v", statErr, info))
+			}
+			if req.Sandbox.EphemeralHome || req.Sandbox.NetworkMode != "default" {
+				recordExecErr(fmt.Sprintf("unexpected executor sandbox settings: ephemeral=%v net=%q", req.Sandbox.EphemeralHome, req.Sandbox.NetworkMode))
+			}
+
+			// Verify pinned digest per node.
+			wantDigest := repoDigest
+			if nodeID == "m1" {
+				wantDigest = mergeDigest
+			}
+			if req.Sandbox.Image != wantDigest {
+				recordExecErr(fmt.Sprintf("node %s expected pinned digest %s, got %s", nodeID, wantDigest, req.Sandbox.Image))
+			}
+
+			// Plant hostile .git tampering (root .git dir + nested a/.git file) to verify NeutralizeGitEntries.
+			_ = os.MkdirAll(filepath.Join(wsMount.HostPath, ".git"), 0o755)
+			_ = os.WriteFile(filepath.Join(wsMount.HostPath, ".git", "HEAD"), []byte("ref: refs/heads/evil\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(wsMount.HostPath, "a", ".git"), []byte("gitdir: /etc/passwd\n"), 0o644)
+
+			switch nodeID {
+			case "ca":
+				_ = os.WriteFile(filepath.Join(wsMount.HostPath, "a", "out.txt"), []byte("cand-a\n"), 0o644)
+			case "cb":
+				_ = os.WriteFile(filepath.Join(wsMount.HostPath, "b", "out.txt"), []byte("cand-b\n"), 0o644)
+			case "m1":
+				candMount, hasCand := findMount(req.Sandbox.Mounts, "/candidates")
+				if !hasCand || !candMount.ReadOnly {
+					recordExecErr("merge container missing read-only /candidates mount")
+				} else {
+					if _, err := os.Stat(filepath.Join(candMount.HostPath, "ca.diff")); err != nil {
+						recordExecErr("missing ca.diff in /candidates mount")
+					}
+					if _, err := os.Stat(filepath.Join(candMount.HostPath, "cb.diff")); err != nil {
+						recordExecErr("missing cb.diff in /candidates mount")
+					}
+				}
+				mu.Lock()
+				mergePromptSeen = req.Command[3]
+				mu.Unlock()
+				_ = os.WriteFile(filepath.Join(wsMount.HostPath, "a", "merged.txt"), []byte("merged-ok\n"), 0o644)
+			}
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("exec ok")}, nil
+		}
+
+		if role == "oracle" {
+			mu.Lock()
+			oracleCount++
+			mu.Unlock()
+
+			// Oracle MUST use ephemeral home, NEVER mount /home/cart, and have zero .git in workspace.
+			if !req.Sandbox.EphemeralHome {
+				recordOracleErr("oracle container must set EphemeralHome=true")
+			}
+			if _, hasProf := findMount(req.Sandbox.Mounts, "/home/cart"); hasProf {
+				recordOracleErr("oracle container MUST NOT mount /home/cart profile")
+			}
+			if _, statErr := os.Lstat(filepath.Join(wsMount.HostPath, ".git")); !os.IsNotExist(statErr) {
+				recordOracleErr("oracle workspace must not contain .git")
+			}
+			if _, statErr := os.Lstat(filepath.Join(wsMount.HostPath, "a", ".git")); !os.IsNotExist(statErr) {
+				recordOracleErr("neutralized a/.git leaked into oracle workspace")
+			}
+			// Verify network mode: none by default, default only when cmd(..., network=True).
+			wantNet := "none"
+			if nodeID == "cb" {
+				wantNet = "default"
+			}
+			if req.Sandbox.NetworkMode != wantNet {
+				recordOracleErr(fmt.Sprintf("oracle %s expected network=%q, got %q", nodeID, wantNet, req.Sandbox.NetworkMode))
+			}
+			wantDigest := repoDigest
+			if nodeID == "m1" {
+				wantDigest = mergeDigest
+			}
+			if req.Sandbox.Image != wantDigest {
+				recordOracleErr(fmt.Sprintf("oracle %s expected pinned digest %s, got %s", nodeID, wantDigest, req.Sandbox.Image))
+			}
+
+			// Execute the real sh -c oracle command against the materialized workspace.
+			c := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...)
+			c.Dir = wsMount.HostPath
+			out, runErr := c.CombinedOutput()
+			exitCode := 0
+			if runErr != nil {
+				var ee *exec.ExitError
+				if errors.As(runErr, &ee) {
+					exitCode = ee.ExitCode()
+				} else {
+					return nil, runErr
+				}
+			}
+			return &runner.ProcessResult{ExitCode: exitCode, Output: out}, nil
+		}
+		return nil, fmt.Errorf("unexpected container role %q", role)
+	}}
+
+	orch := NewOrchestrator(cfg, st, hostRunner, reg)
+	orch.SetContainerBackend(fakeOCI, containerRunner)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("iso_merge.star", []byte(`
+def plan(root):
+    ca = node(
+        id="ca",
+        base=root,
+        goal="write ca",
+        inputs=["a/file.txt"],
+        allow_write=["a/**"],
+        adrs=["2026-12-17-approved-selected"],
+        executor="mock",
+        oracle=cmd("test -f a/out.txt && test -f docs/adr/2026-12-17-proposed-draft.md"),
+        retries=0,
+    )
+    cb = node(
+        id="cb",
+        base=root,
+        goal="write cb",
+        inputs=["b/file.txt"],
+        allow_write=["b/**"],
+        executor="mock",
+        oracle=cmd("test -f b/out.txt", network=True),
+        retries=0,
+    )
+    return merge(
+        id="m1",
+        base=root,
+        candidates=[ca, cb],
+        goal="merge candidates",
+        inputs=[],
+        allow_write=["a/**"],
+        executor="mock",
+        oracle=cmd("test -f a/merged.txt && grep -q merged-ok a/merged.txt"),
+        retries=0,
+        image="custom-merge:v1",
+    )
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun isolated: %v", err)
+	}
+
+	waitUntil(t, 15*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && (rs.Status == RunCompleted || rs.Status == RunPaused)
+	}, "isolated node+merge run completion")
+
+	mu.Lock()
+	gotExecErr := execChecksErr
+	gotOracleErr := oracleChecksErr
+	gotMergePrompt := mergePromptSeen
+	gotExecCount := execCount
+	gotOracleCount := oracleCount
+	mu.Unlock()
+	if gotExecErr != "" {
+		t.Fatalf("executor container assertion failed: %s", gotExecErr)
+	}
+	if gotOracleErr != "" {
+		t.Fatalf("oracle container assertion failed: %s", gotOracleErr)
+	}
+
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Status != RunCompleted {
+		t.Fatalf("expected RunCompleted, got %s (ca=%+v cb=%+v m1=%+v)", rs.Status, rs.Nodes["ca"], rs.Nodes["cb"], rs.Nodes["m1"])
+	}
+	if gotExecCount != 3 || gotOracleCount != 3 {
+		t.Fatalf("expected 3 executor + 3 oracle container runs, got exec=%d oracle=%d", gotExecCount, gotOracleCount)
+	}
+
+	// Verify container path hygiene on merge prompt and BuildExecCommandForMode.
+	if !strings.Contains(gotMergePrompt, "Read-only candidate diffs directory: /candidates\n") {
+		t.Fatalf("merge prompt must reference container path /candidates, got:\n%s", gotMergePrompt)
+	}
+	if strings.Contains(gotMergePrompt, cfg.StateDir) {
+		t.Fatalf("host StateDir leaked into isolated merge prompt:\n%s", gotMergePrompt)
+	}
+	adapter.mu.Lock()
+	for i, wd := range adapter.workDirs {
+		if wd != "/workspace" || adapter.modesSeen[i] != plan.ModeIsolated {
+			t.Fatalf("BuildExecCommandForMode[%d] expected (/workspace, isolated), got (%q, %q)", i, wd, adapter.modesSeen[i])
+		}
+	}
+	adapter.mu.Unlock()
+
+	// Verify EventPlanFrozen pins runtime, default image, resolved images, and platforms;
+	// and EventAttemptStarted records Mode and pinned ImageDigest.
+	evs := readRunEventsForTest(t, ctx, st, runID)
+	var sawFrozen bool
+	startedDigests := make(map[string]string)
+	for _, ev := range evs {
+		if ev.Type == EventPlanFrozen {
+			sawFrozen = true
+			if ev.SandboxRuntime != "podman" || ev.DefaultImage != repoImg {
+				t.Fatalf("unexpected PlanFrozen sandbox metadata: runtime=%q defaultImg=%q", ev.SandboxRuntime, ev.DefaultImage)
+			}
+			if ev.ResolvedImages[repoImg] != repoDigest || ev.ResolvedImages[mergeImg] != mergeDigest {
+				t.Fatalf("unexpected PlanFrozen ResolvedImages: %+v", ev.ResolvedImages)
+			}
+			if ev.ResolvedPlatforms[repoDigest] != "linux/amd64" || ev.ResolvedPlatforms[mergeDigest] != "linux/arm64" {
+				t.Fatalf("unexpected PlanFrozen ResolvedPlatforms: %+v", ev.ResolvedPlatforms)
+			}
+		}
+		if ev.Type == EventAttemptStarted {
+			if ev.Mode != plan.ModeIsolated {
+				t.Fatalf("EventAttemptStarted for %s expected ModeIsolated, got %q", ev.NodeID, ev.Mode)
+			}
+			startedDigests[ev.NodeID] = ev.ImageDigest
+		}
+	}
+	if !sawFrozen {
+		t.Fatal("missing EventPlanFrozen")
+	}
+	if startedDigests["ca"] != repoDigest || startedDigests["cb"] != repoDigest || startedDigests["m1"] != mergeDigest {
+		t.Fatalf("unexpected EventAttemptStarted ImageDigests: %+v", startedDigests)
+	}
+}
+
+func TestOrchestratorIsolatedOOMExit137SurfacesInFailureSummary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&modeAwareMockAdapter{name: "mock"})
+	fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("c", 64))
+
+	var oracleCalled atomic.Bool
+	containerRunner := &funcRunner{fn: func(_ context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		if req.Sandbox.Labels["cart.role"] == "oracle" {
+			oracleCalled.Store(true)
+			return &runner.ProcessResult{ExitCode: 0}, nil
+		}
+		return &runner.ProcessResult{ExitCode: runner.ContainerOOMExitCode, Output: []byte("Killed")}, nil
+	}}
+
+	orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), reg)
+	orch.SetContainerBackend(fakeOCI, containerRunner)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("oom.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="heavy task", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Nodes["s1"].Status == StatusPausedFailed
+	}, "s1 pauses on exit-137 OOM")
+
+	if oracleCalled.Load() {
+		t.Fatal("Oracle must not run after exit-137 OOM kill")
+	}
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rs.Nodes["s1"].LastError, runner.ContainerOOMMessage) {
+		t.Fatalf("expected OOM diagnostic %q in LastError, got %q", runner.ContainerOOMMessage, rs.Nodes["s1"].LastError)
+	}
+}
+
+func TestOrchestratorIsolatedCompletePausedNodeByHandRunsContainerizedOracle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo, _ := initADRRepoForEngine(t)
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&modeAwareMockAdapter{name: "mock"})
+	pinnedDigest := "sha256:" + strings.Repeat("d", 64)
+	fakeOCI := newHealthyFakeOCI(pinnedDigest)
+
+	var (
+		mu              sync.Mutex
+		oracleRuns      int
+		lastOracleSpec  *runner.SandboxSpec
+		sawHiddenADR    bool
+		sawGitInOracle  bool
+	)
+
+	hostRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		return nil, errors.New("host runner must not be used for isolated node or hand-completion oracle")
+	}}
+	containerRunner := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		wsMount, _ := findMount(req.Sandbox.Mounts, "/workspace")
+		if req.Sandbox.Labels["cart.role"] == "exec" {
+			// Do not create a/ok.txt so attempt 1 fails oracle and pauses.
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("incomplete")}, nil
+		}
+		// Oracle container
+		specCopy := *req.Sandbox
+		_, gitErr := os.Lstat(filepath.Join(wsMount.HostPath, ".git"))
+		_, adrErr := os.Stat(filepath.Join(wsMount.HostPath, "docs/adr/2026-12-17-proposed-draft.md"))
+		mu.Lock()
+		oracleRuns++
+		lastOracleSpec = &specCopy
+		sawGitInOracle = !os.IsNotExist(gitErr)
+		sawHiddenADR = (adrErr == nil)
+		mu.Unlock()
+
+		c := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...)
+		c.Dir = wsMount.HostPath
+		out, runErr := c.CombinedOutput()
+		exitCode := 0
+		if runErr != nil {
+			var ee *exec.ExitError
+			if errors.As(runErr, &ee) {
+				exitCode = ee.ExitCode()
+			} else {
+				return nil, runErr
+			}
+		}
+		return &runner.ProcessResult{ExitCode: exitCode, Output: out}, nil
+	}}
+
+	orch := NewOrchestrator(cfg, st, hostRunner, reg)
+	orch.SetContainerBackend(fakeOCI, containerRunner)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("iso_hand.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="fix me", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/ok.txt && test -f docs/adr/2026-12-17-proposed-draft.md"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID, err := orch.StartRun(ctx, repo, g, StartOptions{})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch.GetRunState(ctx, runID)
+		return err == nil && rs.Nodes["s1"].Status == StatusPausedFailed
+	}, "isolated node pauses after oracle fail")
+
+	wtDir, err := orch.PreparePausedNodeWorktree(ctx, runID, "s1")
+	if err != nil {
+		t.Fatalf("PreparePausedNodeWorktree: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "a", "ok.txt"), []byte("hand-fixed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := orch.CompletePausedNodeByHand(ctx, runID, "s1", wtDir); err != nil {
+		t.Fatalf("CompletePausedNodeByHand(isolated): %v", err)
+	}
+
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rs.Status != RunCompleted {
+		t.Fatalf("expected RunCompleted after hand fix, got %s", rs.Status)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if oracleRuns != 2 {
+		t.Fatalf("expected 2 containerized oracle runs (attempt 1 + hand completion), got %d", oracleRuns)
+	}
+	if lastOracleSpec == nil || lastOracleSpec.Image != pinnedDigest || lastOracleSpec.NetworkMode != "none" || !lastOracleSpec.EphemeralHome {
+		t.Fatalf("unexpected hand-completion oracle SandboxSpec: %+v", lastOracleSpec)
+	}
+	if _, hasProf := findMount(lastOracleSpec.Mounts, "/home/cart"); hasProf {
+		t.Fatal("hand-completion oracle container must not mount /home/cart profile")
+	}
+	if sawGitInOracle {
+		t.Fatal("hand-completion oracle workspace must not contain .git")
+	}
+	if !sawHiddenADR {
+		t.Fatal("hand-completion oracle workspace must contain restored hidden ADR")
+	}
+}
+
+func TestOrchestratorReplayKeyInvalidatesOnModeAndImageDigest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	// Direct unit check on replayKey.
+	d1 := "sha256:" + strings.Repeat("1", 64)
+	d2 := "sha256:" + strings.Repeat("2", 64)
+	rs1 := &RunState{
+		DefaultImage:   config.DefaultSandboxImage,
+		ResolvedImages: map[string]string{config.DefaultSandboxImage: d1},
+	}
+	rs2 := &RunState{
+		DefaultImage:   config.DefaultSandboxImage,
+		ResolvedImages: map[string]string{config.DefaultSandboxImage: d2},
+	}
+	nIso := plan.NodeIR{ID: "s1", Kind: plan.KindNode, Mode: plan.ModeIsolated, Goal: "g", AllowWrite: []string{"a/**"}, Executor: "mock"}
+	nUniso := plan.NodeIR{ID: "s1", Kind: plan.KindNode, Mode: plan.ModeUnisolated, Goal: "g", AllowWrite: []string{"a/**"}, Executor: "mock"}
+
+	if replayKey(rs1, "tree1", nIso) == replayKey(rs1, "tree1", nUniso) {
+		t.Fatal("replayKey must differ between isolated and unisolated modes")
+	}
+	if replayKey(rs1, "tree1", nIso) == replayKey(rs2, "tree1", nIso) {
+		t.Fatal("replayKey must differ when resolved ImageDigest changes")
+	}
+
+	// End-to-end replay invalidation when sandbox image digest changes.
+	repo := initRepoForEngine(t)
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&modeAwareMockAdapter{name: "mock"})
+	fakeOCI := newHealthyFakeOCI(d1)
+
+	var execs atomic.Int32
+	containerRunner := &funcRunner{fn: func(_ context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		wsMount, _ := findMount(req.Sandbox.Mounts, "/workspace")
+		if req.Sandbox.Labels["cart.role"] == "exec" {
+			execs.Add(1)
+			_ = os.WriteFile(filepath.Join(wsMount.HostPath, "a", "file.txt"), []byte("done\n"), 0o644)
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+	}}
+
+	orch := NewOrchestrator(cfg, st, runner.NewLocalSubprocessRunner(), reg)
+	orch.SetContainerBackend(fakeOCI, containerRunner)
+	if err := orch.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch.Stop()
+
+	g, err := plan.Eval("iso_replay.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="iso-work", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("true"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runAndWait := func(label string) {
+		id, err := orch.StartRun(ctx, repo, g, StartOptions{})
+		if err != nil {
+			t.Fatalf("%s StartRun: %v", label, err)
+		}
+		waitUntil(t, 10*time.Second, func() bool {
+			rs, err := orch.GetRunState(ctx, id)
+			return err == nil && rs.Status == RunCompleted
+		}, label)
+	}
+
+	// Run 1 with d1 -> executes once.
+	runAndWait("run1-d1")
+	if execs.Load() != 1 {
+		t.Fatalf("after run1 expected 1 exec, got %d", execs.Load())
+	}
+	// Run 2 with same d1 -> replays (still 1 exec).
+	runAndWait("run2-d1-replay")
+	if execs.Load() != 1 {
+		t.Fatalf("after run2 expected replay (1 exec), got %d", execs.Load())
+	}
+	// Rebuild image -> digest changes to d2 -> Run 3 MUST invalidate replay cache!
+	fakeOCI.mu.Lock()
+	fakeOCI.images[config.DefaultSandboxImage].Digest = d2
+	fakeOCI.mu.Unlock()
+	runAndWait("run3-d2-invalidated")
+	if execs.Load() != 2 {
+		t.Fatalf("after image digest change expected re-execution (2 execs), got %d", execs.Load())
+	}
+}
+
+func TestOrchestratorRecoverRunsCleansStaleContainersAndUsesPinnedDigest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stateDir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = stateDir
+	repo := initRepoForEngine(t)
+
+	g, err := plan.Eval("rec_iso.star", []byte(`
+def plan(root):
+    return node(id="s1", base=root, goal="recover-iso", inputs=[], allow_write=["a/**"], executor="mock", oracle=cmd("test -f a/recovered.txt"), retries=0)
+`), plan.DefaultEvalOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pinnedDigest := "sha256:" + strings.Repeat("e", 64)
+	newerTagDigest := "sha256:" + strings.Repeat("f", 64)
+
+	// Seed an interrupted isolated run directly in JetStream with pinnedDigest.
+	st1, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch1 := NewOrchestrator(cfg, st1, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+	snapStore, err := orch1.snapshotStoreFor(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootCommit, rootTree, err := snapStore.CaptureRoot(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := newRunID()
+	now := time.Now().UTC()
+	ev1 := Event{
+		Type:              EventPlanFrozen,
+		RunID:             runID,
+		RepoDir:           snapStore.UserRepoDir(),
+		Graph:             g,
+		RootCommitSHA:     rootCommit,
+		RootTreeSHA:       rootTree,
+		SandboxRuntime:    "podman",
+		DefaultImage:      config.DefaultSandboxImage,
+		ResolvedImages:    map[string]string{config.DefaultSandboxImage: pinnedDigest},
+		ResolvedPlatforms: map[string]string{pinnedDigest: "linux/amd64"},
+		Timestamp:         now,
+	}
+	raw1, _ := json.Marshal(ev1)
+	if _, _, err := st1.AppendEvent(ctx, runID, runID+":plan-frozen", raw1); err != nil {
+		t.Fatal(err)
+	}
+	ev2 := Event{
+		Type:        EventAttemptStarted,
+		RunID:       runID,
+		NodeID:      "s1",
+		Attempt:     1,
+		Executor:    "mock",
+		Mode:        plan.ModeIsolated,
+		ImageDigest: pinnedDigest,
+		Timestamp:   now,
+	}
+	raw2, _ := json.Marshal(ev2)
+	if _, _, err := st1.AppendEvent(ctx, runID, runID+":s1:1:started", raw2); err != nil {
+		t.Fatal(err)
+	}
+	sumRaw, _ := json.Marshal(RunSummary{
+		RunID:       runID,
+		RepoDir:     snapStore.UserRepoDir(),
+		GraphDigest: g.Digest,
+		Status:      RunRunning,
+		CreatedAt:   now.Format(time.RFC3339),
+	})
+	if err := st1.PutRunMeta(ctx, runID, sumRaw); err != nil {
+		t.Fatal(err)
+	}
+	st1.Close()
+
+	// Restart daemon with tag now pointing to a DIFFERENT digest (newerTagDigest).
+	st2, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	reg := runner.DefaultRegistry()
+	reg.Register(&modeAwareMockAdapter{name: "mock"})
+	fakeOCI := newHealthyFakeOCI(newerTagDigest)
+
+	var (
+		mu             sync.Mutex
+		seenExecDigest string
+		seenOracDigest string
+	)
+	containerRunner := &funcRunner{fn: func(ctx context.Context, req runner.ProcessRequest) (*runner.ProcessResult, error) {
+		wsMount, _ := findMount(req.Sandbox.Mounts, "/workspace")
+		role := req.Sandbox.Labels["cart.role"]
+		if role == "exec" {
+			mu.Lock()
+			seenExecDigest = req.Sandbox.Image
+			mu.Unlock()
+			_ = os.WriteFile(filepath.Join(wsMount.HostPath, "a", "recovered.txt"), []byte("ok\n"), 0o644)
+			return &runner.ProcessResult{ExitCode: 0, Output: []byte("ok")}, nil
+		}
+		mu.Lock()
+		seenOracDigest = req.Sandbox.Image
+		mu.Unlock()
+		c := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...)
+		c.Dir = wsMount.HostPath
+		out, runErr := c.CombinedOutput()
+		if runErr != nil {
+			return &runner.ProcessResult{ExitCode: 1, Output: out}, nil
+		}
+		return &runner.ProcessResult{ExitCode: 0, Output: out}, nil
+	}}
+
+	orch2 := NewOrchestrator(cfg, st2, runner.NewLocalSubprocessRunner(), reg)
+	orch2.SetContainerBackend(fakeOCI, containerRunner)
+	if err := orch2.RecoverRuns(ctx); err != nil {
+		t.Fatalf("RecoverRuns: %v", err)
+	}
+	if err := orch2.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch2.Stop()
+
+	waitUntil(t, 10*time.Second, func() bool {
+		rs, err := orch2.GetRunState(ctx, runID)
+		return err == nil && rs.Status == RunCompleted
+	}, "recovered isolated run completes")
+
+	// Verify stale container cleanup ran for the interrupted (run_id, node_id, attempt).
+	fakeOCI.mu.Lock()
+	cleanups := append([]map[string]string(nil), fakeOCI.cleanupFilters...)
+	fakeOCI.mu.Unlock()
+	if len(cleanups) != 1 || cleanups[0]["cart.run_id"] != runID || cleanups[0]["cart.node_id"] != "s1" || cleanups[0]["cart.attempt"] != "1" {
+		t.Fatalf("expected stale container cleanup for (run=%s, node=s1, attempt=1), got %+v", runID, cleanups)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if seenExecDigest != pinnedDigest {
+		t.Fatalf("recovered executor expected pinned digest %s, got %s", pinnedDigest, seenExecDigest)
+	}
+	if seenOracDigest != pinnedDigest {
+		t.Fatalf("recovered oracle expected pinned digest %s, got %s", pinnedDigest, seenOracDigest)
 	}
 }

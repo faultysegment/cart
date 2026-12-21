@@ -3,11 +3,13 @@ package engine
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
 	"github.com/faultysegment/cart/cartd/internal/plan"
+	"github.com/faultysegment/cart/cartd/internal/runner"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 )
 
@@ -32,15 +34,39 @@ type InputIssue struct {
 	MatchedPaths []string       `json:"matched_paths,omitempty"`
 }
 
-// PreflightResult contains deterministic DAG-aware input validation findings for a GraphIR.
-type PreflightResult struct {
-	GraphDigest   string       `json:"graph_digest"`
-	MissingInputs []InputIssue `json:"missing_inputs,omitempty"`
-	DirtyInputs   []InputIssue `json:"dirty_inputs,omitempty"`
+// SandboxIssueKind classifies pre-flight sandbox validation findings for isolated nodes.
+type SandboxIssueKind string
+
+const (
+	SandboxIssueRuntimeUnavailable       SandboxIssueKind = "runtime_unavailable"
+	SandboxIssueImageMissing             SandboxIssueKind = "image_missing"
+	SandboxIssueImageInvalid             SandboxIssueKind = "image_invalid"
+	SandboxIssueHarnessMissingInImage    SandboxIssueKind = "harness_missing_in_image"
+	SandboxIssueHarnessUnacked           SandboxIssueKind = "harness_unacked"
+	SandboxIssueProfileUninitialized     SandboxIssueKind = "profile_uninitialized"
+	SandboxIssueRootlessDockerUIDWarning SandboxIssueKind = "rootless_docker_uid_warning"
+)
+
+// SandboxIssue describes a single blocking sandbox error or non-blocking sandbox warning.
+type SandboxIssue struct {
+	NodeID  string           `json:"node_id,omitempty"`
+	Kind    SandboxIssueKind `json:"kind"`
+	Image   string           `json:"image,omitempty"`
+	Harness string           `json:"harness,omitempty"`
+	Detail  string           `json:"detail"`
 }
 
-// PreflightPlan performs read-only DAG-aware input validation against repoDir without mutating
-// the user's repository or cartd's private bare Git store.
+// PreflightResult contains deterministic DAG-aware input and sandbox validation findings for a GraphIR.
+type PreflightResult struct {
+	GraphDigest     string         `json:"graph_digest"`
+	MissingInputs   []InputIssue   `json:"missing_inputs,omitempty"`
+	DirtyInputs     []InputIssue   `json:"dirty_inputs,omitempty"`
+	SandboxErrors   []SandboxIssue `json:"sandbox_errors,omitempty"`
+	SandboxWarnings []SandboxIssue `json:"sandbox_warnings,omitempty"`
+}
+
+// PreflightPlan performs read-only DAG-aware input and sandbox validation against repoDir
+// without mutating the user's repository or cartd's private bare Git store.
 func (o *Orchestrator) PreflightPlan(ctx context.Context, repoDir string, graph *plan.GraphIR, includeDirty bool) (*PreflightResult, error) {
 	if graph == nil {
 		return nil, fmt.Errorf("graph is nil")
@@ -69,7 +95,11 @@ func (o *Orchestrator) PreflightPlan(ctx context.Context, repoDir string, graph 
 	if err != nil {
 		return nil, err
 	}
-	return ValidateGraphInputs(graph, snapshotFiles, status, includeDirty), nil
+	res := ValidateGraphInputs(graph, snapshotFiles, status, includeDirty)
+	sb := o.preflightSandbox(ctx, absRepo, graph)
+	res.SandboxErrors = sb.Errors
+	res.SandboxWarnings = sb.Warnings
+	return res, nil
 }
 
 // ValidateGraphInputs performs pure, deterministic DAG-aware validation of all node and merge
@@ -146,6 +176,292 @@ func FormatMissingInputsError(missing []InputIssue) string {
 		fmt.Fprintf(&b, "\n  - [%s] %s: %s", iss.NodeID, iss.Pattern, iss.Detail)
 	}
 	return b.String()
+}
+
+// FormatSandboxIssuesError renders a clear multi-line error summarizing every blocking sandbox issue.
+func FormatSandboxIssuesError(issues []SandboxIssue) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "sandbox pre-flight validation failed (%d error(s)):", len(issues))
+	for _, iss := range issues {
+		scope := iss.NodeID
+		if scope == "" {
+			scope = "sandbox"
+		}
+		fmt.Fprintf(&b, "\n  - [%s] %s: %s", scope, iss.Kind, iss.Detail)
+	}
+	return b.String()
+}
+
+type sandboxResolution struct {
+	HasIsolated       bool
+	Runtime           runner.OCIRuntimeInfo
+	DefaultImage      string
+	ResolvedImages    map[string]string
+	ResolvedPlatforms map[string]string
+	Errors            []SandboxIssue
+	Warnings          []SandboxIssue
+}
+
+func (o *Orchestrator) preflightSandbox(ctx context.Context, absRepo string, graph *plan.GraphIR) sandboxResolution {
+	if graph == nil {
+		return sandboxResolution{}
+	}
+
+	orderIdx := make(map[string]int, len(graph.Order))
+	var isolatedNodes []plan.NodeIR
+	for i, id := range graph.Order {
+		orderIdx[id] = i
+		n, ok := graph.Nodes[id]
+		if !ok {
+			continue
+		}
+		if (n.Kind == plan.KindNode || n.Kind == plan.KindMerge) && n.Mode == plan.ModeIsolated {
+			isolatedNodes = append(isolatedNodes, n)
+		}
+	}
+	if len(isolatedNodes) == 0 {
+		return sandboxResolution{HasIsolated: false}
+	}
+
+	sandboxCfg := o.cfg.SandboxSnapshot()
+	defaultImage := sandboxCfg.ResolveImageForRepo(absRepo)
+	res := sandboxResolution{
+		HasIsolated:       true,
+		DefaultImage:      defaultImage,
+		ResolvedImages:    make(map[string]string),
+		ResolvedPlatforms: make(map[string]string),
+	}
+
+	// Verify harness risk acknowledgment for every isolated node and emit non-blocking
+	// profile warnings for uninitialized non-mock harness profiles.
+	seenProfileHarness := make(map[string]struct{})
+	for _, n := range isolatedNodes {
+		if err := o.cfg.RequireAcked(n.Executor); err != nil {
+			res.Errors = append(res.Errors, SandboxIssue{
+				NodeID:  n.ID,
+				Kind:    SandboxIssueHarnessUnacked,
+				Harness: n.Executor,
+				Detail:  err.Error(),
+			})
+		}
+		if n.Executor != "" && n.Executor != "mock" {
+			if _, seen := seenProfileHarness[n.Executor]; !seen {
+				seenProfileHarness[n.Executor] = struct{}{}
+				profileDir := filepath.Join(o.cfg.StateDir, "profiles", sanitizePathComponent(n.Executor))
+				if !isProfileInitialized(profileDir) {
+					res.Warnings = append(res.Warnings, SandboxIssue{
+						Kind:    SandboxIssueProfileUninitialized,
+						Harness: n.Executor,
+						Detail:  fmt.Sprintf("run 'cart login %s' to authenticate inside the sandbox profile", n.Executor),
+					})
+				}
+			}
+		}
+	}
+
+	ociClient, containerRunner := o.containerBackend()
+	if ociClient == nil {
+		res.Errors = append(res.Errors, SandboxIssue{
+			Kind:   SandboxIssueRuntimeUnavailable,
+			Detail: "OCI container backend not configured (install podman or docker, or explicitly opt into mode=\"unisolated\" in plan.star)",
+		})
+		res.Errors = sortAndDedupeSandboxIssues(res.Errors, orderIdx)
+		res.Warnings = sortAndDedupeSandboxIssues(res.Warnings, orderIdx)
+		return res
+	}
+	if containerRunner == nil {
+		res.Errors = append(res.Errors, SandboxIssue{
+			Kind:   SandboxIssueRuntimeUnavailable,
+			Detail: "OCI container runner not configured",
+		})
+		res.Errors = sortAndDedupeSandboxIssues(res.Errors, orderIdx)
+		res.Warnings = sortAndDedupeSandboxIssues(res.Warnings, orderIdx)
+		return res
+	}
+
+	rt := ociClient.DetectRuntime(ctx, sandboxCfg.Runtime)
+	res.Runtime = rt
+	if !rt.Available {
+		detail := strings.TrimSpace(rt.Detail)
+		if detail == "" {
+			detail = "no OCI runtime (podman or docker) available"
+		}
+		res.Errors = append(res.Errors, SandboxIssue{
+			Kind:   SandboxIssueRuntimeUnavailable,
+			Detail: fmt.Sprintf("OCI runtime unavailable: %s (start podman/docker or explicitly opt into mode=\"unisolated\" in plan.star)", detail),
+		})
+		res.Errors = sortAndDedupeSandboxIssues(res.Errors, orderIdx)
+		res.Warnings = sortAndDedupeSandboxIssues(res.Warnings, orderIdx)
+		return res
+	}
+
+	if runner.IsRootlessDockerLinux(rt) {
+		res.Warnings = append(res.Warnings, SandboxIssue{
+			Kind:   SandboxIssueRootlessDockerUIDWarning,
+			Detail: "Linux rootless Docker detected: container UID 1000 maps to a subordinate host UID; prefer rootless Podman (--userns=keep-id) or Docker Engine (cartd will use container cleanup fallback if needed)",
+		})
+	}
+
+	// Group isolated nodes by distinct effective image reference in deterministic graph order.
+	var distinctImages []string
+	nodesByImage := make(map[string][]plan.NodeIR)
+	for _, n := range isolatedNodes {
+		effRef := n.Image
+		if effRef == "" {
+			effRef = defaultImage
+		}
+		if _, exists := nodesByImage[effRef]; !exists {
+			distinctImages = append(distinctImages, effRef)
+		}
+		nodesByImage[effRef] = append(nodesByImage[effRef], n)
+	}
+
+	for _, effRef := range distinctImages {
+		imgNodes := nodesByImage[effRef]
+		imgInfo, err := ociClient.InspectImage(ctx, rt, effRef, sandboxCfg.PullPolicy)
+		if err != nil {
+			kind := SandboxIssueImageMissing
+			if isImageInvalidError(err) {
+				kind = SandboxIssueImageInvalid
+			}
+			for _, n := range imgNodes {
+				res.Errors = append(res.Errors, SandboxIssue{
+					NodeID: n.ID,
+					Kind:   kind,
+					Image:  effRef,
+					Detail: err.Error(),
+				})
+			}
+			continue
+		}
+		if imgInfo == nil || strings.TrimSpace(imgInfo.Digest) == "" {
+			for _, n := range imgNodes {
+				res.Errors = append(res.Errors, SandboxIssue{
+					NodeID: n.ID,
+					Kind:   SandboxIssueImageInvalid,
+					Image:  effRef,
+					Detail: fmt.Sprintf("sandbox image %q inspection returned no immutable digest", effRef),
+				})
+			}
+			continue
+		}
+		if runner.IsRootImageUser(imgInfo.User) {
+			for _, n := range imgNodes {
+				res.Errors = append(res.Errors, SandboxIssue{
+					NodeID: n.ID,
+					Kind:   SandboxIssueImageInvalid,
+					Image:  effRef,
+					Detail: fmt.Sprintf("sandbox image %q configures root user %q; isolated images must specify a non-root USER (e.g. USER 1000:1000)", effRef, imgInfo.User),
+				})
+			}
+			continue
+		}
+
+		res.ResolvedImages[effRef] = imgInfo.Digest
+		if strings.TrimSpace(imgInfo.Platform) != "" {
+			res.ResolvedPlatforms[imgInfo.Digest] = strings.TrimSpace(imgInfo.Platform)
+		}
+
+		// Batched harness probe for all distinct harnesses targeting this image.
+		seenHarness := make(map[string]struct{})
+		var probeSpecs []runner.HarnessProbeSpec
+		for _, n := range imgNodes {
+			if _, dup := seenHarness[n.Executor]; dup {
+				continue
+			}
+			seenHarness[n.Executor] = struct{}{}
+			containerBin := n.Executor
+			if hcfg, ok := o.cfg.HarnessSnapshot(n.Executor); ok && strings.TrimSpace(hcfg.ContainerBinary) != "" {
+				containerBin = strings.TrimSpace(hcfg.ContainerBinary)
+			}
+			probeSpecs = append(probeSpecs, runner.HarnessProbeSpec{
+				Name:            n.Executor,
+				ContainerBinary: containerBin,
+			})
+		}
+
+		probeResults := ociClient.ProbeHarnessesInImage(ctx, rt, imgInfo, probeSpecs)
+		for _, n := range imgNodes {
+			st, ok := probeResults[n.Executor]
+			if !ok || (!st.Installed && !st.Ready) {
+				detail := strings.TrimSpace(st.Detail)
+				if detail == "" {
+					detail = fmt.Sprintf("harness %q is not installed in sandbox image %q", n.Executor, effRef)
+				} else {
+					detail = fmt.Sprintf("harness %q unavailable in sandbox image %q: %s", n.Executor, effRef, detail)
+				}
+				res.Errors = append(res.Errors, SandboxIssue{
+					NodeID:  n.ID,
+					Kind:    SandboxIssueHarnessMissingInImage,
+					Image:   effRef,
+					Harness: n.Executor,
+					Detail:  detail,
+				})
+			}
+		}
+	}
+
+	res.Errors = sortAndDedupeSandboxIssues(res.Errors, orderIdx)
+	res.Warnings = sortAndDedupeSandboxIssues(res.Warnings, orderIdx)
+	return res
+}
+
+func isProfileInitialized(profileDir string) bool {
+	entries, err := os.ReadDir(profileDir)
+	return err == nil && len(entries) > 0
+}
+
+func isImageInvalidError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "invalid image reference") ||
+		strings.Contains(msg, "empty image reference") ||
+		strings.Contains(msg, "invalid sandbox pull_policy") ||
+		strings.Contains(msg, "pull_policy \"always\" is unsupported") ||
+		strings.Contains(msg, "immutable sha256 digest")
+}
+
+func sortAndDedupeSandboxIssues(issues []SandboxIssue, orderIdx map[string]int) []SandboxIssue {
+	if len(issues) <= 1 {
+		return issues
+	}
+	sort.Slice(issues, func(i, j int) bool {
+		a, b := issues[i], issues[j]
+		if (a.NodeID == "") != (b.NodeID == "") {
+			return a.NodeID == ""
+		}
+		if a.NodeID != b.NodeID {
+			oi, okI := orderIdx[a.NodeID]
+			oj, okJ := orderIdx[b.NodeID]
+			if okI != okJ {
+				return okI
+			}
+			if oi != oj {
+				return oi < oj
+			}
+			return a.NodeID < b.NodeID
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Image != b.Image {
+			return a.Image < b.Image
+		}
+		return a.Harness < b.Harness
+	})
+	deduped := issues[:0]
+	for _, iss := range issues {
+		if n := len(deduped); n > 0 {
+			prev := deduped[n-1]
+			if prev.NodeID == iss.NodeID && prev.Kind == iss.Kind && prev.Image == iss.Image && prev.Harness == iss.Harness {
+				continue
+			}
+		}
+		deduped = append(deduped, iss)
+	}
+	return deduped
 }
 
 // checkBaseTreeInputs verifies that every pattern in inputs matches at least one path in baseFiles.

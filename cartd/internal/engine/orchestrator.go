@@ -6,10 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,12 +24,38 @@ import (
 	"github.com/faultysegment/cart/cartd/internal/store"
 )
 
+// ErrSandboxUnavailable is wrapped by SandboxPreflightError when an isolated run fails closed
+// due to unavailable/invalid OCI runtime, sandbox image, or container harness readiness.
+var ErrSandboxUnavailable = errors.New("sandbox preflight failed")
+
+// SandboxPreflightError is returned by StartRun when blocking sandbox issues prevent
+// starting a run containing isolated nodes.
+type SandboxPreflightError struct {
+	Issues []SandboxIssue
+}
+
+func (e *SandboxPreflightError) Error() string {
+	return FormatSandboxIssuesError(e.Issues)
+}
+
+func (e *SandboxPreflightError) Unwrap() error {
+	return ErrSandboxUnavailable
+}
+
+type staleContainerCleaner interface {
+	CleanupStaleContainers(ctx context.Context, rt runner.OCIRuntimeInfo, labelFilters map[string]string) ([]string, error)
+}
+
+type rootlessDirRemover interface {
+	RemoveDirWithRootlessFallback(ctx context.Context, rt runner.OCIRuntimeInfo, image string, dir string) error
+}
+
 type replayRecord struct {
 	SnapshotSHA string `json:"snapshot_sha"`
 }
 
 // Orchestrator bridges the pure Reduce state machine with Embedded NATS JetStream,
-// Git Snapshot worktrees, and the pluggable local Runner.
+// Git Snapshot worktrees/materializations, and pluggable host/container Runners.
 type Orchestrator struct {
 	cfg      *config.Config
 	store    *store.Store
@@ -35,11 +63,13 @@ type Orchestrator struct {
 	registry *runner.Registry
 	oracle   *runner.OracleExecutor
 
-	mu         sync.Mutex
-	runs       map[string]*RunState
-	runLocks   map[string]*sync.Mutex
-	snapStores map[string]*snapshot.Store
-	stopFuncs  []func()
+	mu              sync.Mutex
+	ociClient       runner.OCIClient
+	containerRunner runner.Runner
+	runs            map[string]*RunState
+	runLocks        map[string]*sync.Mutex
+	snapStores      map[string]*snapshot.Store
+	stopFuncs       []func()
 }
 
 // NewOrchestrator constructs an Orchestrator wired to cfg, store, runner, and harness registry.
@@ -54,6 +84,24 @@ func NewOrchestrator(cfg *config.Config, st *store.Store, r runner.Runner, reg *
 		runLocks:   make(map[string]*sync.Mutex),
 		snapStores: make(map[string]*snapshot.Store),
 	}
+}
+
+// SetContainerBackend configures the OCI client and container Runner used for ModeIsolated steps.
+// Passing a non-nil oci with a nil cr defaults cr to runner.NewContainerRunner(oci).
+func (o *Orchestrator) SetContainerBackend(oci runner.OCIClient, cr runner.Runner) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.ociClient = oci
+	if cr == nil && oci != nil {
+		cr = runner.NewContainerRunner(oci)
+	}
+	o.containerRunner = cr
+}
+
+func (o *Orchestrator) containerBackend() (runner.OCIClient, runner.Runner) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.ociClient, o.containerRunner
 }
 
 func (o *Orchestrator) runLock(runID string) *sync.Mutex {
@@ -124,13 +172,13 @@ func (o *Orchestrator) Stop() {
 	}
 }
 
-// StartRun validates harness acknowledgments, captures root Snapshot, persists PlanFrozen,
-// and dispatches initial ready Nodes.
+// StartRun validates harness acknowledgments and isolated sandbox readiness fail-closed,
+// captures root Snapshot, pins resolved image digests in PlanFrozen, and dispatches initial ready Nodes.
 func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan.GraphIR, opts StartOptions) (string, error) {
 	if graph == nil {
 		return "", fmt.Errorf("graph is nil")
 	}
-	// Fail fast before any side effects if any referenced harness is unacknowledged.
+	// Fail fast before any side effects if any referenced harness is unacknowledged or unregistered.
 	for _, id := range graph.Order {
 		n := graph.Nodes[id]
 		if n.Kind == plan.KindNode || n.Kind == plan.KindMerge {
@@ -141,6 +189,16 @@ func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan
 				return "", err
 			}
 		}
+	}
+
+	absRepo, err := filepath.Abs(repoDir)
+	if err != nil {
+		return "", err
+	}
+	// Fail closed on any blocking sandbox errors BEFORE CaptureRoot and BEFORE EventPlanFrozen.
+	sb := o.preflightSandbox(ctx, absRepo, graph)
+	if len(sb.Errors) > 0 {
+		return "", &SandboxPreflightError{Issues: sb.Errors}
 	}
 
 	snapStore, err := o.snapshotStoreFor(repoDir)
@@ -195,19 +253,42 @@ func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan
 		Revalidate:    opts.Revalidate,
 		Timestamp:     time.Now().UTC(),
 	}
+	if sb.HasIsolated {
+		ev.SandboxRuntime = sb.Runtime.Kind
+		ev.DefaultImage = sb.DefaultImage
+		ev.ResolvedImages = sb.ResolvedImages
+		ev.ResolvedPlatforms = sb.ResolvedPlatforms
+	}
 	if err := o.applyAndDispatch(ctx, runID, runID+":plan-frozen", ev); err != nil {
 		return "", err
 	}
 	return runID, nil
 }
 
-// RecoverRuns replays all persisted CART_RUNS from CART_EVENTS and re-dispatches
-// any in-flight Nodes that lacked a terminal event before daemon restart.
+// RecoverRuns replays all persisted CART_RUNS from CART_EVENTS, cleans up any stale
+// cart.managed=true containers for interrupted isolated attempts, and re-dispatches
+// any in-flight Nodes that lacked a terminal event before daemon restart using pinned
+// RunState.ResolvedImages.
 func (o *Orchestrator) RecoverRuns(ctx context.Context) error {
 	metas, err := o.store.ListRunMeta(ctx)
 	if err != nil {
 		return err
 	}
+	ociClient, _ := o.containerBackend()
+	cleaner, hasCleaner := ociClient.(staleContainerCleaner)
+	runtimeCache := make(map[string]runner.OCIRuntimeInfo)
+	detectRuntimeFor := func(pref string) runner.OCIRuntimeInfo {
+		if pref == "" {
+			pref = o.cfg.SandboxSnapshot().Runtime
+		}
+		if cached, ok := runtimeCache[pref]; ok {
+			return cached
+		}
+		rt := ociClient.DetectRuntime(ctx, pref)
+		runtimeCache[pref] = rt
+		return rt
+	}
+
 	for runID := range metas {
 		rl := o.runLock(runID)
 		rl.Lock()
@@ -243,6 +324,22 @@ func (o *Orchestrator) RecoverRuns(ctx context.Context) error {
 				att := ns.Attempt
 				if att < 1 {
 					att = 1
+				}
+				if nodeIR.Mode == plan.ModeIsolated && hasCleaner {
+					if rt := detectRuntimeFor(rs.SandboxRuntime); rt.Available {
+						_, _ = cleaner.CleanupStaleContainers(ctx, rt, map[string]string{
+							"cart.run_id":  runID,
+							"cart.node_id": id,
+							"cart.attempt": strconv.Itoa(att),
+						})
+						if ns.Status == StatusVerifying {
+							_, _ = cleaner.CleanupStaleContainers(ctx, rt, map[string]string{
+								"cart.run_id":  runID,
+								"cart.node_id": id,
+								"cart.role":    "oracle",
+							})
+						}
+					}
 				}
 				_ = o.dispatchCommand(ctx, Command{
 					Kind:           CmdRunExecutor,
@@ -523,7 +620,7 @@ func (o *Orchestrator) CompletePausedNodeByHand(ctx context.Context, runID, node
 		return fmt.Errorf("human edit violated ADR boundaries: %s", strings.Join(adrViolations, "; "))
 	}
 
-	oracleOutcome, err := o.runOracleInCleanWorktree(ctx, snapStore, runID, nodeID, "human", candTree, *nodeIR.Oracle, rs.Revalidate)
+	oracleOutcome, err := o.runOracleForNode(ctx, snapStore, rs, nodeIR, "human", candTree)
 	if err != nil {
 		return err
 	}
@@ -616,13 +713,21 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		}
 	}
 
+	isIsolated := nodeIR.Mode == plan.ModeIsolated
+	var imageDigest string
+	if isIsolated {
+		_, imageDigest, _ = rs.ResolvedImageFor(nodeIR)
+	}
+
 	_ = o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:started", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
-		Type:      EventAttemptStarted,
-		RunID:     cmd.RunID,
-		NodeID:    cmd.NodeID,
-		Attempt:   cmd.Attempt,
-		Executor:  nodeIR.Executor,
-		Timestamp: time.Now().UTC(),
+		Type:        EventAttemptStarted,
+		RunID:       cmd.RunID,
+		NodeID:      cmd.NodeID,
+		Attempt:     cmd.Attempt,
+		Executor:    nodeIR.Executor,
+		Mode:        nodeIR.Mode,
+		ImageDigest: imageDigest,
+		Timestamp:   time.Now().UTC(),
 	})
 
 	if len(nodeIR.Inputs) > 0 {
@@ -673,19 +778,59 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 	if err != nil {
 		return fmt.Errorf("create filtered tree for node %q: %w", cmd.NodeID, err)
 	}
-	orphan, err := snapStore.CreateOrphanBase(ctx, filteredTree)
-	if err != nil {
-		return err
-	}
+
 	attemptRoot := filepath.Join(o.cfg.StateDir, "attempts", fmt.Sprintf("%s-%s-%d-%d", cmd.RunID, sanitizePathComponent(cmd.NodeID), cmd.Attempt, time.Now().UnixNano()))
 	wtDir := filepath.Join(attemptRoot, "workspace")
-	defer func() {
-		_ = snapStore.RemoveWorktree(ctx, wtDir)
-		_ = os.RemoveAll(attemptRoot)
-	}()
 
-	if err := snapStore.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
-		return err
+	var (
+		rt              runner.OCIRuntimeInfo
+		containerRunner runner.Runner
+		sandboxCfg      config.SandboxConfig
+	)
+	if isIsolated {
+		var ociClient runner.OCIClient
+		ociClient, containerRunner = o.containerBackend()
+		if containerRunner == nil {
+			return fmt.Errorf("isolated node %q requires configured container runner", cmd.NodeID)
+		}
+		if strings.TrimSpace(imageDigest) == "" {
+			return fmt.Errorf("isolated node %q missing pinned image digest", cmd.NodeID)
+		}
+		sandboxCfg = o.cfg.SandboxSnapshot()
+		rtPref := rs.SandboxRuntime
+		if rtPref == "" {
+			rtPref = sandboxCfg.Runtime
+		}
+		if ociClient != nil {
+			rt = ociClient.DetectRuntime(ctx, rtPref)
+		}
+		containerRunner = o.runnerForIsolated(containerRunner, rt, rtPref)
+
+		if err := os.MkdirAll(attemptRoot, 0o700); err != nil {
+			return fmt.Errorf("mkdir attempt root: %w", err)
+		}
+		defer func() {
+			o.cleanupIsolatedDir(snapStore, rt, imageDigest, wtDir)
+			o.cleanupIsolatedDir(snapStore, rt, imageDigest, attemptRoot)
+		}()
+		if err := snapStore.MaterializeTree(ctx, wtDir, filteredTree); err != nil {
+			return fmt.Errorf("materialize filtered tree for node %q: %w", cmd.NodeID, err)
+		}
+		if runner.IsRootlessDockerLinux(rt) {
+			_ = os.Chmod(wtDir, 0o777)
+		}
+	} else {
+		orphan, err := snapStore.CreateOrphanBase(ctx, filteredTree)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = snapStore.RemoveWorktree(ctx, wtDir)
+			_ = os.RemoveAll(attemptRoot)
+		}()
+		if err := snapStore.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
+			return err
+		}
 	}
 
 	// For merge nodes, write read-only candidate diffs into sibling directory.
@@ -709,27 +854,107 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 	if err != nil {
 		return err
 	}
-	bin := nodeIR.Executor
-	var envAllowlist []string
-	if hcfg, ok := o.cfg.HarnessSnapshot(nodeIR.Executor); ok {
-		if hcfg.Binary != "" {
-			bin = hcfg.Binary
-		}
-		envAllowlist = hcfg.EnvAllowlist
-	}
 	adrSection := adr.FormatPromptSection(implementedADRs, selectedApprovedADRs)
-	prompt := buildManagedPrompt(nodeIR, cmd.Attempt, adrSection, cmd.FailureSummary, cmd.HumanHint, diffDir)
-	execCmd := adapter.BuildExecCommand(bin, prompt, wtDir)
 
-	procRes, runErr := o.runner.Run(ctx, runner.ProcessRequest{
-		Command: execCmd,
-		Dir:     wtDir,
-		Env:     runner.BuildScrubbedEnv(envAllowlist),
-		Timeout: 15 * time.Minute,
-	})
+	var (
+		execCmd []string
+		procRes *runner.ProcessResult
+		runErr  error
+	)
+	if isIsolated {
+		profileDir := filepath.Join(o.cfg.StateDir, "profiles", sanitizePathComponent(nodeIR.Executor))
+		if err := os.MkdirAll(filepath.Dir(profileDir), 0o700); err != nil {
+			return fmt.Errorf("create profiles dir: %w", err)
+		}
+		if err := os.MkdirAll(profileDir, 0o700); err != nil {
+			return fmt.Errorf("create harness profile dir: %w", err)
+		}
+		_ = os.Chmod(profileDir, 0o700)
+
+		containerBin := nodeIR.Executor
+		var envAllowlist []string
+		if hcfg, ok := o.cfg.HarnessSnapshot(nodeIR.Executor); ok {
+			if strings.TrimSpace(hcfg.ContainerBinary) != "" {
+				containerBin = strings.TrimSpace(hcfg.ContainerBinary)
+			}
+			envAllowlist = append([]string(nil), hcfg.EnvAllowlist...)
+		}
+		if nodeIR.Executor == "mock" {
+			envAllowlist = append(envAllowlist, "CART_MOCK_CMD")
+		}
+
+		promptDiffDir := ""
+		if diffDir != "" {
+			promptDiffDir = "/candidates"
+		}
+		prompt := buildManagedPrompt(nodeIR, cmd.Attempt, adrSection, cmd.FailureSummary, cmd.HumanHint, promptDiffDir)
+		execCmd = runner.BuildExecCommandForMode(adapter, containerBin, prompt, "/workspace", plan.ModeIsolated)
+
+		mounts := []runner.SandboxMount{
+			{HostPath: wtDir, ContainerPath: "/workspace", ReadOnly: false},
+			{HostPath: profileDir, ContainerPath: "/home/cart", ReadOnly: false},
+		}
+		if diffDir != "" {
+			mounts = append(mounts, runner.SandboxMount{
+				HostPath:      diffDir,
+				ContainerPath: "/candidates",
+				ReadOnly:      true,
+			})
+		}
+
+		execTimeout := 15 * time.Minute
+		if sandboxCfg.ExecTimeoutSec > 0 {
+			execTimeout = time.Duration(sandboxCfg.ExecTimeoutSec) * time.Second
+		}
+		procRes, runErr = containerRunner.Run(ctx, runner.ProcessRequest{
+			Command: execCmd,
+			Env:     runner.BuildContainerEnv(envAllowlist, false),
+			Timeout: execTimeout,
+			Sandbox: &runner.SandboxSpec{
+				Image:          imageDigest,
+				WorkDir:        "/workspace",
+				Mounts:         mounts,
+				EphemeralHome:  false,
+				NetworkMode:    "default",
+				MemoryLimit:    sandboxCfg.MemoryLimit,
+				CPULimit:       sandboxCfg.CPULimit,
+				PIDsLimit:      sandboxCfg.PIDsLimit,
+				TmpfsSize:      sandboxCfg.TmpfsSize,
+				SELinuxRelabel: sandboxCfg.SELinuxRelabel,
+				ContainerName:  runner.GenerateContainerName("exec", cmd.RunID, cmd.NodeID, cmd.Attempt),
+				Labels: map[string]string{
+					"cart.managed": "true",
+					"cart.role":    "exec",
+					"cart.run_id":  cmd.RunID,
+					"cart.node_id": cmd.NodeID,
+					"cart.attempt": strconv.Itoa(cmd.Attempt),
+				},
+			},
+		})
+	} else {
+		bin := nodeIR.Executor
+		var envAllowlist []string
+		if hcfg, ok := o.cfg.HarnessSnapshot(nodeIR.Executor); ok {
+			if hcfg.Binary != "" {
+				bin = hcfg.Binary
+			}
+			envAllowlist = hcfg.EnvAllowlist
+		}
+		prompt := buildManagedPrompt(nodeIR, cmd.Attempt, adrSection, cmd.FailureSummary, cmd.HumanHint, diffDir)
+		execCmd = runner.BuildExecCommandForMode(adapter, bin, prompt, wtDir, plan.ModeUnisolated)
+
+		procRes, runErr = o.runner.Run(ctx, runner.ProcessRequest{
+			Command: execCmd,
+			Dir:     wtDir,
+			Env:     runner.BuildScrubbedEnv(envAllowlist),
+			Timeout: 15 * time.Minute,
+		})
+	}
 	var outBytes []byte
+	exitCode := 0
 	if procRes != nil {
 		outBytes = procRes.Output
+		exitCode = procRes.ExitCode
 	}
 	logBlob, _ := o.store.Blobs().Put(outBytes)
 
@@ -744,8 +969,41 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 			Timestamp: time.Now().UTC(),
 		})
 	}
+	if isIsolated {
+		if _, isOOM := runner.DetectContainerOOM(exitCode, false); isOOM {
+			summary := runner.FormatContainerFailure(strings.Join(execCmd, " "), exitCode, false, outBytes, cmd.HumanHint, runner.DefaultSummaryMaxBytes)
+			return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
+				Type:      EventBoundaryChecked,
+				RunID:     cmd.RunID,
+				NodeID:    cmd.NodeID,
+				Attempt:   cmd.Attempt,
+				Passed:    false,
+				Summary:   summary,
+				LogBlob:   logBlob,
+				Timestamp: time.Now().UTC(),
+			})
+		}
+	}
 	if runErr != nil {
-		summary := runner.FormatOracleFailure(strings.Join(execCmd, " "), 1, outBytes, cmd.HumanHint, runner.DefaultSummaryMaxBytes)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var summary string
+		if isIsolated {
+			if exitCode == 0 {
+				exitCode = 1
+			}
+			errOut := outBytes
+			if !strings.Contains(string(errOut), runErr.Error()) {
+				if len(errOut) > 0 && errOut[len(errOut)-1] != '\n' {
+					errOut = append(append([]byte(nil), errOut...), '\n')
+				}
+				errOut = append(errOut, []byte(runErr.Error())...)
+			}
+			summary = runner.FormatContainerFailure(strings.Join(execCmd, " "), exitCode, false, errOut, cmd.HumanHint, runner.DefaultSummaryMaxBytes)
+		} else {
+			summary = runner.FormatOracleFailure(strings.Join(execCmd, " "), 1, outBytes, cmd.HumanHint, runner.DefaultSummaryMaxBytes)
+		}
 		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
 			Type:      EventBoundaryChecked,
 			RunID:     cmd.RunID,
@@ -756,6 +1014,12 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 			LogBlob:   logBlob,
 			Timestamp: time.Now().UTC(),
 		})
+	}
+
+	if isIsolated {
+		if err := snapshot.NeutralizeGitEntries(wtDir); err != nil {
+			return fmt.Errorf("neutralize .git entries for node %q: %w", cmd.NodeID, err)
+		}
 	}
 
 	candTree, collidedHidden, err := snapStore.CaptureFilteredWorkspace(ctx, wtDir, baseTree, hiddenPaths)
@@ -820,8 +1084,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		Timestamp: time.Now().UTC(),
 	})
 
-	// External Oracle in a separate clean worktree.
-	oracleOutcome, err := o.runOracleInCleanWorktree(ctx, snapStore, cmd.RunID, cmd.NodeID, fmt.Sprintf("%d", cmd.Attempt), candTree, *nodeIR.Oracle, rs.Revalidate)
+	// External Oracle in a fresh clean checkout (containerized for ModeIsolated, detached worktree for ModeUnisolated).
+	oracleOutcome, err := o.runOracleForNode(ctx, snapStore, rs, nodeIR, fmt.Sprintf("%d", cmd.Attempt), candTree)
 	if err != nil {
 		return err
 	}
@@ -967,6 +1231,98 @@ func (o *Orchestrator) executeAcceptGateCommand(ctx context.Context, cmd Command
 		Author:      "human",
 		Timestamp:   time.Now().UTC(),
 	})
+}
+
+func (o *Orchestrator) runOracleForNode(
+	ctx context.Context,
+	snapStore *snapshot.Store,
+	rs *RunState,
+	nodeIR plan.NodeIR,
+	tag, candTree string,
+) (*runner.OracleOutcome, error) {
+	if nodeIR.Oracle == nil {
+		return nil, fmt.Errorf("node %q missing oracle specification", nodeIR.ID)
+	}
+	if nodeIR.Mode != plan.ModeIsolated {
+		return o.runOracleInCleanWorktree(ctx, snapStore, rs.RunID, nodeIR.ID, tag, candTree, *nodeIR.Oracle, rs.Revalidate)
+	}
+
+	ociClient, containerRunner := o.containerBackend()
+	if containerRunner == nil {
+		return nil, fmt.Errorf("isolated oracle for node %q requires configured container runner", nodeIR.ID)
+	}
+	_, imageDigest, imagePlatform := rs.ResolvedImageFor(nodeIR)
+	if strings.TrimSpace(imageDigest) == "" {
+		return nil, fmt.Errorf("isolated oracle for node %q missing pinned image digest", nodeIR.ID)
+	}
+	sandboxCfg := o.cfg.SandboxSnapshot()
+	rtPref := rs.SandboxRuntime
+	if rtPref == "" {
+		rtPref = sandboxCfg.Runtime
+	}
+	var rt runner.OCIRuntimeInfo
+	if ociClient != nil {
+		rt = ociClient.DetectRuntime(ctx, rtPref)
+	}
+	effRunner := o.runnerForIsolated(containerRunner, rt, rtPref)
+
+	oracleRoot := filepath.Join(o.cfg.StateDir, "oracle", fmt.Sprintf("%s-%s-%s-%d", rs.RunID, sanitizePathComponent(nodeIR.ID), tag, time.Now().UnixNano()))
+	if err := os.MkdirAll(oracleRoot, 0o700); err != nil {
+		return nil, fmt.Errorf("mkdir oracle root: %w", err)
+	}
+	oracleDir := filepath.Join(oracleRoot, "workspace")
+	defer func() {
+		o.cleanupIsolatedDir(snapStore, rt, imageDigest, oracleDir)
+		o.cleanupIsolatedDir(snapStore, rt, imageDigest, oracleRoot)
+	}()
+
+	if err := snapStore.MaterializeTree(ctx, oracleDir, candTree); err != nil {
+		return nil, fmt.Errorf("materialize candidate tree for oracle: %w", err)
+	}
+	if runner.IsRootlessDockerLinux(rt) {
+		_ = os.Chmod(oracleDir, 0o777)
+	}
+
+	execCtx := runner.OracleExecContext{
+		Mode:        plan.ModeIsolated,
+		Runner:      effRunner,
+		ImageDigest: imageDigest,
+		Platform:    imagePlatform,
+		SandboxCfg:  sandboxCfg,
+		RunID:       rs.RunID,
+		NodeID:      nodeIR.ID,
+	}
+	return o.oracle.EvaluateWithContext(ctx, execCtx, oracleDir, candTree, *nodeIR.Oracle, rs.Revalidate)
+}
+
+func (o *Orchestrator) runnerForIsolated(base runner.Runner, rt runner.OCIRuntimeInfo, rtPref string) runner.Runner {
+	if cr, ok := base.(*runner.ContainerRunner); ok && cr != nil {
+		if rt.Available {
+			return cr.WithRuntime(rt)
+		}
+		if rtPref != "" {
+			return cr.WithRuntimePreference(rtPref)
+		}
+	}
+	return base
+}
+
+func (o *Orchestrator) cleanupIsolatedDir(snapStore *snapshot.Store, rt runner.OCIRuntimeInfo, imageDigest string, dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	err := snapStore.RemoveMaterializedWorkspace(dir)
+	if err == nil || os.IsNotExist(err) {
+		return
+	}
+	ociClient, _ := o.containerBackend()
+	if remover, ok := ociClient.(rootlessDirRemover); ok && rt.Available && strings.TrimSpace(imageDigest) != "" {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_ = remover.RemoveDirWithRootlessFallback(bgCtx, rt, imageDigest, dir)
+		return
+	}
+	_ = os.RemoveAll(dir)
 }
 
 func (o *Orchestrator) runOracleInCleanWorktree(
@@ -1162,16 +1518,18 @@ func replayKey(rs *RunState, baseTree string, nodeIR plan.NodeIR) string {
 		SnapshotSHA string `json:"snapshot_sha"`
 	}
 	type keyData struct {
-		BaseTree   string           `json:"base_tree"`
-		NodeID     string           `json:"node_id"`
-		Kind       plan.NodeKind    `json:"kind"`
-		Candidates []candEntry      `json:"candidates,omitempty"`
-		Goal       string           `json:"goal"`
-		Inputs     []string         `json:"inputs"`
-		AllowWrite []string         `json:"allow_write"`
-		ADRs       []string         `json:"adrs,omitempty"`
-		Executor   string           `json:"executor"`
-		Oracle     *plan.OracleSpec `json:"oracle"`
+		BaseTree    string             `json:"base_tree"`
+		NodeID      string             `json:"node_id"`
+		Kind        plan.NodeKind      `json:"kind"`
+		Mode        plan.ExecutionMode `json:"mode,omitempty"`
+		ImageDigest string             `json:"image_digest,omitempty"`
+		Candidates  []candEntry        `json:"candidates,omitempty"`
+		Goal        string             `json:"goal"`
+		Inputs      []string           `json:"inputs"`
+		AllowWrite  []string           `json:"allow_write"`
+		ADRs        []string           `json:"adrs,omitempty"`
+		Executor    string             `json:"executor"`
+		Oracle      *plan.OracleSpec   `json:"oracle"`
 	}
 	var cands []candEntry
 	if nodeIR.Kind == plan.KindMerge && rs != nil && len(nodeIR.CandidateIDs) > 0 {
@@ -1183,17 +1541,23 @@ func replayKey(rs *RunState, baseTree string, nodeIR plan.NodeIR) string {
 			cands = append(cands, candEntry{ID: cid, SnapshotSHA: cTree})
 		}
 	}
+	var imageDigest string
+	if rs != nil && nodeIR.Mode == plan.ModeIsolated {
+		_, imageDigest, _ = rs.ResolvedImageFor(nodeIR)
+	}
 	raw, _ := json.Marshal(keyData{
-		BaseTree:   baseTree,
-		NodeID:     nodeIR.ID,
-		Kind:       nodeIR.Kind,
-		Candidates: cands,
-		Goal:       nodeIR.Goal,
-		Inputs:     nodeIR.Inputs,
-		AllowWrite: nodeIR.AllowWrite,
-		ADRs:       nodeIR.ADRs,
-		Executor:   nodeIR.Executor,
-		Oracle:     nodeIR.Oracle,
+		BaseTree:    baseTree,
+		NodeID:      nodeIR.ID,
+		Kind:        nodeIR.Kind,
+		Mode:        nodeIR.Mode,
+		ImageDigest: imageDigest,
+		Candidates:  cands,
+		Goal:        nodeIR.Goal,
+		Inputs:      nodeIR.Inputs,
+		AllowWrite:  nodeIR.AllowWrite,
+		ADRs:        nodeIR.ADRs,
+		Executor:    nodeIR.Executor,
+		Oracle:      nodeIR.Oracle,
 	})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
