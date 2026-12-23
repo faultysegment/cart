@@ -26,6 +26,11 @@ const (
 	ModeUnisolated ExecutionMode = "unisolated"
 )
 
+// IsValid reports whether m is an explicit, supported execution mode ("isolated" or "unisolated").
+func (m ExecutionMode) IsValid() bool {
+	return m == ModeIsolated || m == ModeUnisolated
+}
+
 // OracleKind classifies declarative Oracle checks.
 type OracleKind string
 
@@ -102,6 +107,38 @@ func (g *GraphIR) ComputeDigest() (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// ValidateExecutionModes verifies that every executable node and merge in the
+// graph specifies an explicit, supported execution mode ("isolated" or "unisolated").
+// Join and gate nodes are unaffected.
+func (g *GraphIR) ValidateExecutionModes() error {
+	if g == nil {
+		return fmt.Errorf("execution mode validation failed: graph is nil")
+	}
+	var bad []string
+	for _, id := range g.Order {
+		n := g.Nodes[id]
+		if n.Kind != KindNode && n.Kind != KindMerge {
+			continue
+		}
+		if !n.Mode.IsValid() {
+			nodeID := n.ID
+			if nodeID == "" {
+				nodeID = id
+			}
+			bad = append(bad, fmt.Sprintf("%s (mode=%q)", nodeID, n.Mode))
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf(
+			"execution mode validation failed: node(s) [%s] have unspecified or invalid execution mode (expected %q or %q)",
+			strings.Join(bad, ", "),
+			ModeIsolated,
+			ModeUnisolated,
+		)
+	}
+	return nil
+}
+
 // Preview renders a human-readable summary of the Execution Graph for review before freezing.
 func (g *GraphIR) Preview() string {
 	var b strings.Builder
@@ -141,15 +178,18 @@ func (g *GraphIR) Preview() string {
 }
 
 func formatNodeModePreview(n NodeIR) string {
-	mode := n.Mode
-	if mode == "" {
-		mode = ModeIsolated
-	}
 	var b strings.Builder
-	b.WriteString("mode=")
-	b.WriteString(string(mode))
-	if mode == ModeUnisolated {
-		b.WriteString(" [HOST]")
+	switch n.Mode {
+	case ModeIsolated:
+		b.WriteString("mode=isolated")
+	case ModeUnisolated:
+		b.WriteString("mode=unisolated [HOST]")
+		return b.String()
+	case "":
+		b.WriteString("mode=unspecified")
+	default:
+		b.WriteString("mode=")
+		b.WriteString(string(n.Mode))
 	}
 	if n.Image != "" {
 		b.WriteString(" image=")

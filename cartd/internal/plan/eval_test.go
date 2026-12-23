@@ -1546,3 +1546,200 @@ def plan(root):
 		t.Fatal("expected non-bool network arg on cmd() to fail")
 	}
 }
+
+func TestExecutionModeIsValid(t *testing.T) {
+	cases := []struct {
+		mode ExecutionMode
+		want bool
+	}{
+		{mode: ModeIsolated, want: true},
+		{mode: ModeUnisolated, want: true},
+		{mode: "", want: false},
+		{mode: ExecutionMode("bogus"), want: false},
+	}
+	for _, tc := range cases {
+		if got := tc.mode.IsValid(); got != tc.want {
+			t.Errorf("ExecutionMode(%q).IsValid() = %v, want %v", tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestGraphIRValidateExecutionModes(t *testing.T) {
+	t.Run("accepts explicit isolated/unisolated nodes and empty-mode join/gate", func(t *testing.T) {
+		g := &GraphIR{
+			RootID:   RootSnapshotID,
+			TargetID: "m1",
+			Order:    []string{"n-iso", "n-host", "j1", "g1", "m1"},
+			Nodes: map[string]NodeIR{
+				"n-iso":  {ID: "n-iso", Kind: KindNode, BaseID: RootSnapshotID, Mode: ModeIsolated},
+				"n-host": {ID: "n-host", Kind: KindNode, BaseID: RootSnapshotID, Mode: ModeUnisolated},
+				"j1":     {ID: "j1", Kind: KindJoin, ParentIDs: []string{"n-iso", "n-host"}, Mode: ""},
+				"g1":     {ID: "g1", Kind: KindGate, BaseID: "j1", Prompt: "Review", Mode: ""},
+				"m1":     {ID: "m1", Kind: KindMerge, BaseID: "g1", CandidateIDs: []string{"n-iso", "n-host"}, Mode: ModeIsolated},
+			},
+		}
+		if err := g.ValidateExecutionModes(); err != nil {
+			t.Fatalf("ValidateExecutionModes() unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects empty and bogus modes on node and merge in deterministic Order", func(t *testing.T) {
+		g := &GraphIR{
+			RootID:   RootSnapshotID,
+			TargetID: "m-bogus",
+			Order:    []string{"z-empty", "j1", "a-bogus", "g1", "m-empty", "m-bogus"},
+			Nodes: map[string]NodeIR{
+				"z-empty": {ID: "z-empty", Kind: KindNode, BaseID: RootSnapshotID, Mode: ""},
+				"j1":      {ID: "j1", Kind: KindJoin, ParentIDs: []string{"z-empty", "a-bogus"}, Mode: ""},
+				"a-bogus": {ID: "a-bogus", Kind: KindNode, BaseID: RootSnapshotID, Mode: ExecutionMode("bogus")},
+				"g1":      {ID: "g1", Kind: KindGate, BaseID: "j1", Prompt: "Review", Mode: ""},
+				"m-empty": {ID: "m-empty", Kind: KindMerge, BaseID: "g1", CandidateIDs: []string{"z-empty", "a-bogus"}, Mode: ""},
+				"m-bogus": {ID: "m-bogus", Kind: KindMerge, BaseID: "g1", CandidateIDs: []string{"m-empty", "a-bogus"}, Mode: ExecutionMode("bogus")},
+			},
+		}
+		err := g.ValidateExecutionModes()
+		if err == nil {
+			t.Fatal("ValidateExecutionModes() expected error, got nil")
+		}
+		want := `execution mode validation failed: node(s) [z-empty (mode=""), a-bogus (mode="bogus"), m-empty (mode=""), m-bogus (mode="bogus")] have unspecified or invalid execution mode (expected "isolated" or "unisolated")`
+		if err.Error() != want {
+			t.Fatalf("ValidateExecutionModes() error:\ngot:  %q\nwant: %q", err.Error(), want)
+		}
+	})
+
+	t.Run("rejects single invalid merge node", func(t *testing.T) {
+		g := &GraphIR{
+			RootID:   RootSnapshotID,
+			TargetID: "m1",
+			Order:    []string{"n1", "m1"},
+			Nodes: map[string]NodeIR{
+				"n1": {ID: "n1", Kind: KindNode, BaseID: RootSnapshotID, Mode: ModeIsolated},
+				"m1": {ID: "m1", Kind: KindMerge, BaseID: "n1", CandidateIDs: []string{"n1"}, Mode: ""},
+			},
+		}
+		err := g.ValidateExecutionModes()
+		if err == nil {
+			t.Fatal("ValidateExecutionModes() expected error, got nil")
+		}
+		want := `execution mode validation failed: node(s) [m1 (mode="")] have unspecified or invalid execution mode (expected "isolated" or "unisolated")`
+		if err.Error() != want {
+			t.Fatalf("ValidateExecutionModes() error:\ngot:  %q\nwant: %q", err.Error(), want)
+		}
+	})
+}
+
+func TestGraphIRPreviewUnspecifiedAndUnrecognizedModes(t *testing.T) {
+	g := &GraphIR{
+		Digest:   "deadbeef",
+		RootID:   RootSnapshotID,
+		TargetID: "m-bogus",
+		Order:    []string{"n-unspec", "n-unspec-img", "n-bogus", "n-bogus-img", "m-unspec", "m-bogus"},
+		Nodes: map[string]NodeIR{
+			"n-unspec": {
+				ID:         "n-unspec",
+				Kind:       KindNode,
+				BaseID:     RootSnapshotID,
+				Executor:   "claude",
+				AllowWrite: []string{"a/**"},
+				Mode:       "",
+			},
+			"n-unspec-img": {
+				ID:         "n-unspec-img",
+				Kind:       KindNode,
+				BaseID:     RootSnapshotID,
+				Executor:   "claude",
+				AllowWrite: []string{"b/**"},
+				Mode:       "",
+				Image:      "my-go:1.27",
+			},
+			"n-bogus": {
+				ID:         "n-bogus",
+				Kind:       KindNode,
+				BaseID:     RootSnapshotID,
+				Executor:   "claude",
+				AllowWrite: []string{"c/**"},
+				Mode:       ExecutionMode("bogus"),
+			},
+			"n-bogus-img": {
+				ID:         "n-bogus-img",
+				Kind:       KindNode,
+				BaseID:     RootSnapshotID,
+				Executor:   "claude",
+				AllowWrite: []string{"d/**"},
+				Mode:       ExecutionMode("bogus"),
+				Image:      "custom:latest",
+			},
+			"m-unspec": {
+				ID:           "m-unspec",
+				Kind:         KindMerge,
+				BaseID:       RootSnapshotID,
+				CandidateIDs: []string{"n-unspec", "n-bogus"},
+				Executor:     "claude",
+				AllowWrite:   []string{"a/**"},
+				Mode:         "",
+			},
+			"m-bogus": {
+				ID:           "m-bogus",
+				Kind:         KindMerge,
+				BaseID:       RootSnapshotID,
+				CandidateIDs: []string{"m-unspec", "n-bogus-img"},
+				Executor:     "claude",
+				AllowWrite:   []string{"d/**"},
+				Mode:         ExecutionMode("weird"),
+				Image:        "img:1",
+			},
+		},
+	}
+
+	preview := g.Preview()
+	if strings.Contains(preview, "mode=isolated") {
+		t.Fatalf("Preview() must NOT contain mode=isolated for unspecified/unrecognized modes:\n%s", preview)
+	}
+
+	lines := strings.Split(preview, "\n")
+	findLine := func(needle string) string {
+		t.Helper()
+		for _, line := range lines {
+			if strings.Contains(line, needle) {
+				return line
+			}
+		}
+		t.Fatalf("preview missing line containing %q:\n%s", needle, preview)
+		return ""
+	}
+
+	checks := []struct {
+		needle string
+		want   string
+	}{
+		{
+			needle: "[node]  n-unspec ",
+			want:   "  [node]  n-unspec (after: root) mode=unspecified executor=claude retries=0 allow_write=[a/**]",
+		},
+		{
+			needle: "[node]  n-unspec-img ",
+			want:   "  [node]  n-unspec-img (after: root) mode=unspecified image=my-go:1.27 executor=claude retries=0 allow_write=[b/**]",
+		},
+		{
+			needle: "[node]  n-bogus ",
+			want:   "  [node]  n-bogus (after: root) mode=bogus executor=claude retries=0 allow_write=[c/**]",
+		},
+		{
+			needle: "[node]  n-bogus-img ",
+			want:   "  [node]  n-bogus-img (after: root) mode=bogus image=custom:latest executor=claude retries=0 allow_write=[d/**]",
+		},
+		{
+			needle: "[merge] m-unspec ",
+			want:   "  [merge] m-unspec (base: root, candidates: n-unspec,n-bogus) mode=unspecified executor=claude retries=0 allow_write=[a/**]",
+		},
+		{
+			needle: "[merge] m-bogus ",
+			want:   "  [merge] m-bogus (base: root, candidates: m-unspec,n-bogus-img) mode=weird image=img:1 executor=claude retries=0 allow_write=[d/**]",
+		},
+	}
+	for _, tc := range checks {
+		if got := findLine(tc.needle); got != tc.want {
+			t.Errorf("preview line for %q:\ngot:  %q\nwant: %q", tc.needle, got, tc.want)
+		}
+	}
+}
