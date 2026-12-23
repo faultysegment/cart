@@ -316,11 +316,15 @@ func (m *Model) renderNodesPane(innerW, outerH int) string {
 				right += " (" + n.GetExecutor() + ")"
 			}
 			modeBadge := ""
-			switch effectiveNodeMode(n, m.currentRun.GetGraph()) {
-			case cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED:
-				modeBadge = "[HOST]"
-			case cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED:
-				modeBadge = "[ISO]"
+			if n.GetKind() == cartv1.NodeKind_NODE_KIND_NODE || n.GetKind() == cartv1.NodeKind_NODE_KIND_MERGE {
+				switch effectiveNodeMode(n, m.currentRun.GetGraph()) {
+				case cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED:
+					modeBadge = "[ISO]"
+				case cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED:
+					modeBadge = "[HOST]"
+				default:
+					modeBadge = "[UNSP]"
+				}
 			}
 			var plainLine string
 			if modeBadge != "" {
@@ -331,15 +335,15 @@ func (m *Model) renderNodesPane(innerW, outerH int) string {
 			plainLine = truncate(plainLine, contentW)
 
 			var line string
-			if modeBadge == "[HOST]" {
-				if idx := strings.Index(plainLine, "[HOST]"); idx >= 0 {
+			if modeBadge == "[HOST]" || modeBadge == "[UNSP]" {
+				if idx := strings.Index(plainLine, modeBadge); idx >= 0 {
 					before := plainLine[:idx]
-					after := plainLine[idx+len("[HOST]"):]
+					after := plainLine[idx+len(modeBadge):]
 					if i == m.nodeCursor {
 						warnSel := styleStatusWarn.Background(lipgloss.Color("62"))
-						line = styleSelected.Render(before) + warnSel.Render("[HOST]") + styleSelected.Render(after)
+						line = styleSelected.Render(before) + warnSel.Render(modeBadge) + styleSelected.Render(after)
 					} else {
-						line = before + styleStatusWarn.Render("[HOST]") + after
+						line = before + styleStatusWarn.Render(modeBadge) + after
 					}
 				} else if i == m.nodeCursor {
 					line = styleSelected.Render(plainLine)
@@ -1449,7 +1453,7 @@ func effectiveNodeMode(n *cartv1.NodeState, g *cartv1.GraphIR) cartv1.ExecutionM
 	if spec := findNodeSpec(g, n.GetId()); spec != nil && spec.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
 		return spec.GetMode()
 	}
-	return cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED
+	return cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED
 }
 
 func shortDigest(d string) string {

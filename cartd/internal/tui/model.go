@@ -16,6 +16,7 @@ import (
 	cartv1 "github.com/faultysegment/cart/cartd/gen/proto/go/cart/v1"
 	"github.com/faultysegment/cart/cartd/internal/adr"
 	"github.com/faultysegment/cart/cartd/internal/plan"
+	"github.com/faultysegment/cart/cartd/internal/rpc"
 	"github.com/faultysegment/cart/cartd/internal/snapshot"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -513,6 +514,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.planPreflightErr = ""
 			return m, nil
 		}
+		if err := rpc.ValidateGraphExecutionModes(msg.resp.GetGraph()); err != nil {
+			m.planEval = nil
+			m.planReviewErr = err.Error()
+			m.planPreflightSeq++
+			m.planPreflightLoading = false
+			m.planPreflight = nil
+			m.planPreflightErr = ""
+			return m, nil
+		}
 		m.planEval = msg.resp
 		m.planReviewErr = ""
 		return m, m.startPlanPreflight()
@@ -520,6 +530,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case planSynthesizedMsg:
 		if msg.err != nil {
 			m.setStatus("SynthesizePlan failed: "+unwrapRPCError(msg.err), true)
+			return m, nil
+		}
+		if err := rpc.ValidateGraphExecutionModes(msg.resp.GetGraph()); err != nil {
+			m.setStatus("SynthesizePlan failed: "+err.Error(), true)
 			return m, nil
 		}
 		m.modal = ModalPlanReview
