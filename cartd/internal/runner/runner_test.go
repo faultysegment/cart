@@ -777,3 +777,98 @@ func TestOracleIsolatedExit137AnnotatesOOMInFailureSummary(t *testing.T) {
 		t.Fatalf("expected exit 137 OOM annotation in summary, got:\n%s", out.Summary)
 	}
 }
+
+func TestOracleEvaluateWithContextRejectsEmptyOrUnknownMode(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cmdSpec := plan.OracleSpec{
+		Kind:    plan.OracleCmd,
+		Command: "echo should-not-run",
+	}
+	allOfSpec := plan.OracleSpec{
+		Kind: plan.OracleAllOf,
+		Children: []plan.OracleSpec{
+			{Kind: plan.OracleCmd, Command: "echo child-1"},
+			{Kind: plan.OracleCmd, Command: "echo child-2"},
+		},
+	}
+
+	cases := []struct {
+		name      string
+		mode      plan.ExecutionMode
+		spec      plan.OracleSpec
+		withCtxRn bool
+		wantErr   string
+	}{
+		{
+			name:      "empty mode with OracleCmd and explicit runner",
+			mode:      "",
+			spec:      cmdSpec,
+			withCtxRn: true,
+			wantErr:   `unsupported oracle execution mode "" (expected "isolated" or "unisolated")`,
+		},
+		{
+			name:      "empty mode with OracleCmd and nil runner",
+			mode:      "",
+			spec:      cmdSpec,
+			withCtxRn: false,
+			wantErr:   `unsupported oracle execution mode "" (expected "isolated" or "unisolated")`,
+		},
+		{
+			name:      "empty mode with OracleAllOf",
+			mode:      "",
+			spec:      allOfSpec,
+			withCtxRn: true,
+			wantErr:   `unsupported oracle execution mode "" (expected "isolated" or "unisolated")`,
+		},
+		{
+			name:      "unrecognized mode with OracleCmd",
+			mode:      plan.ExecutionMode("bogus"),
+			spec:      cmdSpec,
+			withCtxRn: true,
+			wantErr:   `unsupported oracle execution mode "bogus" (expected "isolated" or "unisolated")`,
+		},
+		{
+			name:      "unrecognized mode with OracleAllOf",
+			mode:      plan.ExecutionMode("bogus"),
+			spec:      allOfSpec,
+			withCtxRn: true,
+			wantErr:   `unsupported oracle execution mode "bogus" (expected "isolated" or "unisolated")`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hostRunner := &recordingRunner{}
+			ctxRunner := &recordingRunner{}
+			oe := NewOracleExecutor(hostRunner, st)
+
+			execCtx := OracleExecContext{
+				Mode:     tc.mode,
+				Platform: "linux/amd64",
+			}
+			if tc.withCtxRn {
+				execCtx.Runner = ctxRunner
+			}
+
+			out, err := oe.EvaluateWithContext(ctx, execCtx, t.TempDir(), "tree-invalid-mode", tc.spec, false)
+			if err == nil {
+				t.Fatalf("expected error for mode %q, got outcome %+v", tc.mode, out)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+			}
+			if got := len(ctxRunner.Requests()); got != 0 {
+				t.Fatalf("expected 0 commands on context runner, got %d", got)
+			}
+			if got := len(hostRunner.Requests()); got != 0 {
+				t.Fatalf("expected 0 commands on host runner, got %d", got)
+			}
+		})
+	}
+}
