@@ -4312,10 +4312,10 @@ func TestModelNodesPaneModeBadgesAndResolvedImageDigest(t *testing.T) {
 			t.Fatalf("expected resolved image digest in detail line for n-iso at %dx%d, got:\n%s", sz[0], sz[1], v)
 		}
 
-		// Wide viewport shows join & gate rows too: verify join/gate have no [ISO]/[HOST].
+		// Wide viewport shows join & gate rows too: verify join/gate have no [ISO]/[HOST]/[UNSP].
 		if sz[0] >= 140 {
 			for _, ln := range lines {
-				if (strings.Contains(ln, "j-join") || strings.Contains(ln, "g-gate")) && (strings.Contains(ln, "[ISO]") || strings.Contains(ln, "[HOST]")) {
+				if (strings.Contains(ln, "j-join") || strings.Contains(ln, "g-gate")) && (strings.Contains(ln, "[ISO]") || strings.Contains(ln, "[HOST]") || strings.Contains(ln, "[UNSP]")) {
 					t.Fatalf("join/gate row must not display mode badge: %q", ln)
 				}
 			}
@@ -4745,5 +4745,257 @@ func TestModelQuickRunToggleFieldsSynthesisAndReviewFlow(t *testing.T) {
 	lastTask := fc.synthesizeCalls[len(fc.synthesizeCalls)-1].GetTask()
 	if lastTask.GetMode() != cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED || lastTask.GetOracleNetwork() || lastTask.GetImage() != "" {
 		t.Fatalf("expected unisolated submit to clear oracle_network and image, got %+v", lastTask)
+	}
+}
+
+func TestModelNodesPaneHistoricalUnspecifiedModeRendersUNSP(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.runs = []*cartv1.RunSummary{{RunId: "run-hist", Status: cartv1.RunStatus_RUN_STATUS_PAUSED}}
+	graph := &cartv1.GraphIR{
+		Digest: "d-hist", RootId: "root", TargetId: "g-gate", Order: []string{"n-unsp", "m-unsp", "j-join", "g-gate"},
+		Nodes: []*cartv1.NodeSpec{
+			{Id: "n-unsp", Kind: cartv1.NodeKind_NODE_KIND_NODE, BaseId: "root", Executor: "claude", Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+			{Id: "m-unsp", Kind: cartv1.NodeKind_NODE_KIND_MERGE, BaseId: "root", Executor: "agy", Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+			{Id: "j-join", Kind: cartv1.NodeKind_NODE_KIND_JOIN, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+			{Id: "g-gate", Kind: cartv1.NodeKind_NODE_KIND_GATE, BaseId: "j-join", Prompt: "Review historical run"},
+		},
+	}
+	nodes := []*cartv1.NodeState{
+		{
+			Id:       "n-unsp",
+			Kind:     cartv1.NodeKind_NODE_KIND_NODE,
+			Status:   cartv1.NodeStatus_NODE_STATUS_PAUSED_BLOCKED,
+			Attempt:  1,
+			Executor: "claude",
+			Mode:     cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+		},
+		{
+			Id:       "m-unsp",
+			Kind:     cartv1.NodeKind_NODE_KIND_MERGE,
+			Status:   cartv1.NodeStatus_NODE_STATUS_PASSED,
+			Attempt:  1,
+			Executor: "agy",
+			Mode:     cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+		},
+		{
+			Id:     "j-join",
+			Kind:   cartv1.NodeKind_NODE_KIND_JOIN,
+			Status: cartv1.NodeStatus_NODE_STATUS_PASSED,
+		},
+		{
+			Id:     "g-gate",
+			Kind:   cartv1.NodeKind_NODE_KIND_GATE,
+			Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN,
+		},
+	}
+	fc.runDetails["run-hist"] = &cartv1.GetRunResponse{
+		Summary: fc.runs[0],
+		Graph:   graph,
+		Nodes:   nodes,
+	}
+
+	// Verify effectiveNodeMode never falls back to EXECUTION_MODE_ISOLATED.
+	for _, n := range nodes {
+		if got := effectiveNodeMode(n, graph); got != cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
+			t.Fatalf("effectiveNodeMode(%s) = %v, want EXECUTION_MODE_UNSPECIFIED", n.GetId(), got)
+		}
+	}
+	if got := effectiveNodeMode(nil, graph); got != cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED {
+		t.Fatalf("effectiveNodeMode(nil) = %v, want EXECUTION_MODE_UNSPECIFIED", got)
+	}
+
+	m := NewModel(fc, Config{RepoDir: "/tmp/repo", PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+	_, _ = m.Update(keyMsg("tab")) // focus Nodes pane
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// Check each row as both selected and unselected.
+	for cursor := 0; cursor < len(nodes); cursor++ {
+		m.nodeCursor = cursor
+		v := m.View()
+		if strings.Contains(v, "[ISO]") {
+			t.Fatalf("cursor=%d: historical unspecified nodes must NEVER render [ISO], got:\n%s", cursor, v)
+		}
+		if strings.Contains(v, "[HOST]") {
+			t.Fatalf("cursor=%d: historical unspecified nodes must not render [HOST], got:\n%s", cursor, v)
+		}
+
+		var sawNode, sawMerge, sawJoin, sawGate bool
+		for _, ln := range strings.Split(v, "\n") {
+			switch {
+			case strings.Contains(ln, "n-unsp"):
+				sawNode = true
+				if !strings.Contains(ln, "[UNSP]") {
+					t.Fatalf("cursor=%d: expected [UNSP] on NODE row %q", cursor, ln)
+				}
+			case strings.Contains(ln, "m-unsp"):
+				sawMerge = true
+				if !strings.Contains(ln, "[UNSP]") {
+					t.Fatalf("cursor=%d: expected [UNSP] on MERGE row %q", cursor, ln)
+				}
+			case strings.Contains(ln, "j-join"):
+				sawJoin = true
+				if strings.Contains(ln, "[UNSP]") || strings.Contains(ln, "[ISO]") || strings.Contains(ln, "[HOST]") {
+					t.Fatalf("cursor=%d: JOIN row must not display mode badge: %q", cursor, ln)
+				}
+			case strings.Contains(ln, "g-gate"):
+				sawGate = true
+				if strings.Contains(ln, "[UNSP]") || strings.Contains(ln, "[ISO]") || strings.Contains(ln, "[HOST]") {
+					t.Fatalf("cursor=%d: GATE row must not display mode badge: %q", cursor, ln)
+				}
+			}
+		}
+		if !sawNode || !sawMerge || !sawJoin || !sawGate {
+			t.Fatalf("cursor=%d: missing expected node rows (node=%v merge=%v join=%v gate=%v) in:\n%s", cursor, sawNode, sawMerge, sawJoin, sawGate, v)
+		}
+	}
+}
+
+func TestModelPlanEvaluatedRejectsUnspecifiedExecutionMode(t *testing.T) {
+	cases := []struct {
+		name   string
+		nodeID string
+		kind   cartv1.NodeKind
+	}{
+		{name: "node_unspecified", nodeID: "build-step", kind: cartv1.NodeKind_NODE_KIND_NODE},
+		{name: "merge_unspecified", nodeID: "merge-step", kind: cartv1.NodeKind_NODE_KIND_MERGE},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := newFakeCartClient()
+			m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+			m.exec = &fakeExecFactory{}
+			drainCmd(m, m.Init())
+
+			// Seed stale evaluation/preflight state to verify planEvaluatedMsg clears it.
+			m.planEval = &cartv1.EvalPlanResponse{Preview: "stale"}
+			m.planPreflightSeq = 7
+			m.planPreflightLoading = true
+			m.planPreflight = &cartv1.PreflightPlanResponse{GraphDigest: "stale-digest"}
+			m.planPreflightErr = "stale-err"
+
+			_, cmd := m.Update(planEvaluatedMsg{
+				planPath: "plan.star",
+				source:   []byte("def plan(root):\n    return root\n"),
+				resp: &cartv1.EvalPlanResponse{
+					Graph: &cartv1.GraphIR{
+						Digest:   "digest-stale-daemon",
+						RootId:   "root",
+						TargetId: tc.nodeID,
+						Order:    []string{tc.nodeID},
+						Nodes: []*cartv1.NodeSpec{
+							{
+								Id:   tc.nodeID,
+								Kind: tc.kind,
+								Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+							},
+						},
+					},
+					Preview: "stale preview",
+				},
+			})
+			if cmd != nil {
+				t.Fatalf("expected nil cmd when execution mode validation fails, got non-nil cmd")
+			}
+
+			if m.modal != ModalPlanReview {
+				t.Fatalf("expected ModalPlanReview, got %v", m.modal)
+			}
+			if m.planEval != nil {
+				t.Fatalf("expected m.planEval == nil, got %+v", m.planEval)
+			}
+			if m.planReviewErr == "" || !strings.Contains(m.planReviewErr, tc.nodeID) || !strings.Contains(m.planReviewErr, "restart cartd") {
+				t.Fatalf("expected planReviewErr mentioning %q and restarting cartd, got %q", tc.nodeID, m.planReviewErr)
+			}
+			if m.planPreflightSeq != 8 {
+				t.Fatalf("expected planPreflightSeq incremented to 8, got %d", m.planPreflightSeq)
+			}
+			if m.planPreflightLoading || m.planPreflight != nil || m.planPreflightErr != "" {
+				t.Fatalf("expected preflight state cleared, got loading=%v pf=%+v err=%q", m.planPreflightLoading, m.planPreflight, m.planPreflightErr)
+			}
+			if len(fc.preflightCalls) != 0 {
+				t.Fatalf("expected 0 PreflightPlan calls, got %d", len(fc.preflightCalls))
+			}
+
+			// View must display the evaluation error and omit Approve & Run.
+			_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+			v := m.View()
+			if !strings.Contains(v, "Evaluation failed:") || !strings.Contains(v, tc.nodeID) {
+				t.Fatalf("expected ModalPlanReview error view mentioning %q, got:\n%s", tc.nodeID, v)
+			}
+			if strings.Contains(v, "Enter: Approve & Run") {
+				t.Fatalf("expected Enter: Approve & Run omitted in error view, got:\n%s", v)
+			}
+
+			// Pressing Enter must stay blocked and never call ApproveAndStartRun.
+			_, enterCmd := m.Update(keyMsg("enter"))
+			drainCmd(m, enterCmd)
+			if len(fc.approveStartCalls) != 0 {
+				t.Fatalf("expected 0 ApproveAndStartRun calls on Enter, got %d", len(fc.approveStartCalls))
+			}
+			if m.modal != ModalPlanReview {
+				t.Fatalf("expected to remain in ModalPlanReview after blocked Enter, got %v", m.modal)
+			}
+		})
+	}
+}
+
+func TestModelPlanSynthesizedRejectsUnspecifiedExecutionMode(t *testing.T) {
+	fc := newFakeCartClient()
+	fc.synthesizeResp = &cartv1.SynthesizePlanResponse{
+		Filename: "synthesized-task.star",
+		Source:   []byte("def plan(root):\n    return root\n"),
+		Graph: &cartv1.GraphIR{
+			Digest:   "digest-synth-stale",
+			RootId:   "root",
+			TargetId: "task",
+			Order:    []string{"task"},
+			Nodes: []*cartv1.NodeSpec{
+				{
+					Id:   "task",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+			},
+		},
+		Preview: "stale preview",
+	}
+
+	m := NewModel(fc, Config{RepoDir: t.TempDir(), PlanPath: "plan.star"})
+	m.exec = &fakeExecFactory{}
+	drainCmd(m, m.Init())
+
+	// Open Quick Run modal, fill required fields, and submit.
+	_, _ = m.Update(keyMsg("n"))
+	_, cmd := m.Update(keyMsg("tab"))
+	drainCmd(m, cmd)
+	if m.modal != ModalQuickRun {
+		t.Fatalf("expected ModalQuickRun, got %v", m.modal)
+	}
+	m.quickGoalInput.SetValue("Fix bug")
+	m.quickOracleInput.SetValue("go test ./...")
+
+	_, cmd = m.Update(keyMsg("enter"))
+	drainCmd(m, cmd)
+
+	if len(fc.synthesizeCalls) != 1 {
+		t.Fatalf("expected 1 SynthesizePlan call, got %d", len(fc.synthesizeCalls))
+	}
+	if m.modal != ModalQuickRun {
+		t.Fatalf("expected to stay out of ModalPlanReview (in ModalQuickRun), got %v", m.modal)
+	}
+	if !m.statusErr || !strings.HasPrefix(m.statusMsg, "SynthesizePlan failed: ") || !strings.Contains(m.statusMsg, "task") || !strings.Contains(m.statusMsg, "restart cartd") {
+		t.Fatalf("expected SynthesizePlan validation error status, got err=%v msg=%q", m.statusErr, m.statusMsg)
+	}
+	if m.planEval != nil {
+		t.Fatalf("expected m.planEval == nil, got %+v", m.planEval)
+	}
+	if len(fc.preflightCalls) != 0 {
+		t.Fatalf("expected 0 PreflightPlan calls, got %d", len(fc.preflightCalls))
+	}
+	if len(fc.approveStartCalls) != 0 {
+		t.Fatalf("expected 0 ApproveAndStartRun calls, got %d", len(fc.approveStartCalls))
 	}
 }

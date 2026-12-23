@@ -2377,3 +2377,303 @@ func TestRunCmdStatus_ExecutionModesAndListRuns(t *testing.T) {
 		}
 	})
 }
+
+func TestExecutionModeEnforcement_FailsClosedOnUnspecifiedMode(t *testing.T) {
+	t.Setenv("CART_REMOTE", "")
+	planPath, _ := writeTempPlanFile(t)
+	repoDir := t.TempDir()
+
+	t.Run("runCmdEval rejects NODE with EXECUTION_MODE_UNSPECIFIED without printing preview", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:stale1",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "stale-node", Kind: cartv1.NodeKind_NODE_KIND_NODE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+					},
+				},
+				Preview: "Graph Preview SHOULD NOT APPEAR\n",
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdEval(context.Background(), client, []string{planPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout (no preview), got %q", stdout.String())
+		}
+		for _, want := range []string{"error: eval failed:", "stale-node", "restart cartd"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got: %q", want, stderr.String())
+			}
+		}
+	})
+
+	t.Run("runCmdEval rejects MERGE with EXECUTION_MODE_UNSPECIFIED without printing preview", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:stale2",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "ok-node", Kind: cartv1.NodeKind_NODE_KIND_NODE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED},
+						{Id: "stale-merge", Kind: cartv1.NodeKind_NODE_KIND_MERGE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+					},
+				},
+				Preview: "Graph Preview SHOULD NOT APPEAR\n",
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdEval(context.Background(), client, []string{planPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout (no preview), got %q", stdout.String())
+		}
+		for _, want := range []string{"error: eval failed:", "stale-merge", "restart cartd"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got: %q", want, stderr.String())
+			}
+		}
+	})
+
+	t.Run("postPlanEvalCheck rejects NODE and MERGE with EXECUTION_MODE_UNSPECIFIED", func(t *testing.T) {
+		planDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(planDir, "plan.star"), []byte("def plan(root):\n    return root\n"), 0o644); err != nil {
+			t.Fatalf("write plan: %v", err)
+		}
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:stale3",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "stale-node", Kind: cartv1.NodeKind_NODE_KIND_NODE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+						{Id: "stale-merge", Kind: cartv1.NodeKind_NODE_KIND_MERGE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+					},
+				},
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := postPlanEvalCheck(context.Background(), client, planDir, "plan.star", &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout, got %q", stdout.String())
+		}
+		for _, want := range []string{
+			"plan evaluation failed:\n",
+			"stale-node",
+			"stale-merge",
+			"restart cartd",
+			"Fix plan.star and verify with 'cart eval plan.star', or re-run 'cart plan'.",
+		} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got:\n%s", want, stderr.String())
+			}
+		}
+	})
+
+	t.Run("runCmdRun plan-file rejects NODE with EXECUTION_MODE_UNSPECIFIED without preflight or start", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:stale4",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "stale-step", Kind: cartv1.NodeKind_NODE_KIND_NODE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+					},
+				},
+				Preview: "Graph Preview SHOULD NOT APPEAR\n",
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{"--approve", "--repo", repoDir, planPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout (no preview), got %q", stdout.String())
+		}
+		for _, want := range []string{"error: eval failed:", "stale-step", "restart cartd"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got: %q", want, stderr.String())
+			}
+		}
+		if len(client.preflightReqs) != 0 {
+			t.Errorf("expected 0 PreflightPlan calls, got %d", len(client.preflightReqs))
+		}
+		if len(client.startReqs) != 0 {
+			t.Errorf("expected 0 ApproveAndStartRun calls, got %d", len(client.startReqs))
+		}
+	})
+
+	t.Run("runCmdRun plan-file rejects MERGE with EXECUTION_MODE_UNSPECIFIED without preflight or start", func(t *testing.T) {
+		client := &fakeCartClient{
+			evalResp: &cartv1.EvalPlanResponse{
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:stale5",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "stale-merge", Kind: cartv1.NodeKind_NODE_KIND_MERGE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+					},
+				},
+				Preview: "Graph Preview SHOULD NOT APPEAR\n",
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{"--approve", "--repo", repoDir, planPath}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout (no preview), got %q", stdout.String())
+		}
+		for _, want := range []string{"error: eval failed:", "stale-merge", "restart cartd"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got: %q", want, stderr.String())
+			}
+		}
+		if len(client.preflightReqs) != 0 {
+			t.Errorf("expected 0 PreflightPlan calls, got %d", len(client.preflightReqs))
+		}
+		if len(client.startReqs) != 0 {
+			t.Errorf("expected 0 ApproveAndStartRun calls, got %d", len(client.startReqs))
+		}
+	})
+
+	t.Run("runCmdRun single-task rejects NODE with EXECUTION_MODE_UNSPECIFIED without preflight or start", func(t *testing.T) {
+		client := &fakeCartClient{
+			synthResp: &cartv1.SynthesizePlanResponse{
+				Filename: "synthesized-task.star",
+				Source:   []byte("def plan(root):\n    return root\n"),
+				Graph: &cartv1.GraphIR{
+					Digest: "sha256:stale6",
+					Nodes: []*cartv1.NodeSpec{
+						{Id: "task", Kind: cartv1.NodeKind_NODE_KIND_NODE, Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED},
+					},
+				},
+				Preview: "Synthesized Preview SHOULD NOT APPEAR\n",
+			},
+		}
+		var stdout, stderr bytes.Buffer
+		code := runCmdRun(context.Background(), client, []string{
+			"--goal", "Fix bug",
+			"--executor", "mock",
+			"--oracle", "true",
+			"--approve",
+			"--repo", repoDir,
+		}, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout (no preview), got %q", stdout.String())
+		}
+		for _, want := range []string{"error: synthesize plan:", "task", "restart cartd"} {
+			if !strings.Contains(stderr.String(), want) {
+				t.Errorf("stderr missing %q; got: %q", want, stderr.String())
+			}
+		}
+		if len(client.preflightReqs) != 0 {
+			t.Errorf("expected 0 PreflightPlan calls, got %d", len(client.preflightReqs))
+		}
+		if len(client.startReqs) != 0 {
+			t.Errorf("expected 0 ApproveAndStartRun calls, got %d", len(client.startReqs))
+		}
+	})
+}
+
+func TestRunCmdStatus_UnspecifiedExecutableModeVsJoinGate(t *testing.T) {
+	client := &fakeCartClient{
+		getRunResp: &cartv1.GetRunResponse{
+			Summary: &cartv1.RunSummary{
+				RunId:       "run-legacy",
+				Status:      cartv1.RunStatus_RUN_STATUS_PAUSED,
+				GraphDigest: "sha256:legacy123",
+			},
+			Nodes: []*cartv1.NodeState{
+				{
+					Id:      "unspec-node",
+					Kind:    cartv1.NodeKind_NODE_KIND_NODE,
+					Status:  cartv1.NodeStatus_NODE_STATUS_PAUSED_BLOCKED,
+					Mode:    cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+					Attempt: 1,
+				},
+				{
+					Id:      "unspec-merge",
+					Kind:    cartv1.NodeKind_NODE_KIND_MERGE,
+					Status:  cartv1.NodeStatus_NODE_STATUS_PAUSED_BLOCKED,
+					Mode:    cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+					Attempt: 1,
+				},
+				{
+					Id:     "fan-in",
+					Kind:   cartv1.NodeKind_NODE_KIND_JOIN,
+					Status: cartv1.NodeStatus_NODE_STATUS_PASSED,
+					Mode:   cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:     "human-gate",
+					Kind:   cartv1.NodeKind_NODE_KIND_GATE,
+					Status: cartv1.NodeStatus_NODE_STATUS_AWAITING_HUMAN,
+					Mode:   cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:     "iso-node",
+					Kind:   cartv1.NodeKind_NODE_KIND_NODE,
+					Status: cartv1.NodeStatus_NODE_STATUS_PASSED,
+					Mode:   cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				},
+				{
+					Id:     "host-node",
+					Kind:   cartv1.NodeKind_NODE_KIND_NODE,
+					Status: cartv1.NodeStatus_NODE_STATUS_PASSED,
+					Mode:   cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+				},
+			},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := runCmdStatus(context.Background(), client, []string{"run-legacy"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("expected empty stderr, got %q", stderr.String())
+	}
+
+	lineFor := func(nodeID string) string {
+		for _, line := range strings.Split(stdout.String(), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == nodeID {
+				return line
+			}
+		}
+		t.Fatalf("node %q not found in status output:\n%s", nodeID, stdout.String())
+		return ""
+	}
+
+	cases := []struct {
+		id         string
+		wantMode   string
+		forbidMode string
+	}{
+		{id: "unspec-node", wantMode: "mode=unspecified", forbidMode: "mode=-"},
+		{id: "unspec-merge", wantMode: "mode=unspecified", forbidMode: "mode=-"},
+		{id: "fan-in", wantMode: "mode=-", forbidMode: "mode=unspecified"},
+		{id: "human-gate", wantMode: "mode=-", forbidMode: "mode=unspecified"},
+		{id: "iso-node", wantMode: "mode=isolated", forbidMode: "mode=unspecified"},
+		{id: "host-node", wantMode: "mode=unisolated[HOST]", forbidMode: "mode=unspecified"},
+	}
+
+	for _, tc := range cases {
+		line := lineFor(tc.id)
+		if !strings.Contains(line, tc.wantMode) {
+			t.Errorf("node %q line missing %q: %q", tc.id, tc.wantMode, line)
+		}
+		if strings.Contains(line, tc.forbidMode) {
+			t.Errorf("node %q line unexpectedly contained %q: %q", tc.id, tc.forbidMode, line)
+		}
+	}
+}
