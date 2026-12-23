@@ -3566,3 +3566,143 @@ exit 0
 		t.Fatal("timed out waiting for CloseAll to invoke OnExit ForceRemove")
 	}
 }
+
+func TestValidateGraphExecutionModes(t *testing.T) {
+	t.Run("nil graph rejected", func(t *testing.T) {
+		err := ValidateGraphExecutionModes(nil)
+		if err == nil {
+			t.Fatal("expected error for nil graph, got nil")
+		}
+		want := "daemon returned empty graph; refusing to proceed"
+		if err.Error() != want {
+			t.Fatalf("error = %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("valid explicit isolated and unisolated nodes and merges accepted", func(t *testing.T) {
+		g := &cartv1.GraphIR{
+			Nodes: []*cartv1.NodeSpec{
+				{
+					Id:   "step-iso",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				},
+				{
+					Id:   "step-host",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+				},
+				{
+					Id:   "merge-iso",
+					Kind: cartv1.NodeKind_NODE_KIND_MERGE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				},
+				{
+					Id:   "merge-host",
+					Kind: cartv1.NodeKind_NODE_KIND_MERGE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED,
+				},
+			},
+		}
+		if err := ValidateGraphExecutionModes(g); err != nil {
+			t.Fatalf("expected valid graph to pass, got %v", err)
+		}
+	})
+
+	t.Run("join gate and unspecified kind with unspecified mode accepted", func(t *testing.T) {
+		g := &cartv1.GraphIR{
+			Nodes: []*cartv1.NodeSpec{
+				{
+					Id:   "join-1",
+					Kind: cartv1.NodeKind_NODE_KIND_JOIN,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:   "gate-1",
+					Kind: cartv1.NodeKind_NODE_KIND_GATE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:   "minimal-fixture",
+					Kind: cartv1.NodeKind_NODE_KIND_UNSPECIFIED,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:   "ok-node",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				},
+			},
+		}
+		if err := ValidateGraphExecutionModes(g); err != nil {
+			t.Fatalf("expected non-executable/unspecified-kind nodes to be accepted, got %v", err)
+		}
+	})
+
+	t.Run("unspecified and invalid modes on node and merge rejected in slice order", func(t *testing.T) {
+		g := &cartv1.GraphIR{
+			Nodes: []*cartv1.NodeSpec{
+				{
+					Id:   "good-node",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_ISOLATED,
+				},
+				{
+					Id:   "bad-node-first",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:   "ignored-join",
+					Kind: cartv1.NodeKind_NODE_KIND_JOIN,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:   "bad-merge-second",
+					Kind: cartv1.NodeKind_NODE_KIND_MERGE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+				{
+					Id:   "bad-enum-third",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode(99),
+				},
+				{
+					Id:   "",
+					Kind: cartv1.NodeKind_NODE_KIND_MERGE,
+					Mode: cartv1.ExecutionMode(42),
+				},
+			},
+		}
+		err := ValidateGraphExecutionModes(g)
+		if err == nil {
+			t.Fatal("expected error for unspecified/invalid execution modes, got nil")
+		}
+		want := "graph node(s) [bad-node-first, bad-merge-second, bad-enum-third, <unnamed>] have unspecified execution mode; refusing to proceed (the running cartd daemon may be outdated — restart cartd and retry)"
+		if err.Error() != want {
+			t.Fatalf("error =\n  %q\nwant:\n  %q", err.Error(), want)
+		}
+		if !strings.Contains(err.Error(), "restart cartd") {
+			t.Fatalf("expected error to mention restarting cartd, got %q", err.Error())
+		}
+	})
+
+	t.Run("single unnamed node with unspecified mode rejected", func(t *testing.T) {
+		g := &cartv1.GraphIR{
+			Nodes: []*cartv1.NodeSpec{
+				{
+					Id:   "",
+					Kind: cartv1.NodeKind_NODE_KIND_NODE,
+					Mode: cartv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				},
+			},
+		}
+		err := ValidateGraphExecutionModes(g)
+		if err == nil {
+			t.Fatal("expected error for unnamed node with unspecified mode, got nil")
+		}
+		if !strings.Contains(err.Error(), "[<unnamed>]") {
+			t.Fatalf("expected error to include [<unnamed>], got %q", err.Error())
+		}
+	})
+}
