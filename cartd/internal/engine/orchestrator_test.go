@@ -3572,3 +3572,607 @@ def plan(root):
 		t.Fatalf("recovered oracle expected pinned digest %s, got %s", pinnedDigest, seenOracDigest)
 	}
 }
+
+func TestOrchestratorPreflightAndStartRunRejectInvalidExecutionMode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	repo := initRepoForEngine(t)
+
+	cases := []struct {
+		name  string
+		graph *plan.GraphIR
+		badID string
+	}{
+		{
+			name: "node_empty_mode",
+			graph: &plan.GraphIR{
+				Digest:   "d-node-empty",
+				RootID:   "root",
+				TargetID: "s1",
+				Order:    []string{"s1"},
+				Nodes: map[string]plan.NodeIR{
+					"s1": {
+						ID:         "s1",
+						Kind:       plan.KindNode,
+						BaseID:     "root",
+						Goal:       "edit a",
+						AllowWrite: []string{"a/**"},
+						Executor:   "agy", // deliberately unacked to verify ValidateExecutionModes runs BEFORE harness checks
+						Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:       "",
+					},
+				},
+			},
+			badID: "s1",
+		},
+		{
+			name: "node_bogus_mode",
+			graph: &plan.GraphIR{
+				Digest:   "d-node-bogus",
+				RootID:   "root",
+				TargetID: "s1",
+				Order:    []string{"s1"},
+				Nodes: map[string]plan.NodeIR{
+					"s1": {
+						ID:         "s1",
+						Kind:       plan.KindNode,
+						BaseID:     "root",
+						Goal:       "edit a",
+						AllowWrite: []string{"a/**"},
+						Executor:   "mock",
+						Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:       plan.ExecutionMode("bogus"),
+					},
+				},
+			},
+			badID: "s1",
+		},
+		{
+			name: "merge_empty_mode",
+			graph: &plan.GraphIR{
+				Digest:   "d-merge-empty",
+				RootID:   "root",
+				TargetID: "m1",
+				Order:    []string{"ca", "cb", "m1"},
+				Nodes: map[string]plan.NodeIR{
+					"ca": {
+						ID:         "ca",
+						Kind:       plan.KindNode,
+						BaseID:     "root",
+						Goal:       "ca",
+						AllowWrite: []string{"a/**"},
+						Executor:   "mock",
+						Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:       plan.ModeUnisolated,
+					},
+					"cb": {
+						ID:         "cb",
+						Kind:       plan.KindNode,
+						BaseID:     "root",
+						Goal:       "cb",
+						AllowWrite: []string{"b/**"},
+						Executor:   "mock",
+						Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:       plan.ModeUnisolated,
+					},
+					"m1": {
+						ID:           "m1",
+						Kind:         plan.KindMerge,
+						BaseID:       "root",
+						CandidateIDs: []string{"ca", "cb"},
+						Goal:         "merge",
+						AllowWrite:   []string{"a/**"},
+						Executor:     "mock",
+						Oracle:       &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:         "",
+					},
+				},
+			},
+			badID: "m1",
+		},
+		{
+			name: "merge_bogus_mode",
+			graph: &plan.GraphIR{
+				Digest:   "d-merge-bogus",
+				RootID:   "root",
+				TargetID: "m1",
+				Order:    []string{"ca", "cb", "m1"},
+				Nodes: map[string]plan.NodeIR{
+					"ca": {
+						ID:         "ca",
+						Kind:       plan.KindNode,
+						BaseID:     "root",
+						Goal:       "ca",
+						AllowWrite: []string{"a/**"},
+						Executor:   "mock",
+						Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:       plan.ModeUnisolated,
+					},
+					"cb": {
+						ID:         "cb",
+						Kind:       plan.KindNode,
+						BaseID:     "root",
+						Goal:       "cb",
+						AllowWrite: []string{"b/**"},
+						Executor:   "mock",
+						Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:       plan.ModeUnisolated,
+					},
+					"m1": {
+						ID:           "m1",
+						Kind:         plan.KindMerge,
+						BaseID:       "root",
+						CandidateIDs: []string{"ca", "cb"},
+						Goal:         "merge",
+						AllowWrite:   []string{"a/**"},
+						Executor:     "mock",
+						Oracle:       &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+						Mode:         plan.ExecutionMode("invalid"),
+					},
+				},
+			},
+			badID: "m1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.StateDir = t.TempDir()
+			st, err := store.Open(cfg.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			var hostCalls, containerCalls atomic.Int32
+			hostRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+				hostCalls.Add(1)
+				return nil, errors.New("host runner must not be invoked")
+			}}
+			containerRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+				containerCalls.Add(1)
+				return nil, errors.New("container runner must not be invoked")
+			}}
+			fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("1", 64))
+
+			orch := NewOrchestrator(cfg, st, hostRunner, runner.DefaultRegistry())
+			orch.SetContainerBackend(fakeOCI, containerRunner)
+
+			pf, err := orch.PreflightPlan(ctx, repo, tc.graph, false)
+			if err == nil {
+				t.Fatalf("expected PreflightPlan to reject invalid execution mode, got result=%+v", pf)
+			}
+			if !strings.Contains(err.Error(), "execution mode validation failed") || !strings.Contains(err.Error(), tc.badID) {
+				t.Fatalf("unexpected PreflightPlan error: %v", err)
+			}
+
+			runID, err := orch.StartRun(ctx, repo, tc.graph, StartOptions{})
+			if err == nil {
+				t.Fatalf("expected StartRun to reject invalid execution mode, got runID=%q", runID)
+			}
+			if !strings.Contains(err.Error(), "execution mode validation failed") || !strings.Contains(err.Error(), tc.badID) {
+				t.Fatalf("unexpected StartRun error: %v", err)
+			}
+
+			runs, err := orch.ListRuns(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(runs) != 0 {
+				t.Fatalf("expected 0 runs created after rejected StartRun, got %d (%+v)", len(runs), runs)
+			}
+			if hostCalls.Load() != 0 || containerCalls.Load() != 0 {
+				t.Fatalf("expected 0 runner calls, got host=%d container=%d", hostCalls.Load(), containerCalls.Load())
+			}
+			fakeOCI.mu.Lock()
+			detectCalls := fakeOCI.detectCalls
+			fakeOCI.mu.Unlock()
+			if detectCalls != 0 {
+				t.Fatalf("expected 0 OCI DetectRuntime calls before ValidateExecutionModes rejection, got %d", detectCalls)
+			}
+		})
+	}
+}
+
+func TestOrchestratorRecoverRunsBlocksUnspecifiedExecutionModeWithoutHostExec(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	stateDir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = stateDir
+	repo := initRepoForEngine(t)
+
+	// Construct a pre-Milestone-3 GraphIR where executable node has empty Mode == "".
+	graph := &plan.GraphIR{
+		Digest:   "legacy-empty-mode",
+		RootID:   "root",
+		TargetID: "s1",
+		Order:    []string{"s1"},
+		Nodes: map[string]plan.NodeIR{
+			"s1": {
+				ID:         "s1",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				Goal:       "do-s1",
+				AllowWrite: []string{"a/**"},
+				Executor:   "mock",
+				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+				Retries:    1,
+				Mode:       "",
+			},
+		},
+	}
+
+	// Also seed a second interrupted run in StatusVerifying with a bogus mode on a KindMerge.
+	mergeGraph := &plan.GraphIR{
+		Digest:   "bogus-merge-mode",
+		RootID:   "root",
+		TargetID: "m1",
+		Order:    []string{"m1"},
+		Nodes: map[string]plan.NodeIR{
+			"m1": {
+				ID:         "m1",
+				Kind:       plan.KindMerge,
+				BaseID:     "root",
+				Goal:       "merge-m1",
+				AllowWrite: []string{"a/**"},
+				Executor:   "mock",
+				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+				Mode:       plan.ExecutionMode("bogus"),
+			},
+		},
+	}
+
+	st1, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orch1 := NewOrchestrator(cfg, st1, runner.NewLocalSubprocessRunner(), runner.DefaultRegistry())
+	runID1, err := orch1.SeedInterruptedRunForTest(ctx, repo, graph, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID2, err := orch1.SeedInterruptedRunForTest(ctx, repo, mergeGraph, "m1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance runID2/m1 to StatusVerifying to test recovery across StatusVerifying as well.
+	rs2Seed, err := orch1.GetRunState(ctx, runID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := orch1.applyAndDispatch(ctx, runID2, runID2+":m1:1:captured", Event{
+		Type:        EventCandidateCaptured,
+		RunID:       runID2,
+		NodeID:      "m1",
+		Attempt:     1,
+		SnapshotSHA: rs2Seed.RootTreeSHA,
+		Timestamp:   time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st1.Close()
+
+	// Reopen store with new orchestrator and fail-on-call runners.
+	st2, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	var hostCalls, containerCalls atomic.Int32
+	hostRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		hostCalls.Add(1)
+		return nil, errors.New("host runner must NEVER be invoked for unspecified mode during recovery")
+	}}
+	containerRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		containerCalls.Add(1)
+		return nil, errors.New("container runner must NEVER be invoked for unspecified mode during recovery")
+	}}
+	fakeOCI := newHealthyFakeOCI("sha256:" + strings.Repeat("2", 64))
+
+	orch2 := NewOrchestrator(cfg, st2, hostRunner, runner.DefaultRegistry())
+	orch2.SetContainerBackend(fakeOCI, containerRunner)
+	if err := orch2.StartWorkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer orch2.Stop()
+
+	if err := orch2.RecoverRuns(ctx); err != nil {
+		t.Fatalf("RecoverRuns: %v", err)
+	}
+
+	// Give workers a brief moment to verify nothing was queued or executed on host.
+	time.Sleep(150 * time.Millisecond)
+
+	for _, tc := range []struct {
+		runID  string
+		nodeID string
+	}{
+		{runID1, "s1"},
+		{runID2, "m1"},
+	} {
+		rs, err := orch2.GetRunState(ctx, tc.runID)
+		if err != nil {
+			t.Fatalf("GetRunState(%s): %v", tc.runID, err)
+		}
+		if rs.Nodes[tc.nodeID].Status != StatusPausedBlocked {
+			t.Fatalf("run %s node %s expected StatusPausedBlocked, got %s", tc.runID, tc.nodeID, rs.Nodes[tc.nodeID].Status)
+		}
+		if rs.Status != RunPaused {
+			t.Fatalf("run %s expected RunPaused, got %s", tc.runID, rs.Status)
+		}
+		if !strings.Contains(rs.Nodes[tc.nodeID].LastError, "refusing to execute on host") {
+			t.Fatalf("run %s node %s unexpected LastError: %q", tc.runID, tc.nodeID, rs.Nodes[tc.nodeID].LastError)
+		}
+
+		// Verify a stale redelivered CART_WORK command for the blocked node acks cleanly as a no-op.
+		if err := orch2.executeNodeCommand(ctx, Command{
+			Kind:     CmdRunExecutor,
+			RunID:    tc.runID,
+			NodeID:   tc.nodeID,
+			Attempt:  1,
+			Executor: "mock",
+		}); err != nil {
+			t.Fatalf("stale redelivered executeNodeCommand for blocked node returned error: %v", err)
+		}
+	}
+
+	if hostCalls.Load() != 0 || containerCalls.Load() != 0 {
+		t.Fatalf("expected 0 runner invocations during RecoverRuns, got host=%d container=%d", hostCalls.Load(), containerCalls.Load())
+	}
+}
+
+func TestOrchestratorExecuteNodeCommandBlocksInvalidModeBeforeReplayAndStart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, mode := range []plan.ExecutionMode{"", plan.ExecutionMode("bogus")} {
+		name := string(mode)
+		if name == "" {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.StateDir = t.TempDir()
+			st, err := store.Open(cfg.StateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+
+			repo := initRepoForEngine(t)
+
+			var hostCalls, containerCalls atomic.Int32
+			hostRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+				hostCalls.Add(1)
+				return nil, errors.New("host runner must NEVER be invoked")
+			}}
+			containerRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+				containerCalls.Add(1)
+				return nil, errors.New("container runner must NEVER be invoked")
+			}}
+
+			orch := NewOrchestrator(cfg, st, hostRunner, runner.DefaultRegistry())
+			orch.SetContainerBackend(newHealthyFakeOCI("sha256:"+strings.Repeat("3", 64)), containerRunner)
+
+			snapStore, err := orch.snapshotStoreFor(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rootCommit, rootTree, err := snapStore.CaptureRoot(ctx, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			nodeIR := plan.NodeIR{
+				ID:         "s1",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				Goal:       "do-s1",
+				AllowWrite: []string{"a/**"},
+				Executor:   "mock",
+				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "true"},
+				Mode:       mode,
+			}
+			graph := &plan.GraphIR{
+				Digest:   "exec-invalid-" + name,
+				RootID:   "root",
+				TargetID: "s1",
+				Order:    []string{"s1"},
+				Nodes:    map[string]plan.NodeIR{"s1": nodeIR},
+			}
+
+			// Seed ONLY EventPlanFrozen (no EventAttemptStarted yet), so s1 is StatusRunning.
+			runID := newRunID()
+			now := time.Now().UTC()
+			ev1 := Event{
+				Type:          EventPlanFrozen,
+				RunID:         runID,
+				RepoDir:       snapStore.UserRepoDir(),
+				Graph:         graph,
+				RootCommitSHA: rootCommit,
+				RootTreeSHA:   rootTree,
+				Timestamp:     now,
+			}
+			raw1, _ := json.Marshal(ev1)
+			if _, _, err := st.AppendEvent(ctx, runID, runID+":plan-frozen", raw1); err != nil {
+				t.Fatal(err)
+			}
+			rsSeed, err := orch.GetRunState(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Pre-populate replay index for this exact node so we prove invalid mode blocks BEFORE lookupReplay.
+			orch.recordReplay(ctx, rsSeed, rootTree, nodeIR, rootTree)
+
+			err = orch.executeNodeCommand(ctx, Command{
+				Kind:     CmdRunExecutor,
+				RunID:    runID,
+				NodeID:   "s1",
+				Attempt:  1,
+				Executor: "mock",
+			})
+			if err != nil {
+				t.Fatalf("expected executeNodeCommand to return nil (clean ack without NAK loop), got %v", err)
+			}
+
+			if hostCalls.Load() != 0 || containerCalls.Load() != 0 {
+				t.Fatalf("expected 0 runner calls, got host=%d container=%d", hostCalls.Load(), containerCalls.Load())
+			}
+
+			rs, err := orch.GetRunState(ctx, runID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rs.Nodes["s1"].Status != StatusPausedBlocked {
+				t.Fatalf("expected s1 StatusPausedBlocked, got %s", rs.Nodes["s1"].Status)
+			}
+			if rs.Status != RunPaused {
+				t.Fatalf("expected RunPaused, got %s", rs.Status)
+			}
+			if !strings.Contains(rs.Nodes["s1"].LastError, "refusing to execute on host") {
+				t.Fatalf("unexpected LastError: %q", rs.Nodes["s1"].LastError)
+			}
+
+			evs := readRunEventsForTest(t, ctx, st, runID)
+			var sawBlocked, sawStarted, sawAccepted bool
+			for _, ev := range evs {
+				switch ev.Type {
+				case EventAttemptBlocked:
+					sawBlocked = true
+					if ev.NodeID != "s1" || ev.Attempt != 1 {
+						t.Fatalf("unexpected EventAttemptBlocked payload: %+v", ev)
+					}
+				case EventAttemptStarted:
+					sawStarted = true
+				case EventNodeAccepted:
+					sawAccepted = true
+				}
+			}
+			if !sawBlocked {
+				t.Fatal("expected EventAttemptBlocked to be emitted")
+			}
+			if sawStarted {
+				t.Fatal("EventAttemptStarted must NOT be emitted for invalid execution mode")
+			}
+			if sawAccepted {
+				t.Fatal("prefix replay must NOT accept a node with invalid execution mode")
+			}
+		})
+	}
+}
+
+func TestOrchestratorOracleAndHandCompletionRejectInvalidExecutionMode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := config.Default()
+	cfg.StateDir = t.TempDir()
+	st, err := store.Open(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := initRepoForEngine(t)
+
+	var hostCalls, containerCalls atomic.Int32
+	hostRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		hostCalls.Add(1)
+		return nil, errors.New("host runner must NEVER be invoked for unspecified-mode oracle")
+	}}
+	containerRunner := &funcRunner{fn: func(context.Context, runner.ProcessRequest) (*runner.ProcessResult, error) {
+		containerCalls.Add(1)
+		return nil, errors.New("container runner must NEVER be invoked for unspecified-mode oracle")
+	}}
+
+	orch := NewOrchestrator(cfg, st, hostRunner, runner.DefaultRegistry())
+	orch.SetContainerBackend(newHealthyFakeOCI("sha256:"+strings.Repeat("4", 64)), containerRunner)
+
+	graph := &plan.GraphIR{
+		Digest:   "hand-empty-mode",
+		RootID:   "root",
+		TargetID: "s1",
+		Order:    []string{"s1"},
+		Nodes: map[string]plan.NodeIR{
+			"s1": {
+				ID:         "s1",
+				Kind:       plan.KindNode,
+				BaseID:     "root",
+				Goal:       "fix a",
+				AllowWrite: []string{"a/**"},
+				Executor:   "mock",
+				Oracle:     &plan.OracleSpec{Kind: plan.OracleCmd, Command: "test -f a/ok.txt"},
+				Mode:       "",
+			},
+		},
+	}
+
+	runID, err := orch.SeedInterruptedRunForTest(ctx, repo, graph, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Transition s1 to StatusPausedBlocked via RecoverRuns.
+	if err := orch.RecoverRuns(ctx); err != nil {
+		t.Fatalf("RecoverRuns: %v", err)
+	}
+
+	rs, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapStore, err := orch.snapshotStoreFor(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct runOracleForNode checks for empty and bogus modes.
+	for _, badMode := range []plan.ExecutionMode{"", plan.ExecutionMode("bogus")} {
+		n := rs.Graph.Nodes["s1"]
+		n.Mode = badMode
+		outcome, err := orch.runOracleForNode(ctx, snapStore, rs, n, "1", rs.RootTreeSHA)
+		if err == nil {
+			t.Fatalf("runOracleForNode(mode=%q) expected error, got outcome=%+v", badMode, outcome)
+		}
+		if !strings.Contains(err.Error(), "refusing to execute oracle on host") {
+			t.Fatalf("runOracleForNode(mode=%q) unexpected error: %v", badMode, err)
+		}
+	}
+
+	// End-to-end CompletePausedNodeByHand on the blocked unspecified-mode node.
+	wtDir, err := orch.PreparePausedNodeWorktree(ctx, runID, "s1")
+	if err != nil {
+		t.Fatalf("PreparePausedNodeWorktree: %v", err)
+	}
+	defer func() { _ = snapStore.RemoveWorktree(ctx, wtDir) }()
+
+	if err := os.WriteFile(filepath.Join(wtDir, "a", "ok.txt"), []byte("hand-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = orch.CompletePausedNodeByHand(ctx, runID, "s1", wtDir)
+	if err == nil {
+		t.Fatal("expected CompletePausedNodeByHand on unspecified-mode node to fail closed")
+	}
+	if !strings.Contains(err.Error(), "refusing to execute oracle on host") {
+		t.Fatalf("unexpected CompletePausedNodeByHand error: %v", err)
+	}
+	if _, statErr := os.Stat(wtDir); statErr != nil {
+		t.Fatalf("expected intervention worktree to remain preserved on oracle error, stat err=%v", statErr)
+	}
+
+	rsAfter, err := orch.GetRunState(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rsAfter.Nodes["s1"].Status != StatusPausedBlocked || rsAfter.Status != RunPaused {
+		t.Fatalf("expected run/node to remain paused after rejected hand completion, got run=%s node=%s", rsAfter.Status, rsAfter.Nodes["s1"].Status)
+	}
+	if hostCalls.Load() != 0 || containerCalls.Load() != 0 {
+		t.Fatalf("expected 0 oracle runner calls, got host=%d container=%d", hostCalls.Load(), containerCalls.Load())
+	}
+}

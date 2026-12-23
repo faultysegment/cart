@@ -74,6 +74,9 @@ func (o *Orchestrator) PreflightPlan(ctx context.Context, repoDir string, graph 
 	if strings.TrimSpace(repoDir) == "" {
 		return nil, fmt.Errorf("repo_dir is required")
 	}
+	if err := graph.ValidateExecutionModes(); err != nil {
+		return nil, err
+	}
 	absRepo, err := filepath.Abs(repoDir)
 	if err != nil {
 		return nil, err

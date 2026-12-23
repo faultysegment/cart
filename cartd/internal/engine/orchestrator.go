@@ -178,6 +178,9 @@ func (o *Orchestrator) StartRun(ctx context.Context, repoDir string, graph *plan
 	if graph == nil {
 		return "", fmt.Errorf("graph is nil")
 	}
+	if err := graph.ValidateExecutionModes(); err != nil {
+		return "", err
+	}
 	// Fail fast before any side effects if any referenced harness is unacknowledged or unregistered.
 	for _, id := range graph.Order {
 		n := graph.Nodes[id]
@@ -324,6 +327,17 @@ func (o *Orchestrator) RecoverRuns(ctx context.Context) error {
 				att := ns.Attempt
 				if att < 1 {
 					att = 1
+				}
+				if !nodeIR.Mode.IsValid() {
+					_ = o.applyAndDispatch(ctx, runID, fmt.Sprintf("%s:%s:%d:blocked", runID, id, att), Event{
+						Type:      EventAttemptBlocked,
+						RunID:     runID,
+						NodeID:    id,
+						Attempt:   att,
+						Summary:   fmt.Sprintf("node %q has unspecified or invalid execution mode %q; refusing to execute on host (reject run to replan with explicit mode)", id, nodeIR.Mode),
+						Timestamp: time.Now().UTC(),
+					})
+					continue
 				}
 				if nodeIR.Mode == plan.ModeIsolated && hasCleaner {
 					if rt := detectRuntimeFor(rs.SandboxRuntime); rt.Available {
@@ -683,6 +697,23 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 	if ns.Status == StatusPassed || ns.Status == StatusPausedFailed || ns.Status == StatusPausedBlocked {
 		return nil
 	}
+	if !nodeIR.Mode.IsValid() {
+		att := cmd.Attempt
+		if att < 1 {
+			att = ns.Attempt
+		}
+		if att < 1 {
+			att = 1
+		}
+		return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:blocked", cmd.RunID, cmd.NodeID, att), Event{
+			Type:      EventAttemptBlocked,
+			RunID:     cmd.RunID,
+			NodeID:    cmd.NodeID,
+			Attempt:   att,
+			Summary:   fmt.Sprintf("node %q has unspecified or invalid execution mode %q; refusing to execute on host (reject run to replan with explicit mode)", cmd.NodeID, nodeIR.Mode),
+			Timestamp: time.Now().UTC(),
+		})
+	}
 
 	snapStore, err := o.snapshotStoreFor(rs.RepoDir)
 	if err != nil {
@@ -713,9 +744,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		}
 	}
 
-	isIsolated := nodeIR.Mode == plan.ModeIsolated
 	var imageDigest string
-	if isIsolated {
+	if nodeIR.Mode == plan.ModeIsolated {
 		_, imageDigest, _ = rs.ResolvedImageFor(nodeIR)
 	}
 
@@ -787,7 +817,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		containerRunner runner.Runner
 		sandboxCfg      config.SandboxConfig
 	)
-	if isIsolated {
+	switch nodeIR.Mode {
+	case plan.ModeIsolated:
 		var ociClient runner.OCIClient
 		ociClient, containerRunner = o.containerBackend()
 		if containerRunner == nil {
@@ -819,7 +850,7 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		if runner.IsRootlessDockerLinux(rt) {
 			_ = os.Chmod(wtDir, 0o777)
 		}
-	} else {
+	case plan.ModeUnisolated:
 		orphan, err := snapStore.CreateOrphanBase(ctx, filteredTree)
 		if err != nil {
 			return err
@@ -831,6 +862,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		if err := snapStore.ProvisionWorktree(ctx, wtDir, orphan); err != nil {
 			return err
 		}
+	default:
+		return fmt.Errorf("node %q has unspecified or invalid execution mode %q; refusing to execute on host", cmd.NodeID, nodeIR.Mode)
 	}
 
 	// For merge nodes, write read-only candidate diffs into sibling directory.
@@ -861,7 +894,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		procRes *runner.ProcessResult
 		runErr  error
 	)
-	if isIsolated {
+	switch nodeIR.Mode {
+	case plan.ModeIsolated:
 		profileDir := filepath.Join(o.cfg.StateDir, "profiles", sanitizePathComponent(nodeIR.Executor))
 		if err := os.MkdirAll(filepath.Dir(profileDir), 0o700); err != nil {
 			return fmt.Errorf("create profiles dir: %w", err)
@@ -931,7 +965,7 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 				},
 			},
 		})
-	} else {
+	case plan.ModeUnisolated:
 		bin := nodeIR.Executor
 		var envAllowlist []string
 		if hcfg, ok := o.cfg.HarnessSnapshot(nodeIR.Executor); ok {
@@ -949,6 +983,8 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 			Env:     runner.BuildScrubbedEnv(envAllowlist),
 			Timeout: 15 * time.Minute,
 		})
+	default:
+		return fmt.Errorf("node %q has unspecified or invalid execution mode %q; refusing to execute on host", cmd.NodeID, nodeIR.Mode)
 	}
 	var outBytes []byte
 	exitCode := 0
@@ -969,7 +1005,7 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 			Timestamp: time.Now().UTC(),
 		})
 	}
-	if isIsolated {
+	if nodeIR.Mode == plan.ModeIsolated {
 		if _, isOOM := runner.DetectContainerOOM(exitCode, false); isOOM {
 			summary := runner.FormatContainerFailure(strings.Join(execCmd, " "), exitCode, false, outBytes, cmd.HumanHint, runner.DefaultSummaryMaxBytes)
 			return o.applyAndDispatch(ctx, cmd.RunID, fmt.Sprintf("%s:%s:%d:boundary", cmd.RunID, cmd.NodeID, cmd.Attempt), Event{
@@ -989,7 +1025,7 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 			return ctx.Err()
 		}
 		var summary string
-		if isIsolated {
+		if nodeIR.Mode == plan.ModeIsolated {
 			if exitCode == 0 {
 				exitCode = 1
 			}
@@ -1016,7 +1052,7 @@ func (o *Orchestrator) executeNodeCommand(ctx context.Context, cmd Command) erro
 		})
 	}
 
-	if isIsolated {
+	if nodeIR.Mode == plan.ModeIsolated {
 		if err := snapshot.NeutralizeGitEntries(wtDir); err != nil {
 			return fmt.Errorf("neutralize .git entries for node %q: %w", cmd.NodeID, err)
 		}
@@ -1243,8 +1279,13 @@ func (o *Orchestrator) runOracleForNode(
 	if nodeIR.Oracle == nil {
 		return nil, fmt.Errorf("node %q missing oracle specification", nodeIR.ID)
 	}
-	if nodeIR.Mode != plan.ModeIsolated {
+	switch nodeIR.Mode {
+	case plan.ModeIsolated:
+		// Run oracle inside a fresh pinned OCI container below.
+	case plan.ModeUnisolated:
 		return o.runOracleInCleanWorktree(ctx, snapStore, rs.RunID, nodeIR.ID, tag, candTree, *nodeIR.Oracle, rs.Revalidate)
+	default:
+		return nil, fmt.Errorf("node %q has unspecified or invalid execution mode %q; refusing to execute oracle on host", nodeIR.ID, nodeIR.Mode)
 	}
 
 	ociClient, containerRunner := o.containerBackend()
