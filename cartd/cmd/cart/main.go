@@ -563,6 +563,11 @@ func postPlanEvalCheck(ctx context.Context, client cartv1.CartServiceClient, rep
 			unwrapRPCError(err), displayPath, shellQuoteIfNeeded(displayPath))
 		return 1
 	}
+	if err := rpc.ValidateGraphExecutionModes(resp.GetGraph()); err != nil {
+		fmt.Fprintf(stderr, "plan evaluation failed:\n%s\nFix %s and verify with 'cart eval %s', or re-run 'cart plan'.\n",
+			err.Error(), displayPath, shellQuoteIfNeeded(displayPath))
+		return 1
+	}
 
 	digest := resp.GetGraph().GetDigest()
 	nodeCount := len(resp.GetGraph().GetNodes())
@@ -992,6 +997,10 @@ func runCmdEval(ctx context.Context, client cartv1.CartServiceClient, args []str
 		fmt.Fprintf(stderr, "error: eval failed: %s\n", unwrapRPCError(err))
 		return 1
 	}
+	if err := rpc.ValidateGraphExecutionModes(resp.GetGraph()); err != nil {
+		fmt.Fprintf(stderr, "error: eval failed: %v\n", err)
+		return 1
+	}
 	fmt.Fprint(stdout, resp.GetPreview())
 	return 0
 }
@@ -1157,6 +1166,10 @@ func runCmdRun(ctx context.Context, client cartv1.CartServiceClient, args []stri
 			fmt.Fprintf(stderr, "error: synthesize plan: %s\n", unwrapRPCError(err))
 			return 1
 		}
+		if err := rpc.ValidateGraphExecutionModes(synthResp.GetGraph()); err != nil {
+			fmt.Fprintf(stderr, "error: synthesize plan: %v\n", err)
+			return 1
+		}
 		filename = synthResp.GetFilename()
 		src = synthResp.GetSource()
 		digest = synthResp.GetGraph().GetDigest()
@@ -1176,6 +1189,10 @@ func runCmdRun(ctx context.Context, client cartv1.CartServiceClient, args []stri
 		})
 		if err != nil {
 			fmt.Fprintf(stderr, "error: eval failed: %s\n", unwrapRPCError(err))
+			return 1
+		}
+		if err := rpc.ValidateGraphExecutionModes(evalResp.GetGraph()); err != nil {
+			fmt.Fprintf(stderr, "error: eval failed: %v\n", err)
 			return 1
 		}
 		digest = evalResp.GetGraph().GetDigest()
@@ -1487,6 +1504,9 @@ func formatNodeExecutionMode(n *cartv1.NodeState) string {
 	case cartv1.ExecutionMode_EXECUTION_MODE_UNISOLATED:
 		return "unisolated[HOST]"
 	default:
+		if n.GetKind() == cartv1.NodeKind_NODE_KIND_NODE || n.GetKind() == cartv1.NodeKind_NODE_KIND_MERGE {
+			return "unspecified"
+		}
 		return "-"
 	}
 }
