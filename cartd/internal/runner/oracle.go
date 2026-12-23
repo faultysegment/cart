@@ -133,9 +133,6 @@ func (o *OracleExecutor) EvaluateWithContext(
 
 func (o *OracleExecutor) normalizeExecContext(execCtx OracleExecContext) (OracleExecContext, error) {
 	mode := execCtx.Mode
-	if mode == "" {
-		mode = plan.ModeUnisolated
-	}
 	norm := execCtx
 	norm.Mode = mode
 
@@ -166,7 +163,7 @@ func (o *OracleExecutor) normalizeExecContext(execCtx OracleExecContext) (Oracle
 		return norm, nil
 
 	default:
-		return OracleExecContext{}, fmt.Errorf("unsupported oracle execution mode %q", mode)
+		return OracleExecContext{}, fmt.Errorf("unsupported oracle execution mode %q (expected %q or %q)", mode, plan.ModeIsolated, plan.ModeUnisolated)
 	}
 }
 
